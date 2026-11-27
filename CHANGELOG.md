@@ -1,3 +1,27 @@
+## 1.0.2 — 2026-11-27
+
+中文 / English
+
+### 一、关机挂起期间，任何来源的提问卡都拦得住
+
+你点了「收工关机」以后，插件会让**所有来源**的提问卡都不再弹到界面上。
+
+以前这道闸只认三个提问工具的名字，所以别的插件自己弹出来的确认卡（来源不是那三个）能绕过去，照样弹到你面前。现在它改挂在宿主的提问请求这道缝上：**关机挂起期间，任何来源的提问请求都走不通**——不放行，也不会替你编一个答案。
+
+- 没有挂起（平时）时行为一个字都不变，提问照旧弹到你面前。
+- 这道闸自己出错时一律放行（fail-open），绝不会把正常的提问卡死。
+
+## English
+
+### 1. While the shutdown is armed, question cards from any source are held back
+
+After you arm the countdown shutdown, the plugin holds back question cards from **every** source.
+
+The gate used to recognise only three ask-type tool names, so a confirmation card raised by another plugin — a source outside those three — slipped past and still reached the screen. It now listens on the host's question-request seam instead: **while the shutdown is armed, no question request from any source gets through** — it is neither let through nor answered on your behalf.
+
+- When nothing is armed (the normal case) the behaviour is unchanged: questions still reach you.
+- If the gate itself fails it lets the request through (fail-open), so an ordinary question can never be deadlocked.
+
 ## 1.0.1 — 2026-11-25
 
 中文 / English

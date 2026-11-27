@@ -484,7 +484,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.0.1'
+const PLUGIN_VERSION_FALLBACK = '1.0.2'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -11819,7 +11819,7 @@ export const ASK_USER_TOOLS = ['ask_user_question', 'intake_ask', 'intake_elicit
  * It has to teach the model what to do instead, not just say "no": the user
  * is away, and the work must not stop because of it.
  */
-const AWAY_GATE_DENIAL = [
+export const AWAY_GATE_DENIAL = [
   '用户已离开电脑（他点了「收工关机」去睡觉了），现在不能弹卡问他。',
   '要问他什么，就写进这次回复的正文，用一段「待你拍板」列出来，他回来会看到。',
   '现在先做他已经点头过的事；没别的活了，就带着这份清单收尾停下，别再调用这个工具。',
@@ -11907,6 +11907,143 @@ export function registerAskGate(ctx, runtime, config, sleep) {
     )
   } catch (error) {
     runtime.log.warn('could not register the away gate:', String(error))
+  }
+}
+
+/**
+ * THE HOST'S QUESTION WATERFALL — the seam every question card goes through.
+ *
+ * The host's `userQuestions.ask()` IS `ctx.waterfall('user-questions/request',
+ * request, noAnswerer)`. That waterfall is the ONE entrance for every card,
+ * no matter who asked for it. The tool-name gate above only sees three tool
+ * names, so a plugin that asks the host directly — the intake gate's
+ * 「开工前检查·要点头」 card is one — walks right past it.
+ *
+ * The API, as it actually is (not as it is guessed):
+ *   - the host's own event catalogue lists `user-questions/request` as
+ *     `mode: 'waterfall'`, signature
+ *     `(request: AskUserQuestionRequestEvent, next: () => Promise<AskUserQuestionAnswer>): Promise<AskUserQuestionAnswer>`,
+ *     and says: "Return an answer to claim the request or call `next()` to delegate.";
+ *   - `dsh-messager` listens with `ctx.on('user-questions/request', async (request, next) => ...)`;
+ *   - `dsh-plugin-feishu-im` listens with `ctx.on('user-questions/request', (request, next) => ..., { prepend: true })`,
+ *     and its comment says why: "Register both listeners ahead of the browser forwarder."
+ */
+export const ASK_REQUEST_EVENT = 'user-questions/request'
+
+/**
+ * The error that means "nobody is going to answer this".
+ *
+ * The host's own fallback for a request no answerer claimed is
+ * `new UserQuestionError('no user-questions answerer accepted the request',
+ * 'NO_PROVIDER')`, and the host restores a thrown error into exactly that
+ * shape (`restoreUserQuestionError`: a record whose `name` is
+ * `'UserQuestionError'`, whose `message` is a string and whose `code` is a
+ * string). So those are the three fields this error carries — and they are
+ * OWN and ENUMERABLE, because a request may cross a remote hop where only
+ * plain fields survive.
+ *
+ * It is an error and NEVER an answer: a card that was never asked must not
+ * be able to look like a card the user agreed to.
+ *
+ * @param {string} [message] what the model is told. It defaults to
+ *   `AWAY_GATE_DENIAL` — the wording the user already agreed on — so the copy
+ *   has exactly ONE home and can never drift from the tool-name gate's copy.
+ * @returns {Error} an error the host reads as `NO_PROVIDER`
+ */
+export function awayNoAnswererError(message = AWAY_GATE_DENIAL) {
+  const error = new Error(message)
+  const define = (key, value) => Object.defineProperty(error, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  })
+  define('name', 'UserQuestionError')
+  define('message', message)
+  define('code', 'NO_PROVIDER')
+  return error
+}
+
+/**
+ * The listener body: one pending question, and the shutdown is armed.
+ *
+ * The request is never read and never changed: the gate only decides
+ * between "let the card be asked" and "nobody is there to ask".
+ *
+ * @param {unknown} request the pending question (never touched)
+ * @param {() => Promise<unknown>} next the rest of the waterfall
+ * @param {object} runtime the runtime (for the counter and the log)
+ * @param {{ controller?: { status?: () => object } }} sleep the sleep service
+ * @returns {Promise<unknown>} what the rest of the waterfall answered
+ */
+export function handleAskRequest(request, next, runtime, sleep) {
+  let armed = false
+  try {
+    armed = sleepArmed(sleep) === true
+    if (armed) {
+      runtime.log.warn('held back a question card while the user is away (the shutdown is armed)')
+      runtime.askRequestBlocks = (runtime.askRequestBlocks ?? 0) + 1
+    }
+  } catch (error) {
+    // A broken gate must never freeze the session: let the question through.
+    try {
+      runtime.log.warn('the away question gate failed; letting the question through:', String(error))
+    } catch {}
+    return next()
+  }
+  if (armed !== true) return next()
+  // THE SHORT CIRCUIT — deliberately OUTSIDE the catch above, so it can
+  // never be swallowed, and it never calls next(): the card is not asked for.
+  throw awayNoAnswererError()
+}
+
+/**
+ * Register the away gate on the host's question waterfall.
+ *
+ * While the graceful shutdown is armed, a question card would wait for a
+ * human who is not there — and that card comes from whatever asked for it,
+ * not only from the three tool names. So this gate sits on the seam every
+ * card goes through.
+ *
+ * It touches nothing else: not armed, or the switch off, means every
+ * question goes out untouched. A gate that breaks fails OPEN — the question
+ * goes out as usual rather than the session freezing.
+ *
+ * @param {object} ctx the plugin context
+ * @param {object} runtime the runtime (for the counter and the log)
+ * @param {object} config the effective configuration
+ * @param {{ controller?: { status?: () => object } }} sleep the sleep service
+ */
+export function registerAskRequestGate(ctx, runtime, config, sleep) {
+  runtime.askRequestBlocks = 0
+  if (config.gateOnSleep === false) {
+    runtime.log.info('the away question gate is disabled by config')
+    return
+  }
+  if (!ctx || typeof ctx.on !== 'function' || typeof ctx.effect !== 'function') {
+    runtime.log.warn('ctx.on is unavailable; a question card cannot be held back while the user is away')
+    return
+  }
+  try {
+    // The disposer is owned by the fiber (like the gates above), so a
+    // re-applied plugin never leaves a gate of an old instance behind.
+    ctx.effect(
+      () => {
+        // `prepend: true` puts this listener AHEAD of the browser forwarder
+        // — the same reason the Feishu answerer registers with it: the card
+        // is created the moment the forwarder runs, so a listener behind it
+        // would already be too late to stop the card.
+        const dispose = ctx.on(
+          ASK_REQUEST_EVENT,
+          (request, next) => handleAskRequest(request, next, runtime, sleep),
+          { prepend: true },
+        )
+        return typeof dispose === 'function' ? dispose : undefined
+      },
+      'dsh-autorestart: away question gate',
+    )
+  } catch (error) {
+    runtime.log.warn('could not register the away question gate:', String(error))
   }
 }
 
@@ -14755,6 +14892,10 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
         // The away gate reports how often it held a question back, so a day
         // can tell whether it is still needed.
         askGateBlocks: runtime.askGateBlocks ?? 0,
+        // The same count for the question WATERFALL gate: a card asked for by
+        // something that is not one of the three tool names (a plugin asking
+        // the host directly) is only visible here.
+        askRequestBlocks: runtime.askRequestBlocks ?? 0,
         indexTaps: runtime.indexTaps ?? 0,
         configSchema: Config !== undefined,
         // THE LAST COOKIE CLEANUP, on the short route as well: a script (or the
@@ -15466,6 +15607,10 @@ export function apply(ctx, rawConfig, options = {}) {
   // THE AWAY GATE: while the graceful shutdown is armed the user is away, so a
   // question card would wait for a human who is not there.
   registerAskGate(ctx, runtime, config, sleep)
+  // THE SAME GATE ON THE QUESTION WATERFALL: the tool-name gate above only
+  // sees three tool names, so a card asked for by anything else (a plugin
+  // asking the host directly) is held back here.
+  registerAskRequestGate(ctx, runtime, config, sleep)
   registerHealthRoute(ctx, runtime, config, sleep)
 
   // THE REPORTED KIND OF PLUGIN FAILURE — LOOK ONLY (user decision, 2026-11-01).

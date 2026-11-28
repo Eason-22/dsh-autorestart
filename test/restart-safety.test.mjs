@@ -190,6 +190,27 @@ function hostedConfig(stateFile, overrides = {}) {
   })
 }
 
+/**
+ * THE PLATFORM THAT CAN RUN THE ROLLBACK WATCHER.
+ *
+ * The v1 rollback watcher is a PowerShell script. On a platform that is not
+ * Windows it is NOT written and NOT started, and the plugin says so out loud
+ * ("there is NO automatic rollback for this restart"). That is a deliberate
+ * design, not a defect — so a test may not pretend the watcher always runs.
+ * Both sides have to be pinned down, each on the platform it belongs to.
+ *
+ * The predicate is the very value the production code reads:
+ * `runtime.env.platform` (index.js:6903; built at index.js:3513 out of
+ * `detectEnvironment()` plus the injected overrides). It is 'win32' only on
+ * Windows, so this branch follows the code and not the calendar.
+ *
+ * @param {{ env?: { platform?: string } }} runtime
+ * @returns {boolean} true when this platform can run the PowerShell watcher
+ */
+function watcherRunsHere(runtime) {
+  return Boolean(runtime && runtime.env && runtime.env.platform === 'win32')
+}
+
 // ---------------------------------------------------------------------------
 // 1. THE STARTUP VERDICT: the exit code, the time limit, the spawn error.
 // ---------------------------------------------------------------------------
@@ -307,6 +328,11 @@ async function runHostedRestart(t, options = {}) {
     : seedKnownGood(state, options.knownGood === undefined ? {} : options.knownGood)
   const fake = fakeContext()
   const commands = []
+  // WHERE THE COMMAND SAT IN THE LOG STREAM: the safety net has to be armed —
+  // or its absence reported — BEFORE the command runs, because that command
+  // usually kills this very process. The number is the count of log entries
+  // that existed when the command was handed over.
+  const commandLogIndexes = []
   const watchers = []
   const probes = []
   const watchdogArms = []
@@ -315,6 +341,7 @@ async function runHostedRestart(t, options = {}) {
     snapshot: (options_) => takePreRestartSnapshot(options_),
     runCommand: async ({ command }) => {
       commands.push(command)
+      commandLogIndexes.push(fake.logs.length)
       // The restart command is free to break the profile on its way out; the
       // rollback has to undo whatever it did.
       if (typeof options.onCommand === 'function') options.onCommand({ command, profile, state })
@@ -338,24 +365,47 @@ async function runHostedRestart(t, options = {}) {
   })
   requestRestart(runtime.state, { reason: 'test', bySessionId: 'sess-safety' })
   await runtime.executeRestart()
-  return { base, profile, state, runtime, fake, commands, watchers, probes, watchdogArms, knownGoodDir }
+  return { base, profile, state, runtime, fake, commands, commandLogIndexes, watchers, probes, watchdogArms, knownGoodDir }
 }
 
 test('the hosted branch arms the rollback watcher BEFORE the restart command runs', async (t) => {
-  const { commands, watchers, probes, state, knownGoodDir } = await runHostedRestart(t, { label: 'armed' })
+  const { commands, commandLogIndexes, watchers, probes, state, knownGoodDir, runtime, fake } = await runHostedRestart(t, { label: 'armed' })
   assert.equal(commands.length, 1, 'the restart command ran exactly once')
-  assert.equal(watchers.length, 1, 'the rollback watcher was armed exactly once')
-  assert.equal(typeof watchers[0].watchScriptPath, 'string')
-  assert.ok(
-    fs.existsSync(watchers[0].watchScriptPath),
-    'the watcher script is written before the command kills the host',
-  )
-  // THE ROLLBACK TARGET IS THE KNOWN-GOOD COPY, not the snapshot of this restart
-  // (which may be the broken state itself): the script has to carry that path.
-  assert.ok(
-    fs.readFileSync(watchers[0].watchScriptPath, 'utf8').includes(knownGoodDir),
-    'the watcher restores the known-good copy',
-  )
+  if (watcherRunsHere(runtime)) {
+    // WINDOWS: the watcher is a PowerShell script, so this platform CAN run
+    // it — and it has to, BEFORE the command kills this host.
+    assert.equal(watchers.length, 1, 'the rollback watcher was armed exactly once')
+    assert.equal(typeof watchers[0].watchScriptPath, 'string')
+    assert.ok(
+      fs.existsSync(watchers[0].watchScriptPath),
+      'the watcher script is written before the command kills the host',
+    )
+    // THE ROLLBACK TARGET IS THE KNOWN-GOOD COPY, not the snapshot of this restart
+    // (which may be the broken state itself): the script has to carry that path.
+    assert.ok(
+      fs.readFileSync(watchers[0].watchScriptPath, 'utf8').includes(knownGoodDir),
+      'the watcher restores the known-good copy',
+    )
+  } else {
+    // NOT WINDOWS: the watcher is a PowerShell script, so this platform cannot
+    // run it. NOTHING is written and NOTHING is started — and the plugin says
+    // so out loud instead of pretending that this restart is protected.
+    assert.equal(watchers.length, 0, 'no watcher is started on a platform that cannot run PowerShell')
+    assert.deepEqual(
+      fs.readdirSync(state.dir).filter((name) => name.endsWith('-watch.ps1')),
+      [],
+      'not even a script that nobody could run is left behind',
+    )
+    const verdict = fake.logs.findIndex(
+      (entry) => entry.level === 'error' && entry.text.includes('there is NO automatic rollback for this restart:'),
+    )
+    assert.ok(verdict >= 0, 'the restart says out loud that there is no automatic rollback')
+    assert.match(fake.logs[verdict].text, /PowerShell/, 'and it says WHY: the watcher is a PowerShell script')
+    assert.ok(
+      verdict < commandLogIndexes[0],
+      'the verdict about the missing safety net is reached BEFORE the command runs',
+    )
+  }
   assert.equal(probes.length, 1, 'the new instance is confirmed once')
   assert.ok(fs.existsSync(path.join(state.dir, 'access.json')), 'the instance record exists')
 })
@@ -379,7 +429,19 @@ test('the hosted branch rolls the snapshot back ONCE when the new instance never
   assert.equal(report.backupDir, knownGoodDir, 'the KNOWN-GOOD copy is the rollback target')
   assert.match(String(report.reason), /never answered/, 'the report says WHY')
   assert.equal(report.appStarted, false, 'no second copy of the host was started')
-  assert.equal(watchers.length, 1, 'the watcher was armed exactly once — no second rollback')
+  if (watcherRunsHere(runtime)) {
+    assert.equal(watchers.length, 1, 'the watcher was armed exactly once — no second rollback')
+  } else {
+    // NOT WINDOWS: there is no detached watcher to roll back, so the copy that
+    // was just restored was restored BY THIS PROCESS (the host survived its own
+    // restart command and the health probe failed). The safety net that does
+    // not exist is named, so nobody mistakes it for one.
+    assert.equal(watchers.length, 0, 'this platform cannot run the PowerShell watcher, so none was started')
+    assert.ok(
+      fake.logs.some((entry) => entry.level === 'error' && entry.text.includes('there is NO automatic rollback for this restart:')),
+      'the missing safety net is reported, never swallowed',
+    )
+  }
   assert.equal(
     fs.readFileSync(path.join(profile, 'cordis.patch.yml'), 'utf8'),
     'rows:\n  - id: known-good\n',
@@ -947,6 +1009,7 @@ test('a marker of an EARLIER decision does not stop the new watcher', async (t) 
   )
 
   const watchers = []
+  const probes = []
   const runtime = createRuntime(fake.ctx, hostedConfig(state.file), {
     env: { isDesktopApp: false, appExePath: null },
     snapshot: (options) => takePreRestartSnapshot(options),
@@ -956,12 +1019,27 @@ test('a marker of an EARLIER decision does not stop the new watcher', async (t) 
       return { ok: true, method: 'test', error: null }
     },
     armWatchdog: () => ({ ok: false, tier: 'none', reason: 'the test forces the fallback' }),
-    probeInstance: async () => ({ ok: true, reason: 'the new instance answered' }),
+    probeInstance: async (options) => {
+      probes.push(options)
+      return { ok: true, reason: 'the new instance answered' }
+    },
   })
   requestRestart(runtime.state, { reason: 'test', bySessionId: 'sess-stale' })
   await runtime.executeRestart()
 
-  assert.equal(watchers.length, 1, 'the watcher of THIS restart was armed')
+  if (watcherRunsHere(runtime)) {
+    assert.equal(watchers.length, 1, 'the watcher of THIS restart was armed')
+  } else {
+    // NOT WINDOWS: there is no PowerShell watcher here, but the marker of the
+    // EARLIER restart still does not stop THIS one: the new restart reaches its
+    // OWN safety-net verdict and its OWN health confirmation.
+    assert.equal(watchers.length, 0, 'this platform cannot run the PowerShell watcher, so none was started')
+    assert.ok(
+      fake.logs.some((entry) => entry.level === 'error' && entry.text.includes('there is NO automatic rollback for this restart:')),
+      'the stale marker did not stop the new restart: it reached its own safety-net verdict',
+    )
+  }
+  assert.equal(probes.length, 1, 'the stale marker did not stop the new restart: it confirmed the new instance')
   const marker = JSON.parse(fs.readFileSync(path.join(state.dir, 'restart-outcome.json'), 'utf8'))
   assert.equal(marker.ok, true, 'the marker is the decision of THIS restart')
   assert.notEqual(marker.reason, 'the previous restart failed')
@@ -974,7 +1052,7 @@ test('a marker of an EARLIER decision does not stop the new watcher', async (t) 
 
 test('a known-good copy OLDER than the snapshot of this restart is the one that is restored', async (t) => {
   const twoDaysAgo = Date.now() - 2 * 24 * 60 * 60 * 1000
-  const { profile, state, commands, watchers, knownGoodDir } = await runHostedRestart(t, {
+  const { profile, state, commands, watchers, knownGoodDir, runtime, fake } = await runHostedRestart(t, {
     label: 'older-known-good',
     // Two days old on purpose: the snapshot of this restart is NEWER, and the
     // newer copy is exactly the one that must NOT be trusted.
@@ -982,7 +1060,19 @@ test('a known-good copy OLDER than the snapshot of this restart is the one that 
     probeOutcome: { ok: false, reason: 'the new instance never answered' },
   })
   assert.equal(commands.length, 1, 'the restart command ran exactly once')
-  assert.equal(watchers.length, 1, 'the watcher was armed exactly once')
+  if (watcherRunsHere(runtime)) {
+    assert.equal(watchers.length, 1, 'the watcher was armed exactly once')
+  } else {
+    // NOT WINDOWS: no detached watcher exists here, so the rollback that
+    // follows was done by this very process — and the copy it picks is the
+    // SAME proven one (asserted below), because the choice of the target does
+    // not depend on who does the restoring.
+    assert.equal(watchers.length, 0, 'this platform cannot run the PowerShell watcher, so none was started')
+    assert.ok(
+      fake.logs.some((entry) => entry.level === 'error' && entry.text.includes('there is NO automatic rollback for this restart:')),
+      'the missing safety net is reported, never swallowed',
+    )
+  }
 
   const backups = listBackupIdentities(path.join(state.dir, 'backups'))
   const snapshotOfThisRestart = backups.find((entry) => entry.dir !== knownGoodDir)

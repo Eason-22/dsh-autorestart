@@ -186,7 +186,19 @@ test('WINDOWS: the record names a REAL node — never the app executable', () =>
   assert.ok(task.args.includes('/SC') && task.args.includes('ONLOGON'), 'it starts at login')
   assert.ok(task.args.includes('/RL') && task.args.includes('LIMITED'), 'no administrator rights')
   const command = task.args[task.args.indexOf('/TR') + 1]
-  assert.equal(command, '"' + NODE + '" "' + SUPERVISOR + '" --config "' + CONFIG + '"')
+
+  // THE INTERPRETER OF THIS MACHINE. On Windows the given path IS a node
+  // executable and is taken as it is. On POSIX that Windows path is not a name
+  // the resolver recognises (POSIX does not split a path on backslashes), so
+  // the resolver looks the real node up - and finds the one that runs this
+  // test. Either way the record must name a REAL node, never the app.
+  const expectedNode = process.platform === 'win32' ? NODE : process.execPath
+  assert.equal(plan.nodePath, expectedNode, 'the plan names the interpreter of this machine')
+  assert.equal(command, '"' + expectedNode + '" "' + SUPERVISOR + '" --config "' + CONFIG + '"')
+  // AND IT REALLY IS AN INTERPRETER ON THIS MACHINE.
+  assert.equal(fs.existsSync(expectedNode), true, 'the interpreter exists: ' + expectedNode)
+  assert.equal(path.isAbsolute(expectedNode), true, 'the interpreter is an absolute path: ' + expectedNode)
+  assert.match(path.basename(expectedNode), /^node(\.exe)?$/i, 'the interpreter is a node: ' + expectedNode)
   assert.equal(command.includes('DeepSeek Harness.exe'), false, 'never the app executable')
   // The guide says so too.
   assert.match(plan.reason, /计划任务/)
@@ -194,6 +206,10 @@ test('WINDOWS: the record names a REAL node — never the app executable', () =>
 })
 
 test('WINDOWS: a refused scheduled task degrades to a startup-folder .cmd with the real node', (t) => {
+  if (process.platform !== 'win32') {
+    t.skip('the scheduled task is a Windows mechanism - POSIX has no schtasks that could refuse it')
+    return
+  }
   const { stateDir, startupDir } = fixture(t, 'windows-degrade')
   const exec = fakeExecutor({ failCreate: true })
 

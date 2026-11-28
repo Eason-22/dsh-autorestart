@@ -34,6 +34,17 @@ import {
   writeBackupMeta,
 } from '../lib/backup.js';
 
+/**
+ * WHAT THE FIXTURE LINK REALLY IS ON THIS MACHINE.
+ *
+ * The production rule is in lib/backup.js (collectLinkedPlugins):
+ * `platform === 'win32' && path.isAbsolute(raw)` -> 'junction'. A Windows
+ * junction reports an ABSOLUTE target; POSIX has no junction at all - the very
+ * same fixture is a symbolic link there and is labelled 'symbolic-link'. The
+ * test says the truth of THIS platform, and both are the same kind of link.
+ */
+const LINK_KIND = process.platform === 'win32' ? 'junction' : 'symbolic-link';
+
 /** A profile-looking tree and an empty backups directory. */
 function fixture(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ar-backup-'));
@@ -258,7 +269,9 @@ function linkFixture(t) {
     'utf8',
   );
   fs.writeFileSync(path.join(profile, 'cordis.patch.yml'), 'insert:\n  - id: demo\n', 'utf8');
-  // A junction needs no administrator rights on Windows (a symlink does).
+  // A junction needs no administrator rights on Windows (a symlink does). On
+  // POSIX there is no junction at all: the type is ignored and the very same
+  // call makes a symbolic link - which is the same kind of link.
   fs.symlinkSync(dev, path.join(profile, 'node_modules', 'linked-plugin'), 'junction');
   const storage = path.join(base, 'storage');
   fs.mkdirSync(storage, { recursive: true });
@@ -280,7 +293,7 @@ test('collectLinkedPlugins: a junction is found, a real directory is not', (t) =
   assert.equal(collected.links.length, 1, 'only the junction is a link');
   const link = collected.links[0];
   assert.equal(link.name, 'linked-plugin');
-  assert.equal(link.kind, 'junction', 'a Windows junction is reported as one');
+  assert.equal(link.kind, LINK_KIND, 'the link is reported with the kind this platform really has');
   assert.equal(link.exists, true);
   assert.equal(link.readable, true);
   assert.equal(link.files, 2, 'the target holds two files');
@@ -320,7 +333,7 @@ test('createBackup: the contents of a linked plugin go into the backup and into 
   assert.equal(manifest.links.length, 1);
   const recorded = manifest.links[0];
   assert.equal(recorded.name, 'linked-plugin');
-  assert.equal(recorded.kind, 'junction');
+  assert.equal(recorded.kind, LINK_KIND, 'the manifest records the kind this platform really has');
   assert.equal(recorded.exists, true);
   assert.equal(recorded.copied, true);
   assert.equal(recorded.files, 2, 'the file count of the copied contents');

@@ -37,6 +37,7 @@
     "client.js",
     "lib/**/*.js",
     "supervisor/supervisor.js",
+    "tools/**",
     "scripts/build-icon.mjs",
     "scripts/clear-dsh-auth-cookies.mjs",
     "scripts/cleanup-shell-backups.mjs",

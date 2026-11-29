@@ -245,6 +245,14 @@ import {
   writeRecoveryState,
 } from './lib/plugin-recover.js'
 import {
+  STARTUP_OK_DELAY_MS,
+  classifyStartupFailure,
+  detectPreviousCrash,
+  readBootState,
+  writeBootOk,
+  writeBootStarting,
+} from './lib/boot-state.js'
+import {
   buildCustomCommand,
   buildWatchScript,
   confirmWatcherAlive,
@@ -2308,6 +2316,506 @@ export function profileDirInfo(options = {}) {
  */
 function backupsDirFor(dir) {
   return backupsRoot(typeof dir === 'string' ? dir : '')
+}
+
+/* ------------------------------------------------------------------------- *
+ * THE BOOT MARKER AND THE AUTOMATIC ROLLBACK (task T3).
+ *
+ * WHY THIS EXISTS: "the last boot did not finish" is the one fact that decides
+ * whether an automatic rollback may run. The checkpoint knows about sessions,
+ * not about the host process, so it cannot answer it. `lib/boot-state.js` keeps
+ * that answer on disk: the plugin writes 'starting' when it comes up and 'ok'
+ * when the startup really finished. The next boot that still finds 'starting'
+ * knows that the previous one died.
+ *
+ * TWO RULES THAT ARE NOT NEGOTIABLE:
+ *
+ *   ① NOTHING IN HERE MAY THROW. The plugin has to load even when the disk is
+ *      broken — a crash during the rescue is worse than the crash it rescues.
+ *      Every step is therefore wrapped and every failure is reported.
+ *   ② THE BROKEN CONFIGURATION IS SAVED BEFORE THE ROLLBACK. An automatic
+ *      rollback replaces the live profile; if the judgement was wrong, the only
+ *      way back is a copy of what was there. Saving it first is what makes the
+ *      rollback reversible — and if saving it FAILS, the rollback does not run
+ *      at all: without a way back, a wrong judgement would be unrecoverable.
+ * ------------------------------------------------------------------------- */
+
+/** The record of the last automatic rollback (in the state directory). */
+export const AUTO_ROLLBACK_RECORD_FILE = 'last-auto-rollback.json'
+
+/** Where the broken configuration is copied before an automatic rollback. */
+export const PRE_AUTO_ROLLBACK_DIR = 'pre-auto-rollback'
+
+/** The message of a thrown value, as a plain string. */
+function bootErrorText(error) {
+  if (error === null || error === undefined) return 'unknown error'
+  if (typeof error === 'object' && typeof error.message === 'string' && error.message !== '') return error.message
+  return String(error)
+}
+
+/** A fresh id for one boot of this host. */
+function newBootId() {
+  try {
+    if (crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  } catch { /* the timestamp below is good enough */ }
+  return String(Date.now()) + '-' + String(process.pid)
+}
+
+/**
+ * WHICH PROFILE A BOOT BELONGS TO, AS A SHORT FINGERPRINT.
+ *
+ * WHY IT TRAVELS IN THE BOOT ID: the boot marker lives in the state directory,
+ * and ONE state directory serves every profile of one DSH_HOME. Without this
+ * fingerprint the crash of profile A would make profile B roll back — a
+ * rollback into a profile nobody asked about. The fingerprint rides inside the
+ * boot id because that is the one free-form field of the record, and that
+ * record is exactly what the next boot reads to decide "did the previous boot
+ * die".
+ *
+ * The profile DIRECTORY is what is fingerprinted, never an environment
+ * variable: the directory says where the write actually lands, while the
+ * environment can name a different profile than the one in use.
+ *
+ * @param {string} profileDir the profile directory of this host
+ * @returns {string} 16 hex characters, or '' when the profile is unknown
+ */
+export function profileBindingOf(profileDir) {
+  if (typeof profileDir !== 'string' || profileDir.trim() === '') return ''
+  try {
+    const normalized = path.resolve(profileDir.trim()).replace(/[\\/]+$/, '').toLowerCase()
+    return crypto.createHash('sha1').update(normalized).digest('hex').slice(0, 16)
+  } catch {
+    return ''
+  }
+}
+
+/** The profile fingerprint a boot id carries (its last '@' section). */
+function bindingOfBootId(bootId) {
+  if (typeof bootId !== 'string' || bootId === '') return ''
+  const at = bootId.lastIndexOf('@')
+  if (at < 0) return ''
+  return bootId.slice(at + 1)
+}
+
+/**
+ * IS THIS DIRECTORY INSIDE THE TEMPORARY DIRECTORY?
+ *
+ * The automatic rollback writes into the LIVE profile. A test run that pointed
+ * it at the machine's real profile would overwrite what the user is working
+ * with — the accident this repository has been bitten by before. The answer is
+ * used to refuse the rollback, loudly, DURING A TEST RUN ONLY: a real host
+ * (the desktop one included) rolls back as it is asked to.
+ */
+function isInsideTempDir(dir) {
+  if (typeof dir !== 'string' || dir.trim() === '') return false
+  try {
+    const normal = (value) => path.resolve(value).replace(/[\\/]+$/, '').toLowerCase()
+    const base = normal(os.tmpdir())
+    const full = normal(dir)
+    return full === base || full.startsWith(base + path.sep) || full.startsWith(base + '/')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * THE TAIL OF THE PREVIOUS BOOT'S LOG.
+ *
+ * It is only used to CLASSIFY the failure. When the log cannot be found the
+ * classification is 'unknown' — a guess would send the reader to the wrong
+ * file, which is worse than saying "I do not know".
+ *
+ * @param {string} logsDir where the startup logs live
+ * @param {object} fsImpl the filesystem to read with
+ * @param {number} before only logs older than this describe the previous boot
+ * @returns {string}
+ */
+function readStartupLogTail(logsDir, fsImpl, before) {
+  if (typeof logsDir !== 'string' || logsDir.trim() === '') return ''
+  try {
+    const log = findLatestStartupLog(logsDir.trim(), { before, fs: fsImpl })
+    if (log === null || log === undefined || typeof log.path !== 'string') return ''
+    const text = String(fsImpl.readFileSync(log.path, 'utf8'))
+    return text.slice(-64_000)
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * COPY THE BROKEN CONFIGURATION SOMEWHERE IT CAN BE FOUND AGAIN.
+ *
+ * The three configuration files are what a rollback replaces, so they are what
+ * has to survive one. The copy is read back before the rollback is allowed:
+ * a copy that cannot be read is no copy at all, and without a copy there is no
+ * way back.
+ *
+ * @param {string} stateDir the state directory
+ * @param {string} profileDir the profile that is about to be overwritten
+ * @param {object} fsImpl the filesystem to work with
+ * @param {number} at the moment of the rollback (the folder name)
+ * @returns {{ ok: boolean, dir: string, saved: string[], error: string|null }}
+ */
+function saveBrokenConfigBeforeRollback(stateDir, profileDir, fsImpl, at) {
+  if (profileDir === '') {
+    return {
+      ok: false,
+      dir: '',
+      saved: [],
+      error: 'the profile directory is unknown, so the broken configuration cannot be saved',
+    }
+  }
+  const dir = path.join(stateDir, PRE_AUTO_ROLLBACK_DIR, String(at))
+  try {
+    fsImpl.mkdirSync(dir, { recursive: true })
+  } catch (error) {
+    return {
+      ok: false,
+      dir,
+      saved: [],
+      error: 'the broken configuration could not be saved: ' + bootErrorText(error),
+    }
+  }
+  const saved = []
+  for (const name of CONFIG_FILES) {
+    const from = path.join(profileDir, name)
+    let exists = false
+    try { exists = fsImpl.existsSync(from) === true } catch { exists = false }
+    if (!exists) continue
+    try {
+      fsImpl.copyFileSync(from, path.join(dir, name))
+    } catch (error) {
+      return {
+        ok: false,
+        dir,
+        saved,
+        error: 'the broken configuration could not be saved (' + name + '): ' + bootErrorText(error),
+      }
+    }
+    saved.push(name)
+  }
+  if (saved.length === 0) {
+    // NOTHING WAS SAVED, SO THERE IS NO WAY BACK. A rollback that cannot be
+    // undone must not run: a wrong judgement would then be unrecoverable.
+    return {
+      ok: false,
+      dir,
+      saved,
+      error: 'the profile holds none of the three configuration files, so there is no way back',
+    }
+  }
+  for (const name of saved) {
+    let size = -1
+    try { size = fsImpl.statSync(path.join(dir, name)).size } catch { size = -1 }
+    if (size < 0) {
+      return {
+        ok: false,
+        dir,
+        saved,
+        error: 'the saved copy of ' + name + ' could not be read back',
+      }
+    }
+  }
+  return { ok: true, dir, saved, error: null }
+}
+
+/**
+ * THE COPY THE ROLLBACK USES.
+ *
+ * A copy a boot has already proven comes first. When there is none, the newest
+ * copy is used — and the answer says `verified: false`, because "newest" is
+ * not "good": it may well be the very copy that broke.
+ *
+ * @param {string} backupsDir the backups root
+ * @param {object} log the logger
+ * @returns {{ dir: string, verified: boolean }}
+ */
+function chooseRollbackTarget(backupsDir, log) {
+  try {
+    const knownGood = latestKnownGood(backupsDir)
+    if (knownGood !== null && knownGood !== undefined && typeof knownGood.dir === 'string' && knownGood.dir !== '') {
+      return { dir: knownGood.dir, verified: true }
+    }
+  } catch (error) {
+    log.warn('the proven copy could not be looked up:', bootErrorText(error))
+  }
+  try {
+    const backups = listBackups(backupsDir)
+    const newest = Array.isArray(backups) ? backups[0] : null
+    if (newest !== null && newest !== undefined && typeof newest.dir === 'string' && newest.dir !== '') {
+      return { dir: newest.dir, verified: false }
+    }
+  } catch (error) {
+    log.warn('the copies could not be listed:', bootErrorText(error))
+  }
+  return { dir: '', verified: false }
+}
+
+/**
+ * WRITE DOWN WHAT THE AUTOMATIC ROLLBACK DID.
+ *
+ * Atomic (the same writer the restart verdict uses): a half-written record
+ * would be read as "the rollback did not happen", which is the wrong answer.
+ *
+ * @param {string} stateDir the state directory
+ * @param {object} record the record to write
+ * @returns {{ ok: boolean, error: string|null }}
+ */
+function writeAutoRollbackRecord(stateDir, record) {
+  const target = path.join(stateDir, AUTO_ROLLBACK_RECORD_FILE)
+  try {
+    fs.mkdirSync(stateDir, { recursive: true })
+  } catch { /* the write below reports the real problem */ }
+  try {
+    return writeTextFileAtomic(target, JSON.stringify(record, null, 2) + '\n')
+  } catch (error) {
+    return { ok: false, error: bootErrorText(error) }
+  }
+}
+
+/**
+ * THE BOOT MARKER, AND THE AUTOMATIC ROLLBACK THAT FOLLOWS A CRASHED BOOT.
+ *
+ * EXPORTED so a test can drive the whole thing without a host: the clock, the
+ * timer, the filesystem and the boot-state calls can all be replaced.
+ *
+ * THE CONTRACT: this function NEVER THROWS. It answers what it did, and every
+ * failure is in the answer (`error`) and in the log.
+ *
+ * @param {{
+ *   stateDir?: string,
+ *   profileDir?: string,
+ *   backupsDir?: string,
+ *   logsDir?: string,
+ *   isNewBoot?: boolean,
+ *   bootId?: string,
+ *   log?: { info: Function, warn: Function, error: Function },
+ *   fs?: object,
+ *   bootState?: object,
+ *   setTimeout?: Function,
+ *   now?: () => number,
+ * }} [options]
+ * @returns {object} the outcome
+ */
+export function runBootStateWiring(options = {}) {
+  const settings = options !== null && typeof options === 'object' ? options : {}
+  const stateDir = typeof settings.stateDir === 'string' ? settings.stateDir.trim() : ''
+  const fsImpl = settings.fs !== null && typeof settings.fs === 'object' ? settings.fs : fs
+  const log = settings.log !== null && typeof settings.log === 'object'
+    ? settings.log
+    : { info: () => {}, warn: () => {}, error: () => {} }
+  const boot = {
+    detectPreviousCrash,
+    readBootState,
+    writeBootStarting,
+    writeBootOk,
+    classifyStartupFailure,
+    ...(settings.bootState !== null && typeof settings.bootState === 'object' ? settings.bootState : {}),
+  }
+  const setTimer = typeof settings.setTimeout === 'function' ? settings.setTimeout : setTimeout
+  const now = typeof settings.now === 'function' ? settings.now : () => Date.now()
+  const profileDir = typeof settings.profileDir === 'string' ? settings.profileDir.trim() : ''
+  const backupsDir = typeof settings.backupsDir === 'string' && settings.backupsDir.trim() !== ''
+    ? settings.backupsDir.trim()
+    : backupsDirFor(stateDir)
+  const logsDir = typeof settings.logsDir === 'string' && settings.logsDir.trim() !== ''
+    ? settings.logsDir.trim()
+    : resolveStartupLogsDir()
+  const outcome = {
+    ok: false,
+    skipped: null,
+    stateDir,
+    bootId: null,
+    profileBinding: profileBindingOf(profileDir),
+    crashed: false,
+    crashedSince: null,
+    classification: 'unknown',
+    rolledBack: false,
+    verified: false,
+    target: null,
+    savedBrokenTo: null,
+    restored: [],
+    error: null,
+  }
+  if (stateDir === '') {
+    outcome.error = 'there is no state directory, so the boot cannot be recorded'
+    return outcome
+  }
+  // A RELOAD IS NOT A BOOT. The marker of this process is already on disk, and
+  // reading it as a crash would roll back a perfectly good profile.
+  if (settings.isNewBoot === false) {
+    outcome.ok = true
+    outcome.skipped = 'this is not a new boot (the plugin was reloaded in the same process)'
+    return outcome
+  }
+
+  // (1) THE PREVIOUS BOOT.
+  let previous = null
+  try {
+    previous = boot.detectPreviousCrash(stateDir)
+  } catch (error) {
+    previous = { crashed: false }
+    log.warn('the previous boot could not be read:', bootErrorText(error))
+  }
+  if (previous !== null && previous !== undefined && previous.crashed === true) {
+    outcome.crashed = true
+    outcome.crashedSince = Number.isFinite(previous.since) ? previous.since : null
+    // THE CRASH MUST BELONG TO THIS PROFILE. One state directory serves every
+    // profile of one DSH_HOME, so a crash of profile A must not make profile B
+    // roll back.
+    if (bindingOfBootId(previous.bootId) !== outcome.profileBinding) {
+      outcome.crashed = false
+      outcome.skipped = 'the crash on disk belongs to another profile'
+    }
+  }
+  if (outcome.crashed) {
+    // THE SAME PROCESS IS NOT A CRASH. A reload in a running host leaves the
+    // marker of THIS process on the disk; reading that as a crash would undo a
+    // profile that is perfectly fine.
+    let record = null
+    try { record = boot.readBootState(stateDir) } catch { record = null }
+    if (record !== null && record !== undefined && record.pid === process.pid) {
+      outcome.crashed = false
+      outcome.skipped = 'the marker on disk was written by this very process'
+    }
+  }
+
+  // (2) THE MARKER OF THIS BOOT.
+  const baseBootId = typeof settings.bootId === 'string' && settings.bootId !== ''
+    ? settings.bootId
+    : newBootId()
+  const bootId = baseBootId + '@' + outcome.profileBinding
+  outcome.bootId = bootId
+  let started = null
+  try {
+    started = boot.writeBootStarting(stateDir, { at: now(), bootId, pid: process.pid })
+  } catch (error) {
+    started = { ok: false, error: bootErrorText(error) }
+    log.warn('the boot could not be recorded:', bootErrorText(error))
+  }
+  const markerWritten = started !== null && started !== undefined && started.ok === true
+  if (!markerWritten) {
+    outcome.error = started && started.error ? String(started.error) : 'the boot marker could not be written'
+    log.warn('the boot marker could not be written:', outcome.error)
+  } else {
+    // (3) THE TIMER: THIRTY SECONDS LATER THE BOOT IS 'ok'.
+    // It is armed ONLY after the 'starting' marker really landed: a timer that
+    // wrote 'ok' over a record this boot never wrote would be a lie.
+    let timer = null
+    try {
+      timer = setTimer(() => {
+        try {
+          const written = boot.writeBootOk(stateDir, { at: now(), bootId })
+          if (written === null || written === undefined || written.ok !== true) {
+            log.warn('the boot could not be marked as finished:', written && written.error ? String(written.error) : 'unknown')
+          }
+        } catch (error) {
+          log.warn('the boot could not be marked as finished:', bootErrorText(error))
+        }
+      }, STARTUP_OK_DELAY_MS)
+    } catch (error) {
+      log.warn('the boot timer could not be armed:', bootErrorText(error))
+      timer = null
+    }
+    // THE TIMER MUST NOT HOLD THE PROCESS. A referenced 30-second timer keeps a
+    // finished process alive for half a minute, and the host has to be able to
+    // leave the moment it is done.
+    if (timer !== null && timer !== undefined && typeof timer.unref === 'function') {
+      try { timer.unref() } catch { /* a timer without unref is not a reason to fail the boot */ }
+    }
+  }
+
+  if (!outcome.crashed) {
+    outcome.ok = markerWritten
+    return outcome
+  }
+
+  // (4) THE AUTOMATIC ROLLBACK.
+  const record = {
+    at: now(),
+    crashedSince: outcome.crashedSince,
+    classification: 'unknown',
+    target: null,
+    verified: false,
+    savedBrokenTo: null,
+    restored: [],
+    ok: false,
+    error: null,
+  }
+  // (4a) THE CLASSIFICATION — what the log says, never a guess.
+  const tail = readStartupLogTail(logsDir, fsImpl, now())
+  try {
+    record.classification = boot.classifyStartupFailure(tail)
+  } catch (error) {
+    record.classification = 'unknown'
+    log.warn('the startup failure could not be classified:', bootErrorText(error))
+  }
+  outcome.classification = record.classification
+
+  // (4b) THE BROKEN CONFIGURATION IS SAVED FIRST.
+  // A TEST RUN NEVER WRITES INTO A DIRECTORY OUTSIDE THE TEMPORARY DIRECTORY:
+  // the live profile of the machine is not a test fixture. A real host — the
+  // desktop one included — rolls back as it is asked to.
+  if (process.env.NODE_TEST_CONTEXT && !isInsideTempDir(profileDir)) {
+    record.error = 'a test run may not roll back into a directory outside the temporary directory'
+    outcome.error = record.error
+    writeAutoRollbackRecord(stateDir, record)
+    log.error(record.error)
+    return outcome
+  }
+  const saved = saveBrokenConfigBeforeRollback(stateDir, profileDir, fsImpl, record.at)
+  if (!saved.ok) {
+    record.error = saved.error
+    outcome.error = saved.error
+    writeAutoRollbackRecord(stateDir, record)
+    log.error('the broken configuration could not be saved, so nothing was rolled back:', saved.error)
+    return outcome
+  }
+  record.savedBrokenTo = saved.dir
+  outcome.savedBrokenTo = saved.dir
+
+  // (4c) THE COPY THE ROLLBACK USES.
+  const target = chooseRollbackTarget(backupsDir, log)
+  record.target = target.dir === '' ? null : target.dir
+  record.verified = target.verified
+  outcome.target = record.target
+  outcome.verified = target.verified
+  if (target.dir === '') {
+    record.error = 'there is no copy to roll back to'
+    outcome.error = record.error
+    writeAutoRollbackRecord(stateDir, record)
+    log.error('the previous boot did not finish and there is no copy to roll back to')
+    return outcome
+  }
+
+  // (4d) THE ROLLBACK.
+  let restored = null
+  try {
+    restored = restoreBackup({ backupDir: target.dir, profileDir })
+  } catch (error) {
+    restored = { ok: false, restored: [], error: bootErrorText(error) }
+  }
+  record.restored = restored !== null && restored !== undefined && Array.isArray(restored.restored)
+    ? restored.restored
+    : []
+  record.ok = restored !== null && restored !== undefined && restored.ok === true
+  record.error = record.ok ? null : (restored && restored.error ? String(restored.error) : 'the restore failed')
+  writeAutoRollbackRecord(stateDir, record)
+  outcome.rolledBack = record.ok
+  outcome.restored = record.restored
+  outcome.error = record.error
+  outcome.ok = true
+  if (record.ok) {
+    log.warn('the previous boot did not finish: the profile was rolled back', {
+      target: record.target,
+      verified: record.verified,
+      restored: record.restored,
+      savedBrokenTo: record.savedBrokenTo,
+    })
+  } else {
+    log.error('the previous boot did not finish and the profile could not be rolled back:', record.error)
+  }
+  return outcome
 }
 
 /**
@@ -15326,6 +15834,25 @@ export function apply(ctx, rawConfig, options = {}) {
 
   // Record this boot in the checkpoint even when there is nothing to recover.
   persistSafely(runtime)
+
+  // THE BOOT MARKER (task T3). The plugin writes 'starting' and, thirty
+  // seconds later, 'ok' — so the next boot can tell whether the previous one
+  // finished. A boot that finds 'starting' rolls the profile back
+  // automatically (the broken configuration is saved first, so the rollback
+  // can be undone).
+  // NOTHING HERE MAY THROW: the plugin has to load even when the disk is
+  // broken — a crash during the rescue is worse than the crash it rescues.
+  try {
+    runBootStateWiring({
+      stateDir: runtime.stateDir,
+      profileDir: runtime.profileDir.dir ?? '',
+      isNewBoot: runtime.isNewBoot === true,
+      bootState: options.bootState,
+      log,
+    })
+  } catch (error) {
+    log.warn('the boot could not be recorded:', String(error))
+  }
 
   // THE LAST STAGE OF THE RESTART: this host IS the new one, so the interface
   // says "back — carrying on". Written here (not after the recovery) so a boot

@@ -1,0 +1,37 @@
+# dsh-autorestart - the Linux desktop entry for the out-of-DSH rescue console.
+#
+# THIS FILE IS A TEMPLATE. It is copied onto the desktop by
+# tools/rescue/install-shortcut.mjs, which replaces the two lines below
+# (Exec= and Icon=) with the real absolute paths. The two tokens in them
+# are:
+#
+#   __DSH_RESCUE_EXEC__  the command line that starts the launcher
+#   __DSH_RESCUE_ICON__  the absolute path of the icon (the Icon= line is
+#                        dropped when the package ships no icon)
+#
+# Only the two LINES are replaced. A blind "replace every occurrence"
+# would rewrite this comment as well - which is what happened the first
+# time this ran on a real Linux desktop.
+#
+# WHY A .desktop FILE AND NOT A SHORTCUT: on Linux there is no such thing as
+# a .lnk. A .desktop file is the standard: the desktop shows it, and
+# double-clicking it runs the Exec line.
+#
+# WHY THE INSTALLER ALSO RUNS "gio set ... metadata::trusted true": GNOME
+# refuses to launch a .desktop file that it does not trust, so the file is
+# created, made executable, and then marked as trusted. Without that last
+# step the icon sits on the desktop and does nothing when double-clicked.
+#
+# The Name and the Comment are UTF-8 Chinese on purpose - a .desktop file is
+# read as UTF-8, so Chinese is safe here (unlike a .bat file, which is read
+# with the console code page).
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DSH救援
+Comment=DSH 局外救援台（DSH 起不来时用这个）
+Exec=__DSH_RESCUE_EXEC__
+Icon=__DSH_RESCUE_ICON__
+Terminal=false
+Categories=Utility;
+StartupNotify=false

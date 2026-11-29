@@ -1,0 +1,796 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSH 局外救援台</title>
+<style>
+  /* ---------------------------------------------------------------------------
+     局外救援台 —— 单文件页面，不加载任何外部资源（DSH 起不来的时候没有网）。
+
+     版式是「双栏卡片」（方案 B）：左边一列先给结论，右边一列是快照历史。
+     样式只有三件事要做好：
+       1. 两栏在窄屏上叠成一栏，左边在上（860px 以下）；
+       2. 原生 <dialog> 在模态时把滚动关在框里（overscroll-behavior）；
+       3. 深浅色都读得清（prefers-color-scheme）。
+  --------------------------------------------------------------------------- */
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --panel-2: #f2f4f7;
+    --ink: #16181d;
+    --ink-soft: #5b6270;
+    --ink-faint: #7d8593;
+    --line: #d9dde4;
+    --line-strong: #b9c0cb;
+    --accent: #2f6fd0;
+    --accent-bg: #eaf1fc;
+    --ok: #1f7a45;
+    --ok-bg: #e6f4ec;
+    --warn: #9a6100;
+    --warn-bg: #fbf0dc;
+    --bad: #b3261e;
+    --bad-bg: #fbe9e7;
+    --radius: 10px;
+    --radius-sm: 7px;
+    --font-mono: "Cascadia Mono", Consolas, "JetBrains Mono", ui-monospace, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a;
+      --panel: #1c1f25;
+      --panel-2: #23272e;
+      --ink: #e8eaee;
+      --ink-soft: #a3abb8;
+      --ink-faint: #838b98;
+      --line: #333944;
+      --line-strong: #454d5b;
+      --accent: #7fb0ff;
+      --accent-bg: #1b2735;
+      --ok: #5cc98a;
+      --ok-bg: #16281e;
+      --warn: #e2b45c;
+      --warn-bg: #2b2317;
+      --bad: #ff8a80;
+      --bad-bg: #2d1a19;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 1.5rem clamp(1rem, 4vw, 3rem) 3rem;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  main { max-width: 72rem; margin: 0 auto; }
+  h1 { font-size: 1.6rem; margin: 0 0 .35rem; }
+  .lead { margin: 0 0 1.5rem; color: var(--ink-soft); max-width: 62ch; }
+
+  /* 双栏：窄屏（<860px）叠成一栏，左栏在上（它在 DOM 里排前面）。 */
+  .b-grid { display: grid; gap: 1.1rem; grid-template-columns: 1fr; }
+  @media (min-width: 860px) {
+    .b-grid { grid-template-columns: minmax(0, 0.86fr) minmax(0, 1.14fr); align-items: start; }
+  }
+  .col { min-width: 0; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 1.1rem 1.15rem;
+  }
+  .card + .card { margin-top: 1.1rem; }
+  .col > .card:first-child { margin-top: 0; }
+  .card-label {
+    font-size: .72rem;
+    font-weight: 700;
+    letter-spacing: .09em;
+    text-transform: uppercase;
+    color: var(--ink-faint);
+  }
+  .card h3 { font-size: 1.02rem; margin: .4rem 0 0; }
+  .card-note { margin: .4rem 0 0; font-size: .84rem; color: var(--ink-soft); }
+  .card-hint { margin: .5rem 0 0; font-size: .79rem; color: var(--ink-faint); }
+
+  /* 左上主卡：现在什么情况 */
+  .verdict { display: flex; align-items: center; gap: .75rem; margin-top: .8rem; }
+  .verdict .ring {
+    flex: none;
+    width: 2.6rem; height: 2.6rem;
+    border-radius: 50%;
+    display: grid; place-items: center;
+    background: var(--panel-2);
+    color: var(--ink-soft);
+    font-size: 1.15rem;
+    font-weight: 700;
+  }
+  .verdict .ring.ok { background: var(--ok-bg); color: var(--ok); }
+  .verdict .ring.bad { background: var(--bad-bg); color: var(--bad); }
+  .verdict .what { font-size: .92rem; font-weight: 600; }
+  .verdict .why { font-size: .82rem; color: var(--ink-soft); margin-top: .1rem; }
+
+  .kv {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: .42rem .9rem;
+    margin: 1rem 0 0;
+    font-size: .84rem;
+  }
+  .kv dt { color: var(--ink-faint); white-space: nowrap; }
+  .kv dd { margin: 0; color: var(--ink-soft); overflow-wrap: anywhere; }
+
+  /* 左中主卡：建议回到这一份（高亮底色） */
+  .target-card { background: var(--accent-bg); border-color: var(--accent); }
+  .target-card .card-label { color: var(--accent); }
+  .target-time {
+    font-family: var(--font-mono);
+    font-size: 1.02rem;
+    font-weight: 600;
+    margin-top: .45rem;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .target-note {
+    margin-top: .55rem;
+    font-size: .83rem;
+    color: var(--ink-soft);
+    display: flex;
+    gap: .4rem;
+    align-items: flex-start;
+  }
+  .target-note .mark { flex: none; font-weight: 700; }
+  .target-actions { display: flex; gap: .5rem; margin-top: .95rem; flex-wrap: wrap; }
+
+  /* 救命开关 */
+  .switch {
+    display: inline-flex;
+    align-items: center;
+    gap: .45rem;
+    margin-top: .9rem;
+    font-size: .85rem;
+  }
+  .switch input { width: 1rem; height: 1rem; accent-color: var(--accent); }
+  .switch input[disabled] { cursor: not-allowed; }
+
+  /* 按钮 */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    padding: .38rem .8rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--line-strong);
+    background: var(--panel);
+    color: var(--ink-soft);
+    font: inherit;
+    font-size: .82rem;
+    font-weight: 550;
+    cursor: pointer;
+  }
+  .btn:hover { background: var(--panel-2); color: var(--ink); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent); color: #fff; filter: brightness(1.08); }
+  .btn-danger { border-color: var(--bad); color: var(--bad); }
+  .btn-danger:hover { background: var(--bad-bg); color: var(--bad); }
+  .btn[disabled] { opacity: .5; cursor: not-allowed; }
+
+  /* 小标签 */
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: .25rem;
+    padding: .08rem .45rem;
+    border-radius: 999px;
+    font-size: .72rem;
+    font-weight: 600;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .chip-ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+  .chip-warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
+  .chip-muted { background: var(--panel-2); color: var(--ink-faint); border-color: var(--line); }
+  .chip-accent { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+
+  /* 右栏：快照卡片列表 */
+  .snap-list { margin: .75rem 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: .5rem; }
+  .snap-item {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: .35rem .8rem;
+    align-items: center;
+    padding: .62rem .8rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+  }
+  .snap-item:hover { border-color: var(--line-strong); background: var(--panel-2); }
+  .snap-item .when { font-size: .87rem; font-weight: 600; display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+  .snap-item .meta {
+    font-size: .76rem;
+    color: var(--ink-faint);
+    display: flex;
+    gap: .5rem;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .snap-item .meta .note-inline { color: var(--ink-faint); }
+  .snap-item .tools { display: flex; gap: .28rem; }
+  .snap-item .tools .btn { padding: .22rem .55rem; font-size: .76rem; }
+  .mono { font-family: var(--font-mono); font-size: .92em; color: var(--ink-soft); }
+  .empty { padding: .8rem .2rem; color: var(--ink-soft); font-size: .86rem; }
+  .result { margin: .55rem 0 0; font-size: .86rem; overflow-wrap: anywhere; }
+  .result.ok { color: var(--ok); }
+  .result.bad { color: var(--bad); }
+
+  /* 对比弹窗里的小表 */
+  .diff-table { width: 100%; border-collapse: collapse; font-size: .8rem; margin-top: .6rem; }
+  .diff-table th, .diff-table td { text-align: left; padding: .35rem .45rem; border-block-end: 1px solid var(--line); vertical-align: top; }
+  .diff-table thead th { color: var(--ink-faint); font-size: .74rem; font-weight: 600; }
+  .diff-table tbody th { font-weight: 500; color: var(--ink-faint); white-space: nowrap; }
+  .diff-table td { overflow-wrap: anywhere; }
+
+  .visually-hidden {
+    position: absolute; inline-size: 1px; block-size: 1px;
+    margin: -1px; padding: 0; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap; border: 0;
+  }
+
+  /* 原生模态框：把滚动关在框里，不去锁 body 的滚动 */
+  dialog {
+    max-inline-size: min(34rem, 92vw);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    color: var(--ink);
+    padding: 1.25rem;
+  }
+  dialog[open] { display: block; }
+  dialog::backdrop { background: rgb(0 0 0 / .45); }
+  dialog:modal { overscroll-behavior: contain; }
+  dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
+  dialog h1 { font-size: 1.15rem; margin: 0 0 .6rem; }
+  dialog p { margin: 0 0 1rem; color: var(--ink-soft); overflow-wrap: anywhere; }
+  dialog form { display: flex; gap: .6rem; justify-content: flex-end; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>DSH 局外救援台</h1>
+    <p class="lead">DSH 完全起不来的时候，这个页面照样能用：它只读本机的快照目录，不依赖 DSH 运行时，也不会删任何快照。左边先说清出了什么事、建议回到哪一份，右边是全部快照。</p>
+  </header>
+
+  <section id="problems" class="card problem" hidden aria-labelledby="problems-title" style="margin-bottom:1.1rem">
+    <div class="card-label" id="problems-title">有路径不可达</div>
+    <ul id="problems-list" style="margin:.5rem 0 0;padding-left:1.2rem"></ul>
+  </section>
+
+  <div class="b-grid">
+
+    <!-- ── 左栏：结论 ───────────────────────────────────────────── -->
+    <div class="col">
+
+      <section class="card" aria-labelledby="situation-title">
+        <div class="card-label" id="situation-title">现在什么情况</div>
+        <div class="verdict">
+          <div class="ring" id="verdict-ring" aria-hidden="true">?</div>
+          <div>
+            <div class="what" id="verdict-what">读取中…</div>
+            <div class="why" id="verdict-why">读取中…</div>
+          </div>
+        </div>
+        <dl class="kv">
+          <dt>判定依据</dt>
+          <dd id="fact-basis">读取中…</dd>
+          <dt>可能原因</dt>
+          <dd id="fact-cause">读取中…</dd>
+          <dt>最后正常</dt>
+          <dd id="fact-last-ok">读取中…</dd>
+        </dl>
+      </section>
+
+      <section class="card target-card" aria-labelledby="target-title">
+        <div class="card-label" id="target-title">建议回到这一份</div>
+        <div class="target-time" id="target-time">读取中…</div>
+        <div class="target-note">
+          <span class="mark" id="target-mark" aria-hidden="true"></span>
+          <span id="target-note">读取中…</span>
+        </div>
+        <div class="target-actions">
+          <button type="button" class="btn btn-primary" id="target-rollback" disabled>回滚到这一份</button>
+          <button type="button" class="btn" id="target-diff" disabled>先看看差在哪</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="safe-title">
+        <div class="card-label">救命开关</div>
+        <h3 id="safe-title">只留核心，先让它起来</h3>
+        <p class="card-note">把其它插件临时摘掉，只留能保证启动的那几个。改之前会先存一份。</p>
+        <label class="switch" for="safe-mode">
+          <input type="checkbox" id="safe-mode" disabled aria-describedby="safe-hint">
+          <span>启用安全模式</span>
+        </label>
+        <p class="card-hint" id="safe-hint">打不开：救援服务只有四个只读的接口和一个回滚，没有「改配置」这一说，所以这个开关现在按不动。要安全模式，等 DSH 起来之后在设置里开。</p>
+      </section>
+
+    </div>
+
+    <!-- ── 右栏：历史 ───────────────────────────────────────────── -->
+    <div class="col">
+
+      <section class="card" aria-labelledby="snapshot-label">
+        <div class="card-label" id="snapshot-label">全部快照 · 读取中…</div>
+        <ul class="snap-list" id="snapshot-list" aria-labelledby="snapshot-label"></ul>
+        <p class="empty" id="snapshot-empty" hidden>这里一份快照都没有，没法回滚。</p>
+      </section>
+
+      <section class="card" aria-labelledby="result-title">
+        <div class="card-label" id="result-title">回滚结果</div>
+        <p class="result" id="rollback-result">还没有回滚过。</p>
+      </section>
+
+      <section class="card" aria-labelledby="paths-title">
+        <div class="card-label" id="paths-title">这台机器上</div>
+        <dl class="kv">
+          <dt>快照数量</dt>
+          <dd id="snapshot-count">读取中…</dd>
+          <dt>快照目录</dt>
+          <dd id="backups-dir">读取中…</dd>
+          <dt>回滚写入的目录</dt>
+          <dd id="profile-dir">读取中…</dd>
+        </dl>
+      </section>
+
+    </div>
+  </div>
+</main>
+
+<!-- 原生模态框：焦点管理、Esc 关闭、遮罩层都由浏览器负责，这里不自己写。 -->
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <h1 id="confirm-title">确认回滚到这份快照？</h1>
+  <p id="confirm-text">回滚会用这份快照覆盖当前的配置目录。</p>
+  <form method="dialog">
+    <button value="cancel" autofocus>取消</button>
+    <button value="rollback" class="btn btn-danger">确认回滚</button>
+  </form>
+</dialog>
+
+<dialog id="diff-dialog" aria-labelledby="diff-title">
+  <h1 id="diff-title">这两份差在哪</h1>
+  <p id="diff-caption">读取中…</p>
+  <div id="diff-body"></div>
+  <form method="dialog">
+    <button value="close" autofocus>知道了</button>
+  </form>
+</dialog>
+
+<script>
+(function () {
+  'use strict';
+
+  var TOKEN = new URLSearchParams(window.location.search).get('t') || '';
+  var pending = null;
+  var snapshots = [];
+  var recommend = null;
+
+  var el = {
+    problems: document.getElementById('problems'),
+    problemsList: document.getElementById('problems-list'),
+    ring: document.getElementById('verdict-ring'),
+    what: document.getElementById('verdict-what'),
+    why: document.getElementById('verdict-why'),
+    factBasis: document.getElementById('fact-basis'),
+    factCause: document.getElementById('fact-cause'),
+    factLastOk: document.getElementById('fact-last-ok'),
+    targetTime: document.getElementById('target-time'),
+    targetMark: document.getElementById('target-mark'),
+    targetNote: document.getElementById('target-note'),
+    targetRollback: document.getElementById('target-rollback'),
+    targetDiff: document.getElementById('target-diff'),
+    snapshotLabel: document.getElementById('snapshot-label'),
+    snapList: document.getElementById('snapshot-list'),
+    empty: document.getElementById('snapshot-empty'),
+    result: document.getElementById('rollback-result'),
+    snapshotCount: document.getElementById('snapshot-count'),
+    backupsDir: document.getElementById('backups-dir'),
+    profileDir: document.getElementById('profile-dir'),
+    dialog: document.getElementById('confirm-dialog'),
+    confirmText: document.getElementById('confirm-text'),
+    diffDialog: document.getElementById('diff-dialog'),
+    diffCaption: document.getElementById('diff-caption'),
+    diffBody: document.getElementById('diff-body')
+  };
+
+  /* 这份快照是被什么留下的。键是快照记录里的 reason，值是给人看的中文。
+     认不出来的键不猜：说「来源没记下来」，把原话摆出来。 */
+  var SOURCES = {
+    'pre-restart': { label: '重启前', kind: 'accent', note: '重启之前自动存下来的。' },
+    'manual-rollback': { label: '回滚前留档', kind: 'muted', note: '回滚之前留的，好让这次回滚能撤回去。' },
+    'before-manual-rollback': { label: '回滚前留档', kind: 'muted', note: '回滚之前留的，好让这次回滚能撤回去。' },
+    'first-install': { label: '安装时留的', kind: 'muted', note: '第一次装上时留的底子。' },
+    'manual': { label: '手动', kind: 'muted', note: '手动存下来的。' },
+    'boot-ok': { label: '启动验证后', kind: 'accent', note: '启动验证通过之后定下来的。' }
+  };
+
+  function formatBytes(bytes) {
+    if (typeof bytes !== 'number' || !isFinite(bytes)) return '未知';
+    if (bytes < 1024) return bytes + ' B';
+    var units = ['KB', 'MB', 'GB'];
+    var value = bytes / 1024;
+    var index = 0;
+    while (value >= 1024 && index < units.length - 1) { value = value / 1024; index += 1; }
+    return value.toFixed(value >= 10 ? 0 : 1) + ' ' + units[index];
+  }
+
+  function formatTime(ms) {
+    if (typeof ms !== 'number' || !isFinite(ms)) return '';
+    var date = new Date(ms);
+    function pad(n) { return n < 10 ? '0' + n : String(n); }
+    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+      + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
+  }
+
+  function text(value) {
+    return document.createTextNode(value);
+  }
+
+  function chip(label, kind) {
+    var span = document.createElement('span');
+    span.className = 'chip chip-' + kind;
+    span.appendChild(text(label));
+    return span;
+  }
+
+  function sourceOf(snapshot) {
+    var key = snapshot && typeof snapshot.reason === 'string' ? snapshot.reason : '';
+    if (Object.prototype.hasOwnProperty.call(SOURCES, key)) return SOURCES[key];
+    return {
+      label: '来源没记下来',
+      kind: 'muted',
+      note: key === ''
+        ? '救援台读到的这份记录里没写它为什么被存下来。'
+        : ('记录里写的原因是「' + key + '」，没有对应的说法。')
+    };
+  }
+
+  /* 「验证过」与「没验证过」必须说死，不许含糊。 */
+  function verifiedChip(snapshot) {
+    if (snapshot.usable === true) return chip('✓ 验证过', 'ok');
+    if (snapshot.hasBootFacts === true) return chip('没通过验证', 'warn');
+    return chip('没验证过', 'warn');
+  }
+
+  function verifiedText(snapshot) {
+    if (snapshot.usable === true) return '验证过';
+    if (snapshot.hasBootFacts === true) return '没通过验证';
+    return '没验证过';
+  }
+
+  function whenOf(snapshot) {
+    if (!snapshot) return '（没有）';
+    return snapshot.atLocal || snapshot.stamp || '（时间没记下来）';
+  }
+
+  function getJson(url) {
+    return fetch(url, { cache: 'no-store' }).then(function (response) {
+      if (!response.ok) throw new Error('接口 ' + url + ' 返回了 ' + response.status);
+      return response.json();
+    });
+  }
+
+  function renderProblems(problems) {
+    if (!problems || problems.length === 0) {
+      el.problems.hidden = true;
+      el.problemsList.textContent = '';
+      return;
+    }
+    el.problems.hidden = false;
+    el.problemsList.textContent = '';
+    problems.forEach(function (problem) {
+      var item = document.createElement('li');
+      item.appendChild(text(problem.message));
+      el.problemsList.appendChild(item);
+    });
+  }
+
+  /* 左上主卡：现在出了什么事。每一句都只说磁盘上真的写着的事。 */
+  function renderSituation(status) {
+    var restart = status.lastRestart;
+    var bootState = status.bootState;
+    var crash = status.previousCrash;
+    var mark = '?';
+    var what = '';
+    var why = '';
+    var basis = '';
+    var cause = '';
+
+    if (restart !== null && restart.result === 'ok') {
+      mark = '✓';
+      what = 'DSH 上次起来过';
+      why = '上一次重启的结果是成功（' + (restart.mode || '未知方式') + '，用时 ' + (restart.durationMs || 0) + ' 毫秒）。';
+      basis = '重启记录写着「成功」。';
+      cause = '没有异常要查。';
+    } else if (restart !== null && restart.result === 'failed') {
+      mark = '!';
+      what = 'DSH 上次没起来';
+      why = '上一次重启的结果是失败。';
+      basis = '重启记录写着「失败」。';
+      cause = restart.reason ? restart.reason : '记录里没写失败的原因。';
+    } else if (crash !== null && crash.crashed === true) {
+      mark = '!';
+      what = 'DSH 上次没起来';
+      why = '启动记录停在「开始启动」，一直没写回「成功」。';
+      basis = '启动记录停在 state: starting。';
+      cause = '记录里没写原因，只能看到它停在 starting。';
+    } else if (restart === null) {
+      mark = '?';
+      what = '还没法判断 DSH 起来过没有';
+      why = '这台机器上没留下任何一次重启的结果。';
+      basis = '没有任何重启记录。';
+      cause = '没有记录，就没有线索。';
+    } else {
+      mark = '!';
+      what = 'DSH 上次没起来';
+      why = '重启开始了，但没人确认它起来过。';
+      basis = '重启记录没有结论。';
+      cause = '记录里没写原因。';
+    }
+
+    el.ring.textContent = mark;
+    el.ring.className = 'ring ' + (mark === '✓' ? 'ok' : (mark === '!' ? 'bad' : ''));
+    el.what.textContent = what;
+    el.why.textContent = why;
+    el.factBasis.textContent = basis;
+    el.factCause.textContent = cause;
+
+    var lastOk = '这台机器上没记下过成功的启动。';
+    if (bootState !== null && bootState.state === 'ok') {
+      var okAt = formatTime(bootState.okAt);
+      lastOk = okAt === '' ? '上一次启动正常完成（时间没记下来）' : ('上一次启动正常完成（' + okAt + '）');
+    } else if (bootState !== null && bootState.okAt) {
+      var seen = formatTime(bootState.okAt);
+      lastOk = seen === '' ? '记下过一次成功的启动' : ('记下过一次成功的启动（' + seen + '）');
+    }
+    el.factLastOk.textContent = lastOk;
+  }
+
+  /* 左中主卡：建议回到哪一份。 */
+  function renderRecommend(data) {
+    recommend = data;
+    el.targetTime.textContent = '';
+    el.targetNote.textContent = '';
+    el.targetMark.textContent = '';
+    el.targetRollback.disabled = true;
+    el.targetDiff.disabled = true;
+
+    if (data.target === null) {
+      el.targetTime.appendChild(text('没有可回滚的目标'));
+      el.targetMark.textContent = '!';
+      el.targetNote.appendChild(text(data.reason));
+      return;
+    }
+
+    var target = data.target;
+    el.targetTime.appendChild(text(target.atLocal || target.stamp));
+    el.targetMark.textContent = data.verified === true ? '✓' : '!';
+    el.targetNote.appendChild(text(data.reason));
+    el.targetRollback.disabled = false;
+    el.targetDiff.disabled = false;
+  }
+
+  /* 右栏：快照卡片列表。 */
+  function renderSnapshots(list) {
+    snapshots = list;
+    el.snapList.textContent = '';
+    el.empty.hidden = list.length > 0;
+    el.snapshotLabel.textContent = '全部快照 · ' + list.length + ' 份';
+
+    list.forEach(function (snapshot) {
+      var source = sourceOf(snapshot);
+
+      var item = document.createElement('li');
+      item.className = 'snap-item';
+
+      var info = document.createElement('div');
+
+      var when = document.createElement('div');
+      when.className = 'when';
+      when.appendChild(text(snapshot.atLocal || snapshot.stamp || '（时间没记下来）'));
+      when.appendChild(chip(source.label, source.kind));
+      info.appendChild(when);
+
+      var meta = document.createElement('div');
+      meta.className = 'meta';
+      var stamp = document.createElement('span');
+      stamp.className = 'mono';
+      stamp.appendChild(text(snapshot.stamp));
+      meta.appendChild(stamp);
+      meta.appendChild(text(formatBytes(snapshot.sizeBytes)));
+      meta.appendChild(verifiedChip(snapshot));
+      var note = document.createElement('span');
+      note.className = 'note-inline';
+      note.appendChild(text(source.note));
+      meta.appendChild(note);
+      info.appendChild(meta);
+
+      var tools = document.createElement('div');
+      tools.className = 'tools';
+      tools.appendChild(diffButton(snapshot, '对比'));
+      tools.appendChild(rollbackButton(snapshot, '回滚'));
+
+      item.appendChild(info);
+      item.appendChild(tools);
+      el.snapList.appendChild(item);
+    });
+  }
+
+  function rollbackButton(snapshot, label) {
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-danger';
+    button.appendChild(text(label));
+    button.addEventListener('click', function () {
+      pending = snapshot;
+      el.confirmText.textContent = '回滚会用 ' + (snapshot.atLocal || snapshot.stamp)
+        + ' 这份快照覆盖当前配置目录。写回的目标是：'
+        + (document.getElementById('profile-dir').textContent || '（未知）');
+      el.dialog.showModal();
+    });
+    return button;
+  }
+
+  function diffButton(snapshot, label) {
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn';
+    button.appendChild(text(label));
+    button.addEventListener('click', function () {
+      var target = recommend !== null && recommend.target !== null ? recommend.target : null;
+      openDiff(target, snapshot, '建议回到的这一份', '这一份');
+    });
+    return button;
+  }
+
+  /* 「先看看差在哪」：救援台不读快照里的文件（DSH 起不来的时候不该动这些目录），
+     所以比的是它记录下来的信息；文件级的差异要等 DSH 起来以后自己查。 */
+  function openDiff(left, right, leftName, rightName) {
+    el.diffCaption.textContent = '左边是「' + leftName + '」，右边是「' + rightName + '」。';
+    el.diffBody.textContent = '';
+
+    var scope = document.createElement('p');
+    scope.appendChild(text('救援台不读快照里的文件（DSH 起不来的时候不该动这些目录），所以这里比的是它记录下来的信息。文件级的差异要等 DSH 起来以后自己查。'));
+    el.diffBody.appendChild(scope);
+
+    if (left === null || right === null) {
+      var none = document.createElement('p');
+      none.appendChild(text(left === null ? '没有推荐目标，没什么可比的。' : '右边没有可比的副本。'));
+      el.diffBody.appendChild(none);
+      el.diffDialog.showModal();
+      return;
+    }
+
+    var rows = [
+      ['时间', whenOf(left), whenOf(right)],
+      ['大小', formatBytes(left.sizeBytes), formatBytes(right.sizeBytes)],
+      ['文件数', left.fileCount === null || left.fileCount === undefined ? '未知' : String(left.fileCount),
+        right.fileCount === null || right.fileCount === undefined ? '未知' : String(right.fileCount)],
+      ['是否验证过', verifiedText(left), verifiedText(right)],
+      ['来源', sourceOf(left).label, sourceOf(right).label],
+      ['为什么被存下来', sourceOf(left).note, sourceOf(right).note],
+      ['快照名', left.stamp, right.stamp]
+    ];
+
+    var table = document.createElement('table');
+    table.className = 'diff-table';
+
+    var thead = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    ['项目', leftName, rightName].forEach(function (label) {
+      var th = document.createElement('th');
+      th.scope = 'col';
+      th.appendChild(text(label));
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    var tbody = document.createElement('tbody');
+    rows.forEach(function (row) {
+      var tr = document.createElement('tr');
+      var th = document.createElement('th');
+      th.scope = 'row';
+      th.appendChild(text(row[0]));
+      tr.appendChild(th);
+      var leftCell = document.createElement('td');
+      leftCell.appendChild(text(row[1]));
+      tr.appendChild(leftCell);
+      var rightCell = document.createElement('td');
+      rightCell.appendChild(text(row[2]));
+      tr.appendChild(rightCell);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    el.diffBody.appendChild(table);
+
+    el.diffDialog.showModal();
+  }
+
+  function showResult(ok, message) {
+    el.result.className = 'result ' + (ok ? 'ok' : 'bad');
+    el.result.textContent = '';
+    el.result.appendChild(text(message));
+    if (typeof el.result.scrollIntoView === 'function') {
+      el.result.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  el.targetRollback.addEventListener('click', function () {
+    if (recommend === null || recommend.target === null) return;
+    pending = recommend.target;
+    el.confirmText.textContent = '回滚会用 ' + (recommend.target.atLocal || recommend.target.stamp)
+      + ' 这份快照覆盖当前配置目录。写回的目标是：'
+      + (document.getElementById('profile-dir').textContent || '（未知）');
+    el.dialog.showModal();
+  });
+
+  el.targetDiff.addEventListener('click', function () {
+    if (recommend === null || recommend.target === null) return;
+    openDiff(recommend.target, snapshots.length > 0 ? snapshots[0] : null, '建议回到的这一份', '最新的一份');
+  });
+
+  el.dialog.addEventListener('close', function () {
+    var choice = el.dialog.returnValue;
+    el.dialog.returnValue = '';
+    if (choice !== 'rollback' || pending === null) { pending = null; return; }
+    var target = pending;
+    pending = null;
+    var url = '/api/rollback' + (TOKEN === '' ? '' : '?t=' + encodeURIComponent(TOKEN));
+    fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dir: target.dir })
+    }).then(function (response) {
+      return response.json().then(function (payload) {
+        return { status: response.status, payload: payload };
+      });
+    }).then(function (result) {
+      if (result.payload && result.payload.ok === true) {
+        showResult(true, '回滚成功：' + (result.payload.restored || []).length + ' 项已写回 ' + result.payload.profileDir);
+      } else {
+        showResult(false, '回滚失败：' + ((result.payload && result.payload.error) || ('接口返回 ' + result.status)));
+      }
+    }).catch(function (error) {
+      showResult(false, '回滚失败：' + (error && error.message ? error.message : error));
+    });
+  });
+
+  el.diffDialog.addEventListener('close', function () {
+    el.diffDialog.returnValue = '';
+  });
+
+  Promise.all([
+    getJson('/api/status'),
+    getJson('/api/snapshots'),
+    getJson('/api/recommend')
+  ]).then(function (results) {
+    renderSituation(results[0]);
+    renderSnapshots(results[1]);
+    renderRecommend(results[2]);
+
+    var status = results[0];
+    el.snapshotCount.textContent = '';
+    el.backupsDir.textContent = '';
+    el.profileDir.textContent = '';
+    el.snapshotCount.appendChild(text(String(status.snapshotCount)));
+    el.backupsDir.appendChild(text(status.paths.backupsDir + '（来源：' + status.paths.backupsDirSource + '）'));
+    el.profileDir.appendChild(text(status.paths.profileDir + '（来源：' + status.paths.profileDirSource + '）'));
+  }).catch(function (error) {
+    var message = error && error.message ? error.message : String(error);
+    renderProblems([{ message: '读不到本机的数据：' + message + '。请确认救援服务还在运行。' }]);
+  });
+})();
+</script>
+</body>
+</html>

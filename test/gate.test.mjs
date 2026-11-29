@@ -271,8 +271,17 @@ test('the gate is announced once, as a feature of its own', () => {
 
 test('the package version and its fallback agree', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(pkg.version, '1.0.2')
-  assert.equal(PLUGIN_VERSION_FALLBACK, '1.0.2')
+  // WHAT THIS LOCKS: the two numbers agree - NOT what the number is. The
+  // earlier version pinned both to a literal ('1.0.2'), so every legitimate
+  // version bump broke the suite for a reason that had nothing to do with the
+  // gate. A test that fails when you ship a release is measuring the wrong
+  // thing.
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, `package.json 的版本号要像 1.2.3：${pkg.version}`)
+  assert.equal(
+    PLUGIN_VERSION_FALLBACK,
+    pkg.version,
+    '兜底版本号必须和 package.json 一致：改版本号时两处都要改，否则设置页会显示旧号',
+  )
 })
 
 /* ------------------------------------------------------------------ *

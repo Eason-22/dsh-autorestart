@@ -48,17 +48,21 @@ import {
   buildWslRescueBatch,
   decodeRegistryBytes,
   expandXdgHome,
+  installIconCopy,
   installRescueShortcut,
   isWsl,
   parseArgs,
   POSIX_LAUNCHER_FILE,
   readWindowsShortcutTarget,
   resolveDesktopDir,
+  resolveIconCopyPath,
   resolveLinuxDesktopDir,
   resolveMacDesktopDir,
   resolveWslWindowsDesktopDir,
+  sameIconLocation,
   samePath,
   SHORTCUT_BASE_NAME,
+  splitIconLocation,
   writeProfileLauncher,
 } from '../tools/rescue/install-shortcut.mjs';
 
@@ -67,6 +71,19 @@ const temporaries = [];
 
 /** Every directory this file ever passed as a desktop directory. */
 const usedDesktops = [];
+
+/**
+ * The icon copy goes to a TEMP directory, never to the real %LOCALAPPDATA%.
+ *
+ * WHY: the installer copies the icon to `%LOCALAPPDATA%\dsh-autorestart\icon.ico`
+ * and writes THAT path into the shortcut - a deep path inside the repository
+ * makes the Windows Shell show a blank sheet (measured on this machine). A
+ * test must not write into the machine's real %LOCALAPPDATA%, so the whole
+ * suite points that copy at a temp directory; the cleanup removes it.
+ */
+const ICON_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shortcut-icon-'));
+temporaries.push(ICON_DIR);
+process.env.LOCALAPPDATA = ICON_DIR;
 
 /**
  * A fresh temp directory, used as the "desktop" in a test.
@@ -132,6 +149,7 @@ function fakeShell(options) {
 function recordingShell(options = {}) {
   const created = [];
   const targets = new Map();
+  const icons = new Map();
   return {
     created,
     async readTarget(shortcutPath) {
@@ -140,11 +158,19 @@ function recordingShell(options = {}) {
       if (known === undefined) throw new Error('这个快捷方式读不出指向哪个文件');
       return known;
     },
+    // The ICON, the way the real shell reports it: `<path>,<index>`.
+    async readIcon(shortcutPath) {
+      if (typeof options.readIcon === 'function') return options.readIcon(shortcutPath);
+      const known = icons.get(shortcutPath);
+      if (known === undefined) throw new Error('这个快捷方式读不出用的哪个图标');
+      return known;
+    },
     async create(descriptor) {
       created.push(descriptor);
       if (typeof options.create === 'function') await options.create(descriptor);
       else fs.writeFileSync(descriptor.path, `FAKE-SHORTCUT:${descriptor.target}`);
       targets.set(descriptor.path, descriptor.target);
+      icons.set(descriptor.path, descriptor.icon ? `${descriptor.icon},0` : '');
       return descriptor.path;
     },
   };
@@ -367,6 +393,222 @@ test('重写同一个文件失败 → 才改名另建 (2).lnk 兜底', async () 
   assert.equal(shell.created[1].target, target);
 });
 
+test('图标副本放在短路径上：Windows 是 %LOCALAPPDATA%\\dsh-autorestart\\icon.ico', () => {
+  const win = resolveIconCopyPath({
+    platform: 'win32',
+    env: { LOCALAPPDATA: 'C:\\Users\\Tester\\AppData\\Local' },
+  });
+  assert.equal(win, 'C:\\Users\\Tester\\AppData\\Local\\dsh-autorestart\\icon.ico');
+
+  // %LOCALAPPDATA% 读不到时退回 <home>\\AppData\\Local
+  const fallback = resolveIconCopyPath({
+    platform: 'win32',
+    env: {},
+    homeDir: 'C:\\Users\\Tester',
+  });
+  assert.equal(fallback, 'C:\\Users\\Tester\\AppData\\Local\\dsh-autorestart\\icon.ico');
+
+  const linux = resolveIconCopyPath({
+    platform: 'linux',
+    env: { XDG_DATA_HOME: '/home/tester/.local/share' },
+  });
+  assert.equal(linux, '/home/tester/.local/share/dsh-autorestart/icon.ico');
+
+  const mac = resolveIconCopyPath({ platform: 'darwin', homeDir: '/Users/tester' });
+  assert.equal(mac, '/Users/tester/Library/Application Support/dsh-autorestart/icon.ico');
+});
+
+test('图标副本：复制过去、覆盖旧文件，目录没有就建出来', () => {
+  const dir = tempWorkspace('icon-copy');
+  const source = path.join(dir, 'source.ico');
+  const destination = path.join(dir, 'nested', 'deeper', 'icon.ico');
+  fs.writeFileSync(source, 'THE-ICON-BYTES');
+
+  const first = installIconCopy({ source, destination, platform: 'win32' });
+  assert.equal(first.copied, true);
+  assert.equal(first.error, null);
+  assert.equal(fs.readFileSync(destination, 'utf8'), 'THE-ICON-BYTES');
+
+  fs.writeFileSync(source, 'NEW-ICON-BYTES');
+  const second = installIconCopy({ source, destination, platform: 'win32' });
+  assert.equal(second.copied, true);
+  assert.equal(second.existedBefore, true, '覆盖之前得知道它已经在那儿了');
+  assert.equal(fs.readFileSync(destination, 'utf8'), 'NEW-ICON-BYTES');
+});
+
+test('图标复制失败 → 如实报错，不假装成功', () => {
+  const dir = tempWorkspace('icon-copy-fail');
+  const result = installIconCopy({
+    source: path.join(dir, 'does-not-exist.ico'),
+    destination: path.join(dir, 'icon.ico'),
+    platform: 'win32',
+  });
+  assert.equal(result.copied, false);
+  assert.ok(result.error, '必须说清为什么没复制成');
+});
+
+test('IconLocation 的比对：路径大小写不敏感，索引号也得一样', () => {
+  assert.equal(sameIconLocation('C:\\A\\icon.ico,0', 'c:\\a\\icon.ico,0'), true);
+  assert.equal(sameIconLocation('C:\\A\\icon.ico,0', 'C:\\A\\icon.ico,1'), false, '索引不一样就是另一个图标');
+  assert.equal(sameIconLocation('C:\\A\\icon.ico,0', 'C:\\B\\icon.ico,0'), false);
+  assert.equal(sameIconLocation('', ''), true);
+  assert.equal(sameIconLocation('C:\\A\\icon.ico,0', ''), false);
+  assert.deepEqual(splitIconLocation('C:\\A\\icon.ico,0'), { path: 'C:\\A\\icon.ico', index: '0' });
+  assert.deepEqual(splitIconLocation('C:\\A\\icon.ico'), { path: 'C:\\A\\icon.ico', index: '0' });
+});
+
+test('写进 IconLocation 的是副本，不是仓库里那个（否则 Windows 显示白纸）', { skip: process.platform !== 'win32' }, async () => {
+  const desktop = tempDesktop('icon-location');
+  const target = path.join(desktop, 'launch-rescue.bat');
+  fs.writeFileSync(target, '@echo off\\r\\n');
+  const shell = recordingShell();
+
+  const result = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.created, true);
+  assert.equal(shell.created.length, 1);
+  const written = shell.created[0].icon;
+  assert.ok(written, '必须写图标');
+  assert.ok(
+    written.startsWith(ICON_DIR),
+    `图标副本必须落在短路径目录里（${ICON_DIR}），而不是仓库里：${written}`,
+  );
+  assert.ok(!written.includes(`${path.sep}assets${path.sep}`), '不能指向仓库里的 assets 路径：' + written);
+  assert.equal(fs.existsSync(written), true, '图标副本必须真的存在');
+  assert.equal(result.iconLocation, `${written},0`);
+});
+
+test('图标不对 → 重写同一个文件（目标没变），不是 skipped', async () => {
+  const desktop = tempDesktop('icon-mismatch');
+  const shortcut = path.join(desktop, `${SHORTCUT_BASE_NAME}.lnk`);
+  const target = path.join(desktop, 'launch-rescue.bat');
+  fs.writeFileSync(target, '@echo off\\r\\n');
+  const shell = recordingShell();
+
+  const first = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+  assert.equal(first.created, true);
+  assert.equal(shell.created.length, 1);
+
+  // 现在把图标改错：它还指着仓库里的那个（Windows 上就是白纸）。
+  shell.readIcon = async () => 'C:\\somewhere\\else\\assets\\icon.ico,0';
+
+  const second = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+
+  assert.equal(second.ok, true);
+  assert.equal(second.rewritten, true, '图标不对必须重写，不能当「已经有了」');
+  assert.equal(second.skipped, undefined);
+  assert.equal(second.iconRewritten, true);
+  assert.equal(second.targetRewritten, false, '指向的文件没变');
+  assert.equal(shell.created.length, 2);
+  assert.equal(shell.created[1].path, shortcut, '重写的是同一个文件');
+  assert.equal(shell.created[1].target, target, '指向的文件没变');
+  assert.equal(
+    fs.existsSync(path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`)),
+    false,
+    '不许另建第二个图标',
+  );
+});
+
+test('图标对得上 → skipped，一个字节都不动', async () => {
+  const desktop = tempDesktop('icon-match');
+  const target = path.join(desktop, 'launch-rescue.bat');
+  fs.writeFileSync(target, '@echo off\\r\\n');
+  const shell = recordingShell();
+
+  const first = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+  assert.equal(first.created, true);
+  const before = fs.readFileSync(path.join(desktop, `${SHORTCUT_BASE_NAME}.lnk`));
+
+  const second = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+
+  assert.equal(second.ok, true);
+  assert.equal(second.skipped, true, '目标和图标都对 → 不重写');
+  assert.equal(second.rewritten, undefined);
+  assert.equal(shell.created.length, 1, '不能有第二次创建');
+  assert.deepEqual(
+    fs.readFileSync(path.join(desktop, `${SHORTCUT_BASE_NAME}.lnk`)),
+    before,
+    '已有的快捷方式必须一个字节都不动',
+  );
+});
+
+test('试运行打印的是图标副本路径，并且一个字节都不写', async () => {
+  const desktop = tempDesktop('dry-icon');
+  const target = path.join(desktop, 'launch-rescue.bat');
+  fs.writeFileSync(target, '@echo off\\r\\n');
+  const shell = fakeShell({ target });
+  const iconCopy = path.join(tempWorkspace('dry-icon-copy'), 'icon.ico');
+
+  const result = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    dryRun: true,
+    iconCopyPath: iconCopy,
+    shell,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.dryRun, true);
+  assert.equal(result.iconCopyPath, iconCopy);
+  assert.equal(result.icon, iconCopy, '试运行报的图标路径得是那个副本');
+  assert.equal(result.iconLocation, `${iconCopy},0`);
+  assert.equal(result.iconCopyExists, false, '这个副本现在还不存在');
+  assert.equal(fs.existsSync(iconCopy), false, '试运行不许创建图标副本');
+  assert.equal(shell.created.length, 0);
+  assert.deepEqual(fs.readdirSync(desktop).sort(), ['launch-rescue.bat']);
+});
+
+test('默认情况下图标副本落在 %LOCALAPPDATA% 里（不是仓库里）', async () => {
+  const desktop = tempDesktop('icon-default');
+  const target = path.join(desktop, 'launch-rescue.bat');
+  fs.writeFileSync(target, '@echo off\\r\\n');
+  const shell = fakeShell({ target });
+
+  const result = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    dryRun: true,
+    shell,
+  });
+
+  assert.equal(
+    result.iconCopyPath,
+    resolveIconCopyPath({ platform: 'win32', env: process.env }),
+  );
+  assert.ok(
+    result.iconCopyPath.includes('dsh-autorestart'),
+    '副本路径得在 dsh-autorestart 目录下：' + result.iconCopyPath,
+  );
+});
+
 // The platform here used to be 'linux', because Linux had no desktop icon
 // at all. Linux DOES have one now (a .desktop file), so this case moved to
 // a platform that still has none - what is being proven is unchanged: a
@@ -404,7 +646,7 @@ test('注册表的 GBK 字节解码成「桌面」，按 UTF-8 解就成乱码',
   assert.ok(asUtf8.includes('�'));
 });
 
-test('REG_EXPAND_SZ 里的 %USERPROFILE% 会被展开成一个真的路径', async () => {
+test('REG_EXPAND_SZ 里的 %USERPROFILE% 会被展开成一个真的路径', { skip: process.platform !== 'win32' }, async () => {
   const home = tempDesktop('expand');
   const realDesktop = path.join(home, 'Desktop');
   fs.mkdirSync(realDesktop);
@@ -1527,7 +1769,7 @@ test('WSL 形态：用户自己的同名 .bat 绝不覆盖，另起一个空名�
   assert.ok(fs.existsSync(result.path), '新文件要建出来');
 });
 
-test('WSL 形态：来源标注写在这一段里（机制来源要能查得到）', () => {
+test('WSL 形态：来源标注写在这一段里（机制来源要能查得到）', { skip: process.platform !== 'win32' }, () => {
   const source = fs.readFileSync(
     path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\//, '')), '..', 'tools', 'rescue', 'install-shortcut.mjs'),
     'utf8',

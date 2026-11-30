@@ -615,10 +615,13 @@ function textOf(node) {
   return (node.children || []).map(textOf).join('')
 }
 
-/** The keys the browser writes when the install questions were answered. */
+/**
+ * The key the browser writes when the ONE install question was answered
+ * (2026-11-30: the first start asks about the rescue button and nothing
+ * else, so this is the only key there is).
+ */
 const INSTALL_ANSWERED = {
-  'dsh-autorestart:backup-choice-v1': 'plugins',
-  'dsh-autorestart:sleep-button-v1': 'keep',
+  'dsh-autorestart:rescue-icon-v1': 'skip',
 }
 
 /**
@@ -672,7 +675,17 @@ function mountAnnouncementPanel({
       if (target.includes('/sleep')) {
         return Promise.resolve({ ok: true, status: 200, json: async () => sleepStatus })
       }
-      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) })
+      // THE HOST KNOWS whether the ONE install question is still open (it
+      // keeps the answer, so it is the authority — 2026-11-30).
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          rescueIconOffer: storage.getItem('dsh-autorestart:rescue-icon-v1') === null,
+          instance: { platform: 'win32' },
+        }),
+      })
     },
     console,
     setTimeout,

@@ -43,6 +43,10 @@
   "manualResumeTooltip": "被停止的目标已被人工恢复，插件不再二次停止，需人工停止",
   "settings.advanced.title": "更多设置",
   "settings.viewHint": "查看说明",
+  "settings.rescueIcon.place": "在桌面放一个救援按钮",
+  "settings.rescueIcon.hint": "图标被删掉后，点这里重新生成。",
+  "settings.rescueIcon.done": "已经在桌面上放好了",
+  "settings.rescueIcon.failed": "没能放好：{message}",
   "settings.pluginFiles.watch": "装插件时先不重启、不关机",
   "settings.pluginFiles.watchHint": "正在装插件时（手动装的也算），先不重启、也不关机，等插件目录安静下来再说。",
   "settings.pluginFiles.stable": "等待插件没有文件改动多少秒，就算装完",
@@ -86,32 +90,17 @@
   "cancelNothingPending": "现在没有待重启的请求。",
   "cancelUnknownSession": "当前会话未知，无法只撤自己。",
   "cancelNoRoute": "找不到取消接口（宿主版本太旧）。",
-  "backupChoiceTitle": "重启前自动备份：要不要把已安装的插件也一起备份？",
-  "backupChoiceBody": "每次重启前会快照当前配置，留一份可以手工翻回去的存档——插件不会自动使用它。",
-  "backupChoiceWithPlugins": "配置 + 已安装插件",
-  "backupChoiceWithPluginsHint": "多约 3 秒、约 117 MB；插件把启动搞坏时，可以拿这份存档手工回退。",
-  "backupChoiceConfigOnly": "只备份配置",
-  "backupChoiceConfigOnlyHint": "瞬间完成、约 66 KB；插件问题无法回退，需要手动重装。",
-  "backupChoiceFootnote": "以后可在 设置 → 自动重启与关机 修改",
-  "backupChoicePickPrimary": "用这个",
-  "backupChoicePickSecondary": "只备份配置",
-  "backupChoiceRecommended": "推荐",
-  "backupChoiceDismissAria": "关闭这个一次性提示",
-  "backupChoiceError": "保存失败：{message}",
-  "supervisor": {
-    "title": "让 DSH 自己把自己拉起来？",
-    "body": "现在这个 DSH 托管实例是手动/外部启动的——它挂了不会自己回来。我可以给你装一个自带的守护：登录时自动启动，进程掉了自动拉起，启动失败自动回滚上次快照。守护不会碰你的会话数据，只做「拉起 + 看住 + 回滚」三件事。",
-    "changes": "会改什么：新增 <stateDir>/supervisor/（守护脚本 + 配置 + 日志 + 锁）；Windows 注册一条登录自启记录（计划任务 dsh-autorestart-web），Linux 注册一个 systemd 用户服务。不改：会话数据、模型配置、已装插件。",
-    "rights": "需要什么权限：Windows 不需要管理员（用「登录时运行」；若该机策略禁止普通用户建计划任务，会自动降级到「启动文件夹」，同样不需要）；Linux 需要能写自己的家目录（systemctl --user，普通用户即可）。",
-    "uninstall": "怎么卸：设置页「开机自启 → 卸载」一键；或手动 schtasks /Delete /TN \"dsh-autorestart-web\" /F（Linux：systemctl --user disable --now dsh-autorestart-web.service && rm ~/.config/systemd/user/dsh-autorestart-web.service），两者都要再删掉 <stateDir>/supervisor/ 目录。",
-    "install": "帮我装（推荐）",
-    "installHint": "会写一个守护脚本到 <stateDir>/supervisor/，并在 Windows 注册一条登录自启记录 / Linux 注册一个 systemd 用户服务。不需要管理员。之后宿主进程退出，守护会在几秒内拉起它；起不来会自动回滚到重启前的快照。随时可以在设置里一键卸载。",
-    "keep": "保持我现在的启动方式",
-    "keepHint": "什么都不改。你现在用什么启动就继续用什么。代价：宿主进程退出后不会自动回来——重启功能会退化成「只能在有外部守护时生效」。",
-    "later": "以后再说",
-    "laterHint": "这张卡片不再出现。你可以随时在「设置 → 自动重启与关机 → 开机自启」里手动装。",
+  "rescueIcon": {
+    "title": "要不要在桌面放一个救援按钮？",
+    "body": "DSH 起不来的时候，双击它就能打开救援台，挑一个备份退回去。",
+    "install": "要，放到桌面（推荐）",
+    "installHint": "桌面上会多一个「DSH救援」图标。双击它，不用启动 DSH 就能打开救援台，列出所有备份，挑一份退回去。",
+    "skip": "不要",
+    "skipHint": "桌面上什么都不加。以后想用，可以在设置页重新打开。",
+    "footnote": "这张卡不会再出现。以后想改，在设置页重新打开。",
     "error": "操作失败：{message}",
-    "busy": "正在处理…"
+    "recommended": "推荐",
+    "dismissAria": "关闭这个一次性提示"
   },
   "sleep": {
     "button": {
@@ -171,19 +160,6 @@
       "body": "正在关机，鲸鱼娘把灯关好了。",
       "dryRun": "试运行：不会真的关机（本来会执行 {command}）",
       "dismiss": "关掉这个提示"
-    },
-    "choice": {
-      "title": "收工关机按钮要不要留着？",
-      "body": "它待在左侧栏最底部、设置按钮旁边：点一下就等所有会话收工，倒数几秒后关机。",
-      "keep": "留着（推荐）",
-      "keepCta": "留着",
-      "keepHint": "左侧栏底部多一个月亮按钮，一键收工关机。",
-      "hide": "不要这个按钮",
-      "hideCta": "不要",
-      "hideHint": "界面保持原样；以后想用，再从设置里打开。",
-      "footnote": "以后可在 设置 → 自动重启与关机 修改",
-      "diagramLabel": "按钮出现在左侧栏最底部、设置按钮旁边",
-      "error": "保存失败：{message}"
     }
   },
   "nav": "自动重启与关机",
@@ -385,6 +361,12 @@
     "version": "版本 {version}",
     "restart": {
       "cancelledNote": "上次要的重启没有做成：你在 {at} 请求重启，等了 {waited}，它一直没有执行；这次 DSH 重启之后，那个请求已经被取消了。想重启的话，再点一次就行。"
+    },
+    "sleep": {
+      "button": {
+        "label": "在左侧栏显示「收工关机」按钮",
+        "hint": "关掉以后左侧栏底部不再有那个月亮按钮；以后想用，再从设置里打开。"
+      }
     }
   },
   "meta": {

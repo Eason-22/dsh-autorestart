@@ -1,3 +1,53 @@
+## 1.1.1 — 2026-11-30
+
+这一版**只修上一版没做好的地方**，没有新功能。
+
+### 一、桌面上的救援图标不再显示成一张白纸
+
+上一版在 Windows 上装出来的图标是白纸。原因不在图标文件本身——文件是好的、能正常读取——而在**路径太深**：Windows 的资源管理器读不到仓库目录深处那个图标。现在安装时会把图标复制到家目录下一个短路径，再让快捷方式指向那里。
+
+顺带修好另一半：图标已经装过、但指向旧位置的，再装一次会**就地改正**（以前是当「没问题」跳过，或者另建一个带 `(2)` 的新文件）。指向正确时一个字节都不动。
+
+### 二、「要不要放救援按钮」这张卡，答过之后不再问
+
+上一版有对称的两个毛病：答过之后换个浏览器、或者清一次缓存，这张卡又冒出来；反过来，后台记录被清掉、本该重新问的时候，卡却不出现。
+
+现在改成**以插件后台的记录为准**：答过就不再问，没答过就会问。浏览器里那份只作参考，不再能单独把卡否掉。
+
+### 三、设置页可以重新生成桌面图标
+
+图标被自己删掉了、或者换了电脑没带过去，进「设置 → 自动重启与关机 → 重启前备份」，点一下「在桌面放一个救援按钮」就重新生成。
+
+### 四、第一次安装只问一次
+
+以前装完会连着问三四个问题（要不要连插件一起备份、关机按钮留不留、要不要装守护进程）。这些**要么后台已经有默认值、要么本来就不该出现在这里**，全都撤掉了。
+
+现在第一次打开**只问一件事**：要不要在桌面放一个救援按钮。被撤掉的那几个开关在设置页随时能改。
+
+### 五、设置页的位置理顺
+
+- 「在桌面放一个救援按钮」放在「保留份数」下面，跟它同级
+- 「重启命令脚本运行方式」收进「更多设置」折叠区，不再占顶层版面
+
+### 六、修了自动测试在 Linux 上必然失败的毛病
+
+上一版新加的几条测试只能在 Windows 上跑（要真的建快捷方式、读注册表），但没写「不是 Windows 就跳过」。结果是本机怎么跑都绿、GitHub 上的自动检查（Linux）每次都红。
+
+现在这些测试在非 Windows 上会跳过，两个系统都能过。
+
+## English
+
+### 1.1.1 — 2026-11-30
+
+Fixes only; no new features.
+
+1. **The desktop rescue icon is no longer a blank page on Windows.** The icon file was fine — Windows could not read it from a path that deep inside the repository. The installer now copies it to a short path under the home directory and points the shortcut there. A shortcut that already exists but points at the old location is corrected in place; one that is already correct is left untouched.
+2. **The rescue-button question is asked once and then stops.** The previous version could ask it again after a browser change or a cache clear, and could also fail to ask it when the host record was gone. The host record now decides; the browser copy is only a fallback.
+3. **The settings page can recreate the desktop icon** — Settings → Automatic restart and shutdown → Before restarting, backup → "Put a rescue button on the desktop".
+4. **A fresh installation asks exactly one question** — whether to put the rescue button on the desktop. The other first-run questions were removed; their switches remain on the settings page.
+5. **Settings layout tidied** — the rescue button row sits below "Keep this many backups", and "How to run the restart command" moved into the "More settings" fold.
+6. **The test suite no longer fails on Linux.** The Windows-only tests now skip on other platforms.
+
 ## 1.1.0 — 2026-11-30
 
 中文 / English

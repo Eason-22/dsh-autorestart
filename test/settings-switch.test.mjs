@@ -555,11 +555,11 @@ test('the 「更多设置」 block stands after the shutdown settings, closed by
     'the block stands between the shutdown settings and the report',
   )
 
-  // Its four rows are the very same rows as everywhere else.
+  // Its five rows are the very same rows as everywhere else.
   const inner = rowsOf(advanced).map((row) => row.props['data-dsh-autorestart-row'])
   assert.deepEqual(
     inner,
-    ['pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles'],
+    ['restartWindow', 'pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles'],
     'the block carries the restart window and the plugin-folder watchdog',
   )
   for (const row of rowsOf(advanced)) {
@@ -908,8 +908,8 @@ test('「备份包含已安装插件」 is drawn as a child of the backup switch
   assert.ok(backupBlock, 'the 「include plugins」 row sits in a subordinate block')
   assert.deepEqual(
     backupBlock.children.map((child) => child.props['data-dsh-autorestart-row']),
-    ['backupIncludePlugins', 'maxBackups'],
-    'that block holds the three items the backup switch governs',
+    ['backupIncludePlugins', 'maxBackups', 'rescueIcon'],
+    'that block holds the three rows under the backup switch',
   )
   // The switch above it is NOT inside the block: the block is its child.
   assert.equal(
@@ -1003,8 +1003,8 @@ test('the copy limit is a child of the backup switch, and goes grey with it', as
   assert.ok(block, 'the copy limit sits in a subordinate block')
   assert.deepEqual(
     block.children.map((child) => child.props['data-dsh-autorestart-row']),
-    ['backupIncludePlugins', 'maxBackups'],
-    'the block holds all three items the backup switch governs',
+    ['backupIncludePlugins', 'maxBackups', 'rescueIcon'],
+    'the block holds all three rows under the backup switch',
   )
   const select = walk(limitRow).find((node) => node.type === 'select')
   assert.ok(select, 'the control is still the dropdown')

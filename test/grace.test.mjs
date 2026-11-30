@@ -677,16 +677,17 @@ test('the settings section offers the restart wait and the shutdown countdown', 
 
   // The restart group carries the wait, the two backup switches and the copy
   // limit (the limit lives in the backup fold). The restart window and the
-  // plugin-folder watchdog moved into the 「更多设置」 block of their own
-  // (user decision, 2026-11-11).
+  // plugin-folder watchdog live in the 「更多设置」 block of their own — the
+  // restart window went BACK into that fold on 2026-11-30, at the user's
+  // request.
   const restartControls = walk(groups[0]).filter((node) => node.type === 'select' || node.type === 'input')
   assert.deepEqual(
     restartControls.map((node) => node.props['data-dsh-autorestart-setting']),
     [
-      'restartGraceMs', 'restartWindow', 'backupOnRestart', 'backupIncludePlugins', 'maxBackups',
-      'pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles',
+      'restartGraceMs', 'backupOnRestart', 'backupIncludePlugins', 'maxBackups',
+      'restartWindow', 'pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles',
     ],
-    'the restart group carries its five rows and the four rows of the 「更多设置」 fold',
+    'the restart group carries its four rows and the five rows of the 「更多设置」 fold',
   )
   // The 「更多设置」 block: a block of its own, closed by default, standing
   // AFTER the shutdown settings and BEFORE 「遇到问题」.
@@ -699,7 +700,7 @@ test('the settings section offers the restart wait and the shutdown countdown', 
     walk(advanced)
       .filter((node) => node.type === 'select' || node.type === 'input')
       .map((node) => node.props['data-dsh-autorestart-setting']),
-    ['pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles'],
+    ['restartWindow', 'pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles'],
     'the block carries the restart window and the plugin-folder watchdog',
   )
   const blockOrder = walk(panel)
@@ -713,8 +714,8 @@ test('the settings section offers the restart wait and the shutdown countdown', 
   const shutdownControls = walk(groups[1]).filter((node) => node.type === 'select' || node.type === 'input')
   assert.deepEqual(
     shutdownControls.map((node) => node.props['data-dsh-autorestart-setting']),
-    ['sleepCountdownSeconds', 'gateOnSleep'],
-    'the shutdown group carries the countdown',
+    ['showSleepButton', 'sleepCountdownSeconds', 'gateOnSleep'],
+    'the shutdown group carries the button, the countdown and the gate',
   )
 
   const selects = walk(panel).filter((node) => node.type === 'select')

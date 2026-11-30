@@ -1,89 +1,91 @@
 /**
- * The one-time question about the self-starting supervisor.
+ * THE COPY OF THE FIRST START (2026-11-30).
  *
- * The card is a COMPLIANCE surface, not a decoration: it has to say what it
- * would change, which rights it needs, and how to remove it again. A user who
- * cannot undo it will not press the button.
+ * The first start asks ONE question: shall a rescue button be put on the
+ * desktop? The questions about the backup scope, about the shutdown button and
+ * about the self-starting supervisor are GONE (user decision, 2026-11-30) —
+ * they asked about things that already have a default.
  *
- * The copy lives in two places (the locale files of the package AND the
- * built-in dictionaries of the client), so both are checked here: a card that
- * says the wrong thing in one language is a card that lies.
+ * The supervisor itself is NOT gone: the settings page still installs and
+ * uninstalls it, so its copy lives on.
  */
 
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
+import vm from 'node:vm'
 
-import '../client.js'
+/** Load the client script and take its built-in dictionaries. */
+function loadClient() {
+  const source = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const sandbox = {
+    window: {
+      __ModuleLoader__: { load: () => {} },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, clear: () => {} },
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, clear: () => {} },
+      matchMedia: () => ({ matches: false }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      location: { reload: () => {} },
+    },
+    document: {
+      getElementById: () => null,
+      createElement: (tag) => ({ tag, id: '', textContent: '', parentNode: null, setAttribute: () => {}, appendChild: () => {} }),
+      head: { appendChild: (node) => node, removeChild: () => {} },
+      querySelector: () => null,
+    },
+    navigator: { language: 'zh-CN' },
+    fetch: () => Promise.resolve({ ok: true, status: 200, json: async () => ({}) }),
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    AbortController,
+  }
+  vm.createContext(sandbox)
+  vm.runInContext(source, sandbox, { filename: 'client.js' })
+  return sandbox.__dshAutorestartClient.dictionaries
+}
 
-/**
- * The pure helpers the client publishes for the tests.
- *
- * `client.js` is a CLASSIC script (the client module loader evaluates it as
- * a same-origin external classic script), so it has no ESM exports: the
- * dictionaries are read from the global namespace.
- */
-const api = globalThis.__dshAutorestartClient
-assert.ok(api, 'the client must publish its pure helpers on globalThis.__dshAutorestartClient')
-const { dictionaries } = api
-
+const dictionaries = loadClient()
 const zh = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
 const en = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
 
-/** The three paragraphs the card has to carry. */
-const MANDATORY = ['changes', 'rights', 'uninstall']
-
-/** The three options of the card. */
-const OPTIONS = ['install', 'keep', 'later']
-
-test('the locale files carry the three mandatory paragraphs of the card', () => {
+test('the first start asks about the rescue button, in both languages', () => {
   for (const [name, locale] of [['zh', zh], ['en', en]]) {
-    assert.ok(locale.supervisor, `${name}: the supervisor copy is missing`)
-    for (const key of MANDATORY) {
-      const text = locale.supervisor[key]
-      assert.equal(typeof text, 'string', `${name}.supervisor.${key} is missing`)
-      assert.ok(text.length > 20, `${name}.supervisor.${key} must say something`)
-    }
-    for (const key of OPTIONS) {
-      const text = locale.supervisor[key]
-      assert.equal(typeof text, 'string', `${name}.supervisor.${key} is missing`)
-      assert.ok(text.length > 0, `${name}.supervisor.${key} must not be empty`)
+    assert.ok(locale.rescueIcon, `${name}: the copy of the rescue question is missing`)
+    for (const key of ['title', 'body', 'install', 'installHint', 'skip', 'skipHint', 'footnote']) {
+      const text = locale.rescueIcon[key]
+      assert.equal(typeof text, 'string', `${name}.rescueIcon.${key} is missing`)
+      assert.ok(text.length > 0, `${name}.rescueIcon.${key} must not be empty`)
     }
   }
 })
 
-test('the card says that the supervisor can be removed at any time', () => {
-  // The user has to know BEFORE pressing the button that this is reversible.
-  assert.match(zh.supervisor.installHint, /随时.*卸载/, 'the Chinese card must promise the uninstall')
-  assert.match(en.supervisor.installHint, /uninstall/i, 'the English card must promise the uninstall')
-  // And the manual way out has to be spelled out.
-  assert.match(zh.supervisor.uninstall, /schtasks/, 'the Chinese card must name the manual command')
-  assert.match(zh.supervisor.uninstall, /systemctl/, 'the Chinese card must name the Linux command')
-  assert.match(en.supervisor.uninstall, /schtasks/, 'the English card must name the manual command')
-  assert.match(en.supervisor.uninstall, /systemctl/, 'the English card must name the Linux command')
-})
-
-test('the card says that NO administrator rights are needed', () => {
-  assert.match(zh.supervisor.rights, /不需要管理员/, 'the Chinese card must promise the zero rights')
-  assert.match(en.supervisor.rights, /NO administrator/i, 'the English card must promise the zero rights')
-})
-
-test('the card says what it changes AND what it does not touch', () => {
-  assert.match(zh.supervisor.changes, /会改什么/, 'the Chinese card must name what it changes')
-  assert.match(zh.supervisor.changes, /不改/, 'the Chinese card must name what it leaves alone')
-  assert.match(en.supervisor.changes, /What it changes/, 'the English card must name what it changes')
-  assert.match(en.supervisor.changes, /does NOT change/, 'the English card must name what it leaves alone')
+test('the copy of the three questions that are gone is gone', () => {
+  // THE USER DECISION (2026-11-30): the first start asks ONE question. The
+  // words of the other two questions are not in the dictionaries any more.
+  for (const [name, locale] of [['zh', zh], ['en', en]]) {
+    assert.equal(locale.backupChoiceTitle, undefined, `${name}: the backup question must be gone`)
+    assert.equal(locale.sleep.choice, undefined, `${name}: the shutdown question must be gone`)
+    assert.equal(locale.supervisor, undefined, `${name}: the supervisor question must be gone`)
+  }
+  for (const key of ['backupChoiceTitle', 'sleep.choice.title', 'supervisor.title']) {
+    assert.equal(dictionaries.zh[key], undefined, 'zh.' + key + ' must be gone')
+    assert.equal(dictionaries.en[key], undefined, 'en.' + key + ' must be gone')
+  }
 })
 
 test('the built-in dictionaries of the client carry the same copy', () => {
   // The client falls back to its own dictionaries when the locale file of the
   // host is missing — so the two must not drift apart.
-  for (const key of ['title', 'body', 'install', 'keep', 'later', 'error', ...MANDATORY]) {
-    assert.equal(typeof dictionaries.zh['supervisor.' + key], 'string', 'zh.supervisor.' + key + ' is missing')
-    assert.equal(typeof dictionaries.en['supervisor.' + key], 'string', 'en.supervisor.' + key + ' is missing')
+  for (const key of ['title', 'body', 'install', 'installHint', 'skip', 'skipHint', 'footnote', 'recommended', 'dismissAria']) {
+    assert.equal(typeof dictionaries.zh['rescueIcon.' + key], 'string', 'zh.rescueIcon.' + key + ' is missing')
+    assert.equal(typeof dictionaries.en['rescueIcon.' + key], 'string', 'en.rescueIcon.' + key + ' is missing')
   }
-  assert.match(dictionaries.zh['supervisor.installHint'], /随时.*卸载/)
-  assert.match(dictionaries.en['supervisor.installHint'], /uninstall/i)
+  assert.equal(dictionaries.zh['rescueIcon.recommended'], '推荐')
+  assert.equal(dictionaries.en['rescueIcon.recommended'], 'Recommended')
 })
 
 test('the settings page can say who starts the host', () => {
@@ -103,10 +105,10 @@ test('the settings page can say who starts the host', () => {
 test('the supervisor copy is the same in both languages', () => {
   // A key that exists in one language but not in the other shows the raw key
   // in the interface — so the two dictionaries must carry the same keys.
-  const zhKeys = Object.keys(zh.supervisor).sort()
-  const enKeys = Object.keys(en.supervisor).sort()
-  assert.deepEqual(zhKeys, enKeys, 'the supervisor copy must exist in both languages')
-  const zhSettings = Object.keys(zh.settings.supervisor).sort()
-  const enSettings = Object.keys(en.settings.supervisor).sort()
-  assert.deepEqual(zhSettings, enSettings, 'the supervisor settings must exist in both languages')
+  const zhKeys = Object.keys(zh.settings.supervisor).sort()
+  const enKeys = Object.keys(en.settings.supervisor).sort()
+  assert.deepEqual(zhKeys, enKeys, 'the supervisor settings must exist in both languages')
+  const zhCard = Object.keys(zh.rescueIcon).sort()
+  const enCard = Object.keys(en.rescueIcon).sort()
+  assert.deepEqual(zhCard, enCard, 'the copy of the rescue question must exist in both languages')
 })

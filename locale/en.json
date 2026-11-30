@@ -43,6 +43,10 @@
   "manualResumeTooltip": "A stopped goal was restored by hand: the plugin will not stop it a second time. Stop it yourself if you want that.",
   "settings.advanced.title": "More settings",
   "settings.viewHint": "Show details",
+  "settings.rescueIcon.place": "Put a rescue button on the desktop",
+  "settings.rescueIcon.hint": "If the icon was deleted, click here to put it back.",
+  "settings.rescueIcon.done": "It is on the desktop now",
+  "settings.rescueIcon.failed": "That did not work: {message}",
   "settings.pluginFiles.watch": "Do not restart or shut down while plugins are installing",
   "settings.pluginFiles.watchHint": "While plugins are being installed (even by hand), neither a restart nor a shutdown happens — the plugin folder has to settle first.",
   "settings.pluginFiles.stable": "How many seconds without a file change mean the plugin is installed",
@@ -86,32 +90,17 @@
   "cancelNothingPending": "There is no pending restart to cancel.",
   "cancelUnknownSession": "The current session is unknown, so its own request cannot be withdrawn.",
   "cancelNoRoute": "The cancel route is not available (the Host is too old).",
-  "backupChoiceTitle": "Automatic pre-restart backup: include the installed plugins too?",
-  "backupChoiceBody": "A snapshot of the current configuration is taken before every restart - an archive you can roll back by hand; the plugin never uses it on its own.",
-  "backupChoiceWithPlugins": "Configuration + installed plugins",
-  "backupChoiceWithPluginsHint": "About 3 seconds and 117 MB more; if a plugin breaks the boot, you can roll back to this snapshot by hand.",
-  "backupChoiceConfigOnly": "Configuration only",
-  "backupChoiceConfigOnlyHint": "Instant, about 66 KB; plugin problems cannot be rolled back and need a manual reinstall.",
-  "backupChoiceFootnote": "You can change this later in Settings → Auto-restart & shut down",
-  "backupChoicePickPrimary": "Use this",
-  "backupChoicePickSecondary": "Configuration only",
-  "backupChoiceRecommended": "Recommended",
-  "backupChoiceDismissAria": "Close this one-time prompt",
-  "backupChoiceError": "Could not save the choice: {message}",
-  "supervisor": {
-    "title": "Let DSH bring itself back up?",
-    "body": "This hosted DSH instance is started by hand (or by something else) — when it dies it does not come back. I can install a supervisor of my own: it starts at login, it starts the host again when the process is gone, and it restores the last snapshot when the host does not come up. The supervisor never touches your session data; it only starts, watches and rolls back.",
-    "changes": "What it changes: a new <stateDir>/supervisor/ directory (the supervisor script, its configuration, its log and its lock); on Windows a login record (the scheduled task dsh-autorestart-web), on Linux a systemd user service. What it does NOT change: your session data, your model configuration, the installed plugins.",
-    "rights": "Which rights it needs: on Windows NO administrator rights (it runs \"at login\"; if the machine forbids ordinary users from creating scheduled tasks, it falls back to the startup folder, which needs none either); on Linux it needs write access to your own home directory (systemctl --user — an ordinary user is enough).",
-    "uninstall": "How to remove it: one click on \"Start at login → Uninstall\" in the settings; or by hand: schtasks /Delete /TN \"dsh-autorestart-web\" /F (on Linux: systemctl --user disable --now dsh-autorestart-web.service && rm ~/.config/systemd/user/dsh-autorestart-web.service). Both ways also delete the <stateDir>/supervisor/ directory.",
-    "install": "Install it for me (recommended)",
-    "installHint": "It writes a supervisor script into <stateDir>/supervisor/ and registers a login record on Windows / a systemd user service on Linux. No administrator rights needed. After that the host is started again within seconds when its process is gone; when it does not come up, the snapshot of the last restart is restored. You can uninstall it with one click at any time.",
-    "keep": "Keep the way I start it",
-    "keepHint": "Nothing is changed. Whatever starts the host today keeps starting it. The price: the host does not come back by itself when its process is gone — the restart only works while something else (a docker \"restart: always\", your own systemd unit) brings it back.",
-    "later": "Later",
-    "laterHint": "This card does not come back. You can install the supervisor by hand at any time in \"Settings → Auto-restart & shut down → Start at login\".",
+  "rescueIcon": {
+    "title": "Put a rescue button on the desktop?",
+    "body": "When DSH does not come up, double-click it to open the rescue desk and pick a backup to go back to.",
+    "install": "Yes, put it on the desktop (recommended)",
+    "installHint": "One more icon on your desktop: double-click it to open the rescue desk, which lists every backup and lets you go back to one of them.",
+    "skip": "No",
+    "skipHint": "Nothing is added to your desktop. You can turn it on again in the settings whenever you want it.",
+    "footnote": "This card does not come back. You can change your mind in the settings.",
     "error": "That did not work: {message}",
-    "busy": "Working…"
+    "recommended": "Recommended",
+    "dismissAria": "Close this one-time prompt"
   },
   "sleep": {
     "button": {
@@ -171,19 +160,6 @@
       "body": "Powering off — the whale turned off the lights.",
       "dryRun": "Dry run: nothing will really be powered off (it would have run {command})",
       "dismiss": "Close this notice"
-    },
-    "choice": {
-      "title": "Keep the graceful shutdown button?",
-      "body": "It lives at the very bottom of the left sidebar, next to the Settings button: one click waits for every session to finish, counts down and powers the machine off.",
-      "keep": "Keep it (recommended)",
-      "keepCta": "Keep it",
-      "keepHint": "One moon button at the bottom of the left sidebar: one click to shut down gracefully.",
-      "hide": "No button, thanks",
-      "hideCta": "No button",
-      "hideHint": "The interface stays as it is; turn it on again in the settings whenever you want it.",
-      "footnote": "You can change this later in Settings → Auto-restart & shut down",
-      "diagramLabel": "The button sits at the bottom of the left sidebar, next to Settings",
-      "error": "Could not save the choice: {message}"
     }
   },
   "nav": "Auto-restart & shut down",
@@ -385,6 +361,12 @@
     "version": "version {version}",
     "restart": {
       "cancelledNote": "The restart you asked for did not happen: you requested it at {at}, waited {waited}, and it was never carried out; after DSH restarted, that request was cancelled. If you still want it, just ask once more."
+    },
+    "sleep": {
+      "button": {
+        "label": "Show the \"Shut down\" button in the left sidebar",
+        "hint": "With it off the moon button is gone from the bottom of the left sidebar; turn it on again in the settings whenever you want it."
+      }
     }
   },
   "meta": {

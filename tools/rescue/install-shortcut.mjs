@@ -349,6 +349,78 @@ export function findIconFile(assetsDir = path.join(REPO_ROOT, 'assets')) {
   return path.join(assetsDir, hashed[hashed.length - 1]);
 }
 
+/**
+ * WHERE THE ICON LIVES ONCE IT HAS BEEN INSTALLED.
+ *
+ * THE MEASURED FAILURE (Windows, this machine): a `.lnk` whose IconLocation
+ * points straight at the repository (`<repo>\assets\icon.ico`) shows a BLANK
+ * SHEET. The very same file, copied to
+ * `%LOCALAPPDATA%\dsh-autorestart\icon.ico` and pointed at THERE, shows the
+ * DSH icon. The ico file is fine (`System.Drawing.Icon` reads it, seven
+ * standard sizes, 32 bit) - the Shell simply will not load an icon out of
+ * that deep path. So the installer copies the icon to a short, stable
+ * location FIRST and writes THAT path into the shortcut.
+ *
+ * The copy's file name is fixed (`icon.ico`) on purpose: the shortcut points
+ * at the copy, so a name that changed with every build would leave a trail
+ * of dead copies behind (and Explorer caches icons per path).
+ *
+ * NOTE FOR THE POSIX PLATFORMS: the resolver knows all three platforms, but
+ * only the Windows shortcut takes the copy. The Linux `.desktop` file needs a
+ * PNG (GNOME cannot render an .ico at all) and the macOS `.command` uses the
+ * system icon - neither has the blank-sheet problem this copy exists for.
+ *
+ * @param {{ platform?: string, env?: object, homeDir?: string }} [options]
+ * @returns {string} The absolute path of the icon copy.
+ */
+export function resolveIconCopyPath(options = {}) {
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform;
+  const env = options.env !== null && typeof options.env === 'object' ? options.env : process.env;
+  const home = typeof options.homeDir === 'string' && options.homeDir !== '' ? options.homeDir : os.homedir();
+  if (platform === 'win32') {
+    const local = typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
+      ? env.LOCALAPPDATA.trim()
+      : path.win32.join(home, 'AppData', 'Local');
+    return path.win32.join(local, 'dsh-autorestart', 'icon.ico');
+  }
+  if (platform === 'darwin') {
+    return path.posix.join(home, 'Library', 'Application Support', 'dsh-autorestart', 'icon.ico');
+  }
+  const xdg = typeof env.XDG_DATA_HOME === 'string' && env.XDG_DATA_HOME.trim() !== ''
+    ? env.XDG_DATA_HOME.trim()
+    : path.posix.join(home, '.local', 'share');
+  return path.posix.join(xdg, 'dsh-autorestart', 'icon.ico');
+}
+
+/**
+ * Put the icon where the shortcut can point at it.
+ *
+ * The directory is created when it is missing, the copy overwrites whatever
+ * was there before (the icon in the package may have changed), and a failure
+ * is REPORTED rather than thrown: a machine with a read-only %LOCALAPPDATA%
+ * still deserves a working shortcut, even if the icon ends up wrong.
+ *
+ * @param {{ source?: string, destination?: string, platform?: string }} [options]
+ * @returns {{ path: string, copied: boolean, existedBefore: boolean, error: string|null }}
+ */
+export function installIconCopy(options = {}) {
+  const source = typeof options.source === 'string' ? options.source : '';
+  const destination = typeof options.destination === 'string' ? options.destination : '';
+  const platform = typeof options.platform === 'string' ? options.platform : process.platform;
+  if (source === '' || destination === '') {
+    return { path: destination, copied: false, existedBefore: false, error: null };
+  }
+  const existedBefore = fs.existsSync(destination);
+  try {
+    const dir = platform === 'win32' ? path.win32.dirname(destination) : path.posix.dirname(destination);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(source, destination);
+    return { path: destination, copied: true, existedBefore, error: null };
+  } catch (error) {
+    return { path: destination, copied: false, existedBefore, error: errorText(error) };
+  }
+}
+
 /** A PowerShell single-quoted string literal. */
 function psQuote(value) {
   return `'${String(value ?? '').replace(/'/g, "''")}'`;
@@ -432,15 +504,53 @@ export async function readWindowsShortcutTarget(options = {}) {
 }
 
 /**
+ * Read the ICON LOCATION of an existing shortcut.
+ *
+ * Same trick as `readWindowsShortcutTarget`: the value comes back as base64
+ * of UTF-8, so a Chinese path survives the console code page.
+ *
+ * WHY THIS EXISTS: "the shortcut is already there" is not "the shortcut is
+ * right". The old installer compared the TARGET only, so a shortcut whose
+ * IconLocation still pointed at the repository (a blank sheet on Windows)
+ * was reported as "nothing to do" - forever. The icon has to be read back
+ * and compared as well.
+ *
+ * @param {{ path: string, exec?: Function }} options
+ * @returns {Promise<string>} The IconLocation string, or '' when it has none.
+ */
+export async function readWindowsShortcutIcon(options = {}) {
+  const run = typeof options.exec === 'function' ? options.exec : execFileAsync;
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$ProgressPreference='SilentlyContinue'",
+    '$s=New-Object -ComObject WScript.Shell',
+    `$sc=$s.CreateShortcut(${psQuote(options.path)})`,
+    '$b=[System.Text.Encoding]::UTF8.GetBytes([string]$sc.IconLocation)',
+    '[Console]::Out.Write([System.Convert]::ToBase64String($b))',
+  ].join(';');
+  const { stdout } = await run('powershell.exe', psArgs(script), {
+    windowsHide: true,
+    encoding: 'utf8',
+    maxBuffer: 1024 * 1024,
+  });
+  const match = /[A-Za-z0-9+/]{8,}={0,2}/.exec(String(stdout ?? ''));
+  if (!match) return '';
+  return Buffer.from(match[0], 'base64').toString('utf8');
+}
+
+/**
  * The real Windows implementation of the two shell operations.
  *
  * @param {{ exec?: Function }} [options]
- * @returns {{ readTarget: (shortcutPath: string) => Promise<string>, create: (descriptor: object) => Promise<string> }}
+ * @returns {{ readTarget: (shortcutPath: string) => Promise<string>, readIcon: (shortcutPath: string) => Promise<string>, create: (descriptor: object) => Promise<string> }}
  */
 export function windowsShell(options = {}) {
   return {
     async readTarget(shortcutPath) {
       return readWindowsShortcutTarget({ path: shortcutPath, exec: options.exec });
+    },
+    async readIcon(shortcutPath) {
+      return readWindowsShortcutIcon({ path: shortcutPath, exec: options.exec });
     },
     async create(descriptor) {
       return createWindowsShortcut({ ...descriptor, exec: options.exec });
@@ -468,6 +578,68 @@ export function samePath(left, right) {
   const a = normalizeForCompare(left);
   const b = normalizeForCompare(right);
   return a !== '' && a === b;
+}
+
+/**
+ * Split an IconLocation into its two parts.
+ *
+ * The Shell writes it as `<path>,<index>` - the index is the icon inside the
+ * file (0 is the first one). The path may or may not be quoted.
+ *
+ * @param {string} value
+ * @returns {{ path: string, index: string }}
+ */
+export function splitIconLocation(value) {
+  const text = String(value ?? '').trim();
+  if (text === '') return { path: '', index: '0' };
+  const comma = text.lastIndexOf(',');
+  if (comma === -1) return { path: text, index: '0' };
+  const index = text.slice(comma + 1).trim();
+  return { path: text.slice(0, comma).trim(), index: index === '' ? '0' : index };
+}
+
+/**
+ * Do these two IconLocation values point at the same icon?
+ *
+ * The path is compared the way Windows compares paths (case-insensitively,
+ * separators normalised); the index has to match as well, because `,0` and
+ * `,1` are different icons out of the same file.
+ *
+ * @param {string} left
+ * @param {string} right
+ * @returns {boolean}
+ */
+export function sameIconLocation(left, right) {
+  const a = splitIconLocation(left);
+  const b = splitIconLocation(right);
+  if (a.path === '' || b.path === '') return a.path === b.path && a.index === b.index;
+  return samePath(a.path, b.path) && a.index === b.index;
+}
+
+/**
+ * Ask the shell what icon an existing shortcut uses.
+ *
+ * Three answers are possible and they must NOT be confused:
+ *   - `capable: false` - the shell has no `readIcon` at all (a test double).
+ *     The caller then keeps the old behaviour and decides on the target alone.
+ *   - `capable: true, readable: false` - the shell has the capability but the
+ *     read failed. The icon is UNKNOWN, and unknown is not "correct".
+ *   - `capable: true, readable: true` - the icon string was read back.
+ *
+ * @param {{ readIcon?: Function }} shell
+ * @param {string} shortcutPath
+ * @returns {Promise<{ capable: boolean, readable: boolean, value: string, error: string }>}
+ */
+async function readShellIcon(shell, shortcutPath) {
+  if (!shell || typeof shell.readIcon !== 'function') {
+    return { capable: false, readable: false, value: '', error: '' };
+  }
+  try {
+    const value = await shell.readIcon(shortcutPath);
+    return { capable: true, readable: true, value: String(value ?? ''), error: '' };
+  } catch (error) {
+    return { capable: true, readable: false, value: '', error: errorText(error) };
+  }
 }
 
 /** An absolute path, without mangling a Windows path on a POSIX host. */
@@ -2117,7 +2289,29 @@ export async function installRescueShortcut(options = {}) {
     exec: options.exec,
     readRegistry: options.readRegistry,
   });
-  const icon = options.icon !== undefined ? options.icon : findIconFile();
+  // THE ICON GOES TO A SHORT, STABLE PATH FIRST.
+  //
+  // Measured on this machine: a .lnk whose IconLocation points straight at
+  // the repository (`<repo>\assets\icon.ico`) shows a BLANK SHEET; the very
+  // same file, copied to `%LOCALAPPDATA%\dsh-autorestart\icon.ico`, shows the
+  // DSH icon. So the copy is made FIRST and the shortcut points at the copy.
+  const iconSource = options.icon !== undefined ? options.icon : findIconFile();
+  const iconCopyPath = typeof options.iconCopyPath === 'string' && options.iconCopyPath !== ''
+    ? options.iconCopyPath
+    : resolveIconCopyPath({ platform, env: options.env, homeDir: options.homeDir });
+  const iconCopy = options.dryRun === true
+    ? { path: iconCopyPath, copied: false, existedBefore: fs.existsSync(iconCopyPath), error: null }
+    : installIconCopy({
+      source: typeof iconSource === 'string' ? iconSource : '',
+      destination: iconCopyPath,
+      platform,
+    });
+  // When the copy failed the shortcut still gets an icon - the one inside the
+  // repository - but the user is told that it may show up blank.
+  const icon = typeof iconSource === 'string' && iconSource !== ''
+    ? (iconCopy.error === null ? iconCopy.path : iconSource)
+    : '';
+  const iconLocation = icon === '' ? '' : `${icon},0`;
   const shell = options.shell !== null && typeof options.shell === 'object'
     ? options.shell
     : windowsShell({ exec: options.exec });
@@ -2133,7 +2327,16 @@ export async function installRescueShortcut(options = {}) {
     desktopEncoding: desktop.encoding,
     target,
     icon,
+    iconSource: typeof iconSource === 'string' ? iconSource : '',
+    iconCopyPath,
+    iconCopyExists: fs.existsSync(iconCopyPath),
+    iconLocation,
     ...profile,
+    ...(iconCopy.error === null ? {} : {
+      warnings: [
+        `图标没能复制到 ${iconCopyPath}（${iconCopy.error}），快捷方式还是指向仓库里的 ${iconSource}，图标可能显示成白纸。`,
+      ],
+    }),
   };
 
   const shortcutPath = path.join(desktop.dir, `${baseName}.lnk`);
@@ -2179,9 +2382,34 @@ export async function installRescueShortcut(options = {}) {
       readable = false;
       readError = errorText(error);
     }
-    if (readable && samePath(existing, target)) {
+    // THE ICON COUNTS AS WELL.
+    //
+    // The old code compared the TARGET only. That is why a shortcut whose
+    // IconLocation still pointed at the repository (a blank sheet on
+    // Windows) was reported as "there is already one, nothing to do" - and
+    // re-running the installer could never fix the icon. The icon is read
+    // back now, and it has to match as well.
+    const existingIcon = await readShellIcon(shell, shortcutPath);
+    const targetMatches = readable && samePath(existing, target);
+    const iconMatches = !existingIcon.capable
+      // The shell cannot report the icon at all (a test double without the
+      // capability): fall back to the old behaviour - the target decides.
+      ? true
+      : existingIcon.readable
+        ? sameIconLocation(existingIcon.value, iconLocation)
+        // It could be read but the read failed: do NOT trust it. Rewrite.
+        : false;
+
+    if (targetMatches && iconMatches) {
       // 已存在且正确：一个字节都不动。
-      return { ...base, ok: true, path: shortcutPath, skipped: true, existingTarget: existing };
+      return {
+        ...base,
+        ok: true,
+        path: shortcutPath,
+        skipped: true,
+        existingTarget: existing,
+        existingIcon: existingIcon.value,
+      };
     }
     // 不一致，或者读不回来 → 重写同一个文件。
     // 改名另建（`DSH救援 (2).lnk`）只在重写也失败时兜底：否则桌面上会越攒越多
@@ -2209,7 +2437,16 @@ export async function installRescueShortcut(options = {}) {
             + `改名另建 ${free} 也失败了（${errorText(fallbackError)}）`,
         };
       }
-      return { ...base, ok: true, path: free, renamedFrom: shortcutPath, existingTarget: existing };
+      return {
+        ...base,
+        ok: true,
+        path: free,
+        renamedFrom: shortcutPath,
+        existingTarget: existing,
+        existingIcon: existingIcon.value,
+        iconRewritten: !iconMatches,
+        targetRewritten: !targetMatches,
+      };
     }
     return {
       ...base,
@@ -2217,9 +2454,13 @@ export async function installRescueShortcut(options = {}) {
       path: shortcutPath,
       rewritten: true,
       existingTarget: existing,
-      ...(readable ? {} : {
-        warnings: [`原来那个快捷方式读不出指向哪个文件（${readError}），已经重新写好了。`],
-      }),
+      existingIcon: existingIcon.value,
+      iconRewritten: !iconMatches,
+      targetRewritten: !targetMatches,
+      warnings: [
+        ...(base.warnings ?? []),
+        ...(readable ? [] : [`原来那个快捷方式读不出指向哪个文件（${readError}），已经重新写好了。`]),
+      ],
     };
   }
 
@@ -2346,17 +2587,27 @@ export async function main(argv = process.argv.slice(2)) {
     console.log('图标：        （macOS 的 .command 用系统自带图标）');
   } else {
     console.log(`图标：        ${result.icon ?? '（包内没有图标文件，这个图标不写图标）'}`);
+    if (result.iconCopyPath) {
+      console.log(`图标来源：    ${result.iconSource || '（没有）'}`);
+      console.log(result.iconCopyExists
+        ? '              （这个图标副本已经在那儿了，会直接用它）'
+        : '              （这个图标副本现在还不存在，正式跑的时候会自动创建）');
+    }
   }
   console.log(`桌面来源：    ${result.desktopReason}`);
   for (const warning of result.warnings ?? []) {
     console.log(`提醒：${warning}`);
   }
   if (result.skipped) {
-    console.log('桌面上已经有一个指向同一个目标的快捷方式，没有改动它。');
+    console.log('桌面上已经有正确的快捷方式（目标对、图标也对），没有改动它。');
   } else if (result.renamedFrom) {
     console.log(`桌面上已有一个指向别处的同名快捷方式，没有覆盖它；新的建在：${result.path}`);
   } else if (result.rewritten) {
-    console.log('桌面上已有一个同名但指向不对的快捷方式，已经把它改写成指向当前的位置。');
+    if (result.iconRewritten && !result.targetRewritten) {
+      console.log('桌面上已有一个同名快捷方式，图标不对，已经把它重写成当前的位置（指向的文件没变）。');
+    } else {
+      console.log('桌面上已有一个同名但指向不对的快捷方式，已经把它改写成指向当前的位置。');
+    }
   } else if (result.refreshed) {
     console.log('已经更新了上一次建的那个图标。');
   } else if (result.created) {

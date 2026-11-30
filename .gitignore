@@ -1,0 +1,6 @@
+# 测试跑出来的临时夹具：Windows 路径语义被当成相对路径，掉进了仓库目录。
+# 正规的夹具应该建在系统临时目录里；这条规则是最后一道兜底。
+test/*dsh-shortcut-icon-*
+test/*AppData*
+*dsh-shortcut-icon-[0-9A-Za-z]*/
+home*AppData*Local*

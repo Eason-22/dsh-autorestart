@@ -24,8 +24,11 @@ import vm from 'node:vm'
 
 import { apply, DEFAULTS } from '../index.js'
 
-/** The browser-side key that records the one-time choice. */
-const CHOICE_KEY = 'dsh-autorestart:backup-choice-v1'
+/**
+ * The browser-side key that records the one-time answer — the ONE question
+ * of the first start (2026-11-30): the rescue button on the desktop.
+ */
+const CHOICE_KEY = 'dsh-autorestart:rescue-icon-v1'
 
 /** The route that persists the choice. */
 const CHOICE_PATH = '/__dsh_autorestart/choice'
@@ -461,10 +464,20 @@ function mountBackupChoicePanel({ storage, fetches, language = 'zh' }) {
     },
     fetch: (url, init) => {
       fetches.push({ url, init })
+      const target = String(url)
+      if (target.endsWith('/rescue-icon')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) })
+      }
+      // The Host says the ONE question of the first start is still open.
       return Promise.resolve({
         ok: true,
         status: 200,
-        json: async () => ({ ok: true, pendingRestart: false, choiceUrl: CHOICE_PATH }),
+        json: async () => ({
+          ok: true,
+          pendingRestart: false,
+          rescueIconOffer: true,
+          instance: { platform: 'win32' },
+        }),
       })
     },
     console,
@@ -523,68 +536,63 @@ function mountBackupChoicePanel({ storage, fetches, language = 'zh' }) {
   }
 }
 
-test('the one-time prompt asks the two questions once each', () => {
+test('the first start asks ONE question: the rescue button on the desktop', () => {
   const unanswered = createStorage()
-  const fetches = []
-  const mounted = mountBackupChoicePanel({ storage: unanswered, fetches })
+  const mounted = mountBackupChoicePanel({ storage: unanswered, fetches: [] })
   const tree = mounted.render()
   assert.ok(tree, 'the prompt must be rendered when no answer was recorded')
   assert.equal(tree.props.role, 'status', 'the prompt must be a status panel')
-  assert.equal(tree.props['data-dsh-autorestart-choice-step'], 'backup', 'the first question comes first')
+  assert.equal(
+    tree.props['data-dsh-autorestart-choice-step'],
+    'rescue-icon',
+    'the ONE question of the first start is the rescue button',
+  )
 
-  // The backup question was answered, but the standby-button question was
-  // NOT: the panel continues with the second question (it is asked once, on
-  // its own — an installation that answered the backup question before that
-  // question existed still has to be asked).
-  const answered = createStorage({ [CHOICE_KEY]: 'plugins' })
+  // The answer is recorded: the prompt is gone for good.
+  const answered = createStorage({ [CHOICE_KEY]: 'skip' })
   const second = mountBackupChoicePanel({ storage: answered, fetches: [] })
-  const sleepStep = second.render()
-  assert.ok(sleepStep, 'the second question must still be reachable')
-  assert.equal(sleepStep.props['data-dsh-autorestart-choice-step'], 'sleep')
-
-  // Every question answered: the prompt is gone for good.
-  const both = createStorage({ [CHOICE_KEY]: 'plugins', 'dsh-autorestart:sleep-button-v1': 'keep' })
-  const third = mountBackupChoicePanel({ storage: both, fetches: [] })
-  assert.equal(third.render(), null, 'the prompt must not be rendered once every answer was recorded')
+  assert.equal(second.render(), null, 'the prompt must not be rendered once the answer was recorded')
 })
 
-test('clicking an option records the answer, calls the Host and hides the prompt', () => {
+test('clicking an option records the answer, calls the Host and hides the prompt', async () => {
   const storage = createStorage()
   const fetches = []
   const mounted = mountBackupChoicePanel({ storage, fetches })
   const tree = mounted.render()
 
-  const options = walk(tree).filter((node) => node.type === 'button' && node.props['data-backup-choice'])
+  const options = walk(tree).filter((node) => node.type === 'button' && node.props['data-rescue-icon-choice'])
   assert.equal(options.length, 2, 'the prompt must offer exactly two options')
-  const withPlugins = options.find((node) => node.props['data-backup-choice'] === 'plugins')
-  assert.ok(withPlugins, 'the "include the plugins" option must exist')
+  const install = options.find((node) => node.props['data-rescue-icon-choice'] === 'install')
+  assert.ok(install, 'the "put it on the desktop" option must exist')
 
-  withPlugins.props.onClick()
+  install.props.onClick()
+  await settle()
 
-  assert.equal(storage.getItem(CHOICE_KEY), 'plugins', 'the answer must be recorded in the browser')
-  const calls = fetches.filter((call) => String(call.url).endsWith('/choice'))
-  assert.equal(calls.length, 1, 'the choice route must be called exactly once')
+  assert.equal(storage.getItem(CHOICE_KEY), 'install', 'the answer must be recorded in the browser')
+  const calls = fetches.filter((call) => String(call.url).endsWith('/rescue-icon'))
+  assert.equal(calls.length, 1, 'the rescue route must be called exactly once')
   assert.equal(calls[0].init.method, 'POST')
-  assert.deepEqual(JSON.parse(calls[0].init.body), { includePlugins: true })
+  assert.deepEqual(JSON.parse(calls[0].init.body), { action: 'install', confirmed: true })
   assert.equal(mounted.render(), null, 'the prompt must disappear after the answer')
 })
 
-test('the "configuration only" option answers the other way round', () => {
+test('the "no button" option answers the other way round', async () => {
   const storage = createStorage()
   const fetches = []
   const mounted = mountBackupChoicePanel({ storage, fetches })
   const tree = mounted.render()
 
-  const configOnly = walk(tree).find(
-    (node) => node.type === 'button' && node.props['data-backup-choice'] === 'config-only',
+  const skip = walk(tree).find(
+    (node) => node.type === 'button' && node.props['data-rescue-icon-choice'] === 'skip',
   )
-  assert.ok(configOnly, 'the "configuration only" option must exist')
-  configOnly.props.onClick()
+  assert.ok(skip, 'the "no button" option must exist')
+  skip.props.onClick()
+  await settle()
 
-  assert.equal(storage.getItem(CHOICE_KEY), 'config-only')
-  const calls = fetches.filter((call) => String(call.url).endsWith('/choice'))
+  assert.equal(storage.getItem(CHOICE_KEY), 'skip')
+  const calls = fetches.filter((call) => String(call.url).endsWith('/rescue-icon'))
   assert.equal(calls.length, 1)
-  assert.deepEqual(JSON.parse(calls[0].init.body), { includePlugins: false })
+  assert.deepEqual(JSON.parse(calls[0].init.body), { action: 'skip', confirmed: true })
   assert.equal(mounted.render(), null, 'the prompt must disappear after the answer')
 })
 
@@ -615,7 +623,7 @@ test('the × close control and the Esc key keep the default and record the answe
   const close = walk(tree).find((node) => node.type === 'button' && node.props.className === 'dsh-autorestart-choice__close')
   assert.ok(close, 'the × close control must exist')
   close.props.onClick()
-  assert.equal(storage.getItem(CHOICE_KEY), 'dismissed', 'closing must record the answer too')
+  assert.equal(storage.getItem(CHOICE_KEY), 'skip', 'closing must record the answer too')
   assert.equal(mounted.render(), null, 'the prompt must disappear after it was closed')
 
   // Esc does the same.
@@ -624,7 +632,7 @@ test('the × close control and the Esc key keep the default and record the answe
   const otherTree = other.render()
   assert.ok(otherTree.props.onKeyDown, 'the prompt must handle the keyboard')
   otherTree.props.onKeyDown({ key: 'Escape' })
-  assert.equal(second.getItem(CHOICE_KEY), 'dismissed', 'Esc must record the answer too')
+  assert.equal(second.getItem(CHOICE_KEY), 'skip', 'Esc must record the answer too')
   assert.equal(other.render(), null, 'the prompt must disappear after Esc')
 })
 
@@ -735,7 +743,7 @@ test('the choice route answers over real HTTP: 400 writes nothing, a legal answe
   }
 })
 
-test('the option rows are clickable as a whole and carry the radio semantics', () => {
+test('the option rows are clickable as a whole and carry the radio semantics', async () => {
   const storage = createStorage()
   const fetches = []
   const mounted = mountBackupChoicePanel({ storage, fetches })
@@ -751,12 +759,13 @@ test('the option rows are clickable as a whole and carry the radio semantics', (
   }
 
   // Clicking the ROW (not the button) records the answer.
-  const plugins = rows.find((row) => row.props['data-backup-choice'] === 'plugins')
-  plugins.props.onClick()
-  assert.equal(storage.getItem(CHOICE_KEY), 'plugins', 'the row itself must record the answer')
-  const calls = fetches.filter((call) => String(call.url).endsWith('/choice'))
+  const install = rows.find((row) => row.props['data-rescue-icon-choice'] === 'install')
+  install.props.onClick()
+  await settle()
+  assert.equal(storage.getItem(CHOICE_KEY), 'install', 'the row itself must record the answer')
+  const calls = fetches.filter((call) => String(call.url).endsWith('/rescue-icon'))
   assert.equal(calls.length, 1, 'the row click must call the Host exactly once')
-  assert.deepEqual(JSON.parse(calls[0].init.body), { includePlugins: true })
+  assert.deepEqual(JSON.parse(calls[0].init.body), { action: 'install', confirmed: true })
 })
 
 test('the primary option is recommended and both buttons say what they do', () => {
@@ -771,18 +780,16 @@ test('the primary option is recommended and both buttons say what they do', () =
   const primary = buttons.find((node) => node.props.className.includes('--primary'))
   const secondary = buttons.find((node) => node.props.className.includes('--secondary'))
   assert.ok(primary && secondary, 'one primary and one secondary button are expected')
-  assert.equal(primary.children[0], '用这个', 'the primary button must say what it does')
-  assert.equal(secondary.children[0], '只备份配置', 'the secondary button must say what it does')
-  assert.equal(zh.backupChoicePickPrimary, '用这个')
-  assert.equal(zh.backupChoicePickSecondary, '只备份配置')
+  assert.equal(primary.children[0], zh.rescueIcon.install, 'the primary button must say what it does')
+  assert.equal(secondary.children[0], zh.rescueIcon.skip, 'the secondary button must say what it does')
 
   // ② the "recommended" pill is on the primary option only.
   const badges = walk(tree).filter((node) => node.props && node.props.className === 'dsh-autorestart-choice__badge')
   assert.equal(badges.length, 1, 'only the recommended option carries the pill')
   assert.equal(badges[0].children[0], '推荐', 'the pill must say 推荐')
-  assert.equal(zh.backupChoiceRecommended, '推荐')
-  assert.equal(en.backupChoiceRecommended, 'Recommended')
-  assert.equal(mounted.dictionaries.dshAutorestart.en.backupChoiceRecommended, 'Recommended')
+  assert.equal(zh.rescueIcon.recommended, '推荐')
+  assert.equal(en.rescueIcon.recommended, 'Recommended')
+  assert.equal(mounted.dictionaries.dshAutorestart.en['rescueIcon.recommended'], 'Recommended')
 
   // ③ the stylesheet carries the breathing card and the radio semantics.
   const style = mounted.styles.find((node) => node.id === 'dsh-autorestart-choice')
@@ -797,97 +804,66 @@ test('the primary option is recommended and both buttons say what they do', () =
   )
 })
 
-test('both options share the "configuration" base and are never two parallel nouns', () => {
-  const zh = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
-  const en = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
-  const mounted = mountBackupChoicePanel({ storage: createStorage(), fetches: [] })
-  const dictionaries = mounted.dictionaries.dshAutorestart
-
-  // ① no copy presents the plugins and the configuration as two rivals.
-  const zhCopy = [...Object.values(dictionaries.zh), ...Object.entries(dictionaries.zh).filter(([key]) => key.startsWith('backupChoice')).map(([, value]) => value)]
-  for (const value of zhCopy) {
-    assert.doesNotMatch(value, /插件\s*(或|还是|vs\.?)\s*配置/, `parallel wording: ${value}`)
-    assert.doesNotMatch(value, /备份\s*插件/, `parallel wording: ${value}`)
-  }
-  const enCopy = [...Object.values(dictionaries.en), ...Object.entries(dictionaries.en).filter(([key]) => key.startsWith('backupChoice')).map(([, value]) => value)]
-  for (const value of enCopy) {
-    assert.doesNotMatch(value, /\bplugins?\b\s*(or|vs\.?)\s*\bconfiguration\b/i, `parallel wording: ${value}`)
-  }
-
-  // ② both option names carry the configuration base.
-  assert.ok(zh.backupChoiceWithPlugins.includes('配置'), 'the first option must name the configuration')
-  assert.ok(zh.backupChoiceConfigOnly.includes('配置'), 'the second option must name the configuration')
-  assert.ok(dictionaries.zh.backupChoiceWithPlugins.includes('配置'))
-  assert.ok(dictionaries.zh.backupChoiceConfigOnly.includes('配置'))
-  assert.ok(en.backupChoiceWithPlugins.toLowerCase().includes('configuration'))
-  assert.ok(en.backupChoiceConfigOnly.toLowerCase().includes('configuration'))
-})
-
-test('the two option texts live in the locale files and state the time cost', () => {
-  const zh = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
-  const en = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
-
-  assert.ok(zh.backupChoiceTitle, 'locale/zh.json must carry the backupChoice texts')
-  assert.ok(en.backupChoiceTitle, 'locale/en.json must carry the backupChoice texts')
-
-  assert.match(zh.backupChoiceWithPluginsHint, /3 秒/, 'the zh copy must state the extra time')
-  assert.match(zh.backupChoiceWithPluginsHint, /117 MB/)
-  assert.match(zh.backupChoiceConfigOnlyHint, /66 KB/)
-  assert.match(zh.backupChoiceConfigOnlyHint, /瞬间完成/, 'the zh copy must say that the config-only backup is instant')
-
-  assert.match(en.backupChoiceWithPluginsHint, /3 seconds/, 'the en copy must state the extra time')
-  assert.match(en.backupChoiceWithPluginsHint, /117 MB/)
-  assert.match(en.backupChoiceConfigOnlyHint, /66 KB/)
-  assert.match(en.backupChoiceConfigOnlyHint, /instant/i, 'the en copy must say that the config-only backup is instant')
-
-  // The footnote points at the settings section — the ONE place where these
-  // answers can be changed (the plugin row no longer carries a form).
-  assert.match(zh.backupChoiceFootnote, /自动重启与关机/, 'the zh copy must say where the answer can be changed')
-  assert.match(en.backupChoiceFootnote, /Auto-restart & shut down/, 'the en copy must say where the answer can be changed')
-  assert.doesNotMatch(
-    zh.backupChoiceFootnote,
-    /设置 → 插件/,
-    'the footnote must not point at the old plugin row any more',
-  )
-  assert.doesNotMatch(
-    en.backupChoiceFootnote,
-    /Settings → Plugins/,
-    'the footnote must not point at the old plugin row any more',
-  )
-})
-
 test('the client renders exactly the texts of the locale files', () => {
   const zh = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
   const en = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
   // The locale files are the MIRROR of the client dictionaries: the same key
   // carries the same text.
   const keys = [
-    'backupChoiceTitle',
-    'backupChoiceBody',
-    'backupChoiceWithPlugins',
-    'backupChoiceWithPluginsHint',
-    'backupChoiceConfigOnly',
-    'backupChoiceConfigOnlyHint',
-    'backupChoiceFootnote',
-    'backupChoicePickPrimary',
-    'backupChoicePickSecondary',
-    'backupChoiceRecommended',
-    'backupChoiceDismissAria',
+    'title',
+    'body',
+    'install',
+    'installHint',
+    'skip',
+    'skipHint',
+    'footnote',
+    'recommended',
+    'dismissAria',
   ]
 
   const mounted = mountBackupChoicePanel({ storage: createStorage(), fetches: [] })
   const dictionaries = mounted.dictionaries.dshAutorestart
   for (const key of keys) {
-    assert.equal(dictionaries.zh[key], zh[key], `zh.${key} must match the client copy`)
-    assert.equal(dictionaries.en[key], en[key], `en.${key} must match the client copy`)
+    assert.equal(dictionaries.zh['rescueIcon.' + key], zh.rescueIcon[key], `zh.rescueIcon.${key} must match the client copy`)
+    assert.equal(dictionaries.en['rescueIcon.' + key], en.rescueIcon[key], `en.rescueIcon.${key} must match the client copy`)
   }
 
   const tree = mounted.render()
   const text = textOf(tree)
-  assert.ok(text.includes(zh.backupChoiceWithPlugins), 'the panel must show the "configuration + plugins" option')
-  assert.ok(text.includes(zh.backupChoiceConfigOnly), 'the panel must show the "configuration only" option')
-  assert.ok(text.includes(zh.backupChoiceWithPluginsHint), 'the panel must show the time cost')
-  assert.ok(text.includes(zh.backupChoiceFootnote), 'the panel must say where the answer can be changed')
+  assert.ok(text.includes(zh.rescueIcon.install), 'the panel must show the "put it on the desktop" option')
+  assert.ok(text.includes(zh.rescueIcon.skip), 'the panel must show the "no button" option')
+  assert.ok(text.includes(zh.rescueIcon.footnote), 'the panel must say where the answer can be changed')
+})
+
+test('the first start asks about the rescue button ONLY (the other two questions are gone)', () => {
+  const mounted = mountBackupChoicePanel({ storage: createStorage(), fetches: [] })
+  const dictionaries = mounted.dictionaries.dshAutorestart
+  const gone = [
+    'backupChoiceTitle',
+    'backupChoiceError',
+    'sleep.choice.title',
+    'sleep.choice.error',
+    'supervisor.title',
+    'supervisor.error',
+  ]
+  for (const key of gone) {
+    assert.equal(dictionaries.zh[key], undefined, key + ' must be gone (user decision, 2026-11-30)')
+    assert.equal(dictionaries.en[key], undefined, key + ' must be gone (user decision, 2026-11-30)')
+  }
+
+  // And the locale files do not carry them either.
+  const zh = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
+  const en = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
+  assert.equal(zh.backupChoiceTitle, undefined, 'the backup question must not be in the locale files any more')
+  assert.equal(en.backupChoiceTitle, undefined, 'the backup question must not be in the locale files any more')
+  assert.equal(zh.sleep.choice, undefined, 'the shutdown question must not be in the locale files any more')
+  assert.equal(en.sleep.choice, undefined, 'the shutdown question must not be in the locale files any more')
+  assert.equal(zh.supervisor, undefined, 'the supervisor question must not be in the locale files any more')
+  assert.equal(en.supervisor, undefined, 'the supervisor question must not be in the locale files any more')
+
+  // The one question that is left is there, in both languages.
+  assert.ok(zh.rescueIcon.title, 'the rescue question must be in the locale files')
+  assert.ok(en.rescueIcon.title, 'the rescue question must be in the locale files')
 })
 
 

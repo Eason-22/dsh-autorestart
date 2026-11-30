@@ -1472,16 +1472,9 @@ test('the countdown overlay comes back after a cancellation', async () => {
   assert.ok(textOf(again).includes('8'), 'the big number must be on screen again')
 })
 
-test('the second install question is reachable on its own', async () => {
-  // The backup question was answered (on an earlier install), the shutdown
-  // button question was not: the second question must still be asked.
-  const storage = createStorage({ 'dsh-autorestart:backup-choice-v1': 'plugins' })
-  const mounted = mountClient({ storage })
-  const tree = await mounted.settled('conversation.input.dock')
-  assert.ok(tree, 'the panel must be rendered')
-  assert.equal(tree.props['data-dsh-autorestart-choice-step'], 'sleep', 'the second question must be the one on screen')
-  assert.ok(walk(tree).some((node) => node.props && node.props['data-sleep-choice']), 'the sleep options must be there')
-})
+// THE SECOND INSTALL QUESTION IS GONE (user decision, 2026-11-30): the first
+// start asks ONE question only — the rescue button on the desktop. The test
+// that pinned the second question was removed with it.
 
 test('the button waits for the first poll before it appears', async () => {
   // The Host has not answered yet: the button must not flash.
@@ -1772,20 +1765,21 @@ test('the section shows two titled groups, the restart one first', async () => {
   assert.equal(titles[2], '遇到问题', 'the report group must have a visible title')
 
   // The restart group carries the wait, the two backup switches and the copy
-  // limit. The restart window and the plugin-folder watchdog moved into the
-  // 「更多设置」 block of their own (user decision, 2026-11-11).
+  // limit. The restart window and the plugin-folder watchdog live in the
+  // 「更多设置」 block of their own — the restart window went BACK into that
+  // fold on 2026-11-30, at the user's request.
   const restartControls = walk(groups[0]).filter(
     (node) => node.type === 'select' || node.type === 'input',
   )
-  assert.equal(restartControls.length, 9, 'the restart group has five rows and the four of the fold')
+  assert.equal(restartControls.length, 9, 'the restart group has four rows and the five of the fold')
   const restartKeys = restartControls.map((node) => node.props['data-dsh-autorestart-setting'])
   assert.deepEqual(
     restartKeys,
     [
-      'restartGraceMs', 'restartWindow', 'backupOnRestart', 'backupIncludePlugins', 'maxBackups',
-      'pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles',
+      'restartGraceMs', 'backupOnRestart', 'backupIncludePlugins', 'maxBackups',
+      'restartWindow', 'pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles',
     ],
-    'the restart group carries its five rows and the four rows of the 「更多设置」 fold',
+    'the restart group carries its four rows and the five rows of the 「更多设置」 fold',
   )
   // The 「更多设置」 block: a block of its own, closed by default, standing
   // AFTER the shutdown settings and BEFORE 「遇到问题」.
@@ -1798,19 +1792,20 @@ test('the section shows two titled groups, the restart one first', async () => {
     walk(advanced)
       .filter((node) => node.type === 'select' || node.type === 'input')
       .map((node) => node.props['data-dsh-autorestart-setting']),
-    ['pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles'],
+    ['restartWindow', 'pluginFilesWatch', 'pluginFilesStableMs', 'pluginFilesMaxBlockMs', 'maxCompareFiles'],
     'the block carries the restart window and the plugin-folder watchdog',
   )
 
-  // The shutdown group carries the countdown and the gate of the shutdown.
+  // The shutdown group carries the button itself (2026-11-30: the first
+  // start does not ask about it any more), the countdown and the gate.
   const shutdownControls = walk(groups[1]).filter(
     (node) => node.type === 'select' || node.type === 'input',
   )
-  assert.equal(shutdownControls.length, 2, 'the shutdown group has exactly two controls')
+  assert.equal(shutdownControls.length, 3, 'the shutdown group has exactly three controls')
   assert.deepEqual(
     shutdownControls.map((node) => node.props['data-dsh-autorestart-setting']),
-    ['sleepCountdownSeconds', 'gateOnSleep'],
-    'the shutdown group carries the countdown and the gate switch',
+    ['showSleepButton', 'sleepCountdownSeconds', 'gateOnSleep'],
+    'the shutdown group carries the button, the countdown and the gate switch',
   )
 
   // The dropdowns show the values the Host reports. Seven of them now: the two
@@ -1848,9 +1843,13 @@ test('the section shows two titled groups, the restart one first', async () => {
   const numbers = inputs.filter((node) => node.props.type === 'number')
   assert.equal(numbers.length, 0, 'the section has no number input left')
   const switches = inputs.filter((node) => node.props.type !== 'number')
-  assert.equal(switches.length, 4, 'the section has exactly four switches')
+  // FIVE switches (2026-11-30): the shutdown button got its own switch,
+  // because the first start does not ask about it any more.
+  assert.equal(switches.length, 5, 'the section has exactly five switches')
   const switchByKey = new Map(switches.map((node) => [node.props['data-dsh-autorestart-setting'], node]))
   assert.equal(switchByKey.get('backupOnRestart').props.checked, true)
+  // The shutdown button is ON unless the Host reports it switched off.
+  assert.equal(switchByKey.get('showSleepButton').props.checked, true)
   assert.equal(switchByKey.get('backupIncludePlugins').props.checked, false)
   // The watchdog is ON unless the Host reports it switched off.
   assert.equal(switchByKey.get('pluginFilesWatch').props.checked, true)

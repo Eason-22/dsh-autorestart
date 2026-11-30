@@ -114,14 +114,6 @@
   'use strict'
 
   /**
-   * The browser-side record of the "keep the sleep button?" answer.
-   *
-   * The question is asked exactly once (on the first install), so the key is
-   * written as soon as the user answers — or closes the prompt.
-   */
-  const SLEEP_BUTTON_KEY = 'dsh-autorestart:sleep-button-v1'
-
-  /**
    * The longest countdown the settings page offers (60 seconds).
    *
    * The first twenty seconds have a line each; every second above that uses
@@ -283,37 +275,26 @@
     cancelNothingPending: '现在没有待重启的请求。',
     cancelUnknownSession: '当前会话未知，无法只撤自己。',
     cancelNoRoute: '找不到取消接口（宿主版本太旧）。',
-    // The one-time install prompt (the choice is asked exactly once).
-    // "Backup" is the verb and BOTH options share the "configuration" base:
-    // the plugins are an ADDITION to the configuration, never a rival of it.
-    backupChoiceTitle: '重启前自动备份：要不要把已安装的插件也一起备份？',
-    backupChoiceBody: '每次重启前会快照当前配置，留一份可以手工翻回去的存档——插件不会自动使用它。',
-    backupChoiceWithPlugins: '配置 + 已安装插件',
-    backupChoiceWithPluginsHint: '多约 3 秒、约 117 MB；插件把启动搞坏时，可以拿这份存档手工回退。',
-    backupChoiceConfigOnly: '只备份配置',
-    backupChoiceConfigOnlyHint: '瞬间完成、约 66 KB；插件问题无法回退，需要手动重装。',
-    backupChoiceFootnote: '以后可在 设置 → 自动重启与关机 修改',
-    backupChoicePickPrimary: '用这个',
-    backupChoicePickSecondary: '只备份配置',
-    backupChoiceRecommended: '推荐',
-    backupChoiceDismissAria: '关闭这个一次性提示',
-    backupChoiceError: '保存失败：{message}',
-    'supervisor.title': '让 DSH 自己把自己拉起来？',
-    'supervisor.body': '现在这个 DSH 托管实例是手动/外部启动的——它挂了不会自己回来。我可以给你装一个自带的守护：登录时自动启动，进程掉了自动拉起，启动失败自动回滚上次快照。守护不会碰你的会话数据，只做「拉起 + 看住 + 回滚」三件事。',
-    'supervisor.changes': '会改什么：新增 <stateDir>/supervisor/（守护脚本 + 配置 + 日志 + 锁）；Windows 注册一条登录自启记录（计划任务 dsh-autorestart-web），Linux 注册一个 systemd 用户服务。不改：会话数据、模型配置、已装插件。',
-    'supervisor.rights': '需要什么权限：Windows 不需要管理员（用「登录时运行」；若该机策略禁止普通用户建计划任务，会自动降级到「启动文件夹」，同样不需要）；Linux 需要能写自己的家目录（systemctl --user，普通用户即可）。',
-    'supervisor.uninstall': '怎么卸：设置页「开机自启 → 卸载」一键；或手动 schtasks /Delete /TN "dsh-autorestart-web" /F（Linux：systemctl --user disable --now dsh-autorestart-web.service && rm ~/.config/systemd/user/dsh-autorestart-web.service），两者都要再删掉 <stateDir>/supervisor/ 目录。',
-    'supervisor.install': '帮我装（推荐）',
-    'supervisor.installHint': '会写一个守护脚本到 <stateDir>/supervisor/，并在 Windows 注册一条登录自启记录 / Linux 注册一个 systemd 用户服务。不需要管理员。之后宿主进程退出，守护会在几秒内拉起它；起不来会自动回滚到重启前的快照。随时可以在设置里一键卸载。',
-    'supervisor.keep': '保持我现在的启动方式',
-    'supervisor.keepHint': '什么都不改。你现在用什么启动就继续用什么。代价：宿主进程退出后不会自动回来——重启功能会退化成「只能在有外部守护时生效」。',
-    'supervisor.later': '以后再说',
-    'supervisor.laterHint': '这张卡片不再出现。你可以随时在「设置 → 自动重启与关机 → 开机自启」里手动装。',
-    'supervisor.error': '操作失败：{message}',
-    'supervisor.busy': '正在处理…',
+    // THE ONLY ONE-TIME QUESTION LEFT (user decision, 2026-11-30): the first
+    // start of the plugin asks ONE thing — shall a rescue button be put on the
+    // desktop? The questions about the backup scope, about the shutdown button
+    // and about the supervisor are GONE: they asked about things that already
+    // have a default (and a place in the settings page), so the user was asked
+    // about them twice for nothing.
+    // THE ONLY ONE-TIME QUESTION: shall a rescue button be put on the
+    // desktop? (the button opens the rescue desk when DSH does not come up)
+    'rescueIcon.title': '要不要在桌面放一个救援按钮？',
+    'rescueIcon.body': 'DSH 起不来的时候，双击它就能打开救援台，挑一个备份退回去。',
+    'rescueIcon.install': '要，放到桌面（推荐）',
+    'rescueIcon.installHint': '桌面上会多一个「DSH救援」图标。双击它，不用启动 DSH 就能打开救援台，列出所有备份，挑一份退回去。',
+    'rescueIcon.skip': '不要',
+    'rescueIcon.skipHint': '桌面上什么都不加。以后想用，可以在设置页重新打开。',
+    'rescueIcon.footnote': '这张卡不会再出现。以后想改，在设置页重新打开。',
+    'rescueIcon.error': '操作失败：{message}',
+    'rescueIcon.recommended': '推荐',
+    'rescueIcon.dismissAria': '关闭这个一次性提示',
     // The graceful-shutdown (sleep) surfaces: the button at the foot of the
-    // left sidebar, the floating countdown card, the waiting card and the
-    // second install question.
+    // left sidebar, the floating countdown card and the waiting card.
     'sleep.button.label': '收工关机',
     'sleep.button.cancel': '取消关机',
     'sleep.button.aria': '收工关机：等所有会话收工后关机',
@@ -330,6 +311,16 @@
     // this page lives behind one of these, so the page shows only titles and
     // controls until somebody asks for the words.
     'settings.viewHint': '查看说明',
+    // THE WAY BACK TO THE RESCUE BUTTON (user decision, 2026-11-30).
+    //
+    // The one-time question asks whether the user wants the button on the
+    // desktop; this row is the way BACK — the icon was deleted, or the answer
+    // was 「不要」 and the user changed their mind. The button posts to the very
+    // route the question used; there is no second way to install it.
+    'settings.rescueIcon.place': '在桌面放一个救援按钮',
+    'settings.rescueIcon.hint': '图标被删掉后，点这里重新生成。',
+    'settings.rescueIcon.done': '已经在桌面上放好了',
+    'settings.rescueIcon.failed': '没能放好：{message}',
     'settings.pluginFiles.watch': '装插件时先不重启、不关机',
     'settings.pluginFiles.watchHint': '正在装插件时（手动装的也算），先不重启、也不关机，等插件目录安静下来再说。',
     'settings.pluginFiles.stable': '等待插件没有文件改动多少秒，就算装完',
@@ -346,6 +337,8 @@
     'settings.seconds.hint': '所有会话收工后，屏幕上会显示这段倒数（可点「不关了」取消），数完才关机；想要更多落盘时间就把倒数调大。',
     'settings.gate.label': '关机时拦住「问我」的卡',
     'settings.gate.hint': '你点了「收工关机」之后，它不再弹卡问你：把要你拍板的问题写进对话正文，先做你已经点头过的事；你点取消关机就恢复正常。',
+    'settings.sleep.button.label': '在左侧栏显示「收工关机」按钮',
+    'settings.sleep.button.hint': '关掉以后左侧栏底部不再有那个月亮按钮；以后想用，再从设置里打开。',
     'settings.restartGrace.label': '重启倒数时间',
     'settings.restartGrace.hint': '设置重启倒数时间（默认 0 秒）；如果你装了“会话结束后才写”的记忆/总结类插件，建议调整到 10 秒或以上。',
     'settings.restartGrace.value': '{n} 秒',
@@ -594,17 +587,6 @@
     'sleep.shuttingDown.body': '正在关机，鲸鱼娘把灯关好了。',
     'sleep.shuttingDown.dryRun': '试运行：不会真的关机（本来会执行 {command}）',
     'sleep.shuttingDown.dismiss': '关掉这个提示',
-    'sleep.choice.title': '收工关机按钮要不要留着？',
-    'sleep.choice.body': '它待在左侧栏最底部、设置按钮旁边：点一下就等所有会话收工，倒数几秒后关机。',
-    'sleep.choice.keep': '留着（推荐）',
-    'sleep.choice.keepCta': '留着',
-    'sleep.choice.keepHint': '左侧栏底部多一个月亮按钮，一键收工关机。',
-    'sleep.choice.hide': '不要这个按钮',
-    'sleep.choice.hideCta': '不要',
-    'sleep.choice.hideHint': '界面保持原样；以后想用，再从设置里打开。',
-    'sleep.choice.footnote': '以后可在 设置 → 自动重启与关机 修改',
-    'sleep.choice.diagramLabel': '按钮出现在左侧栏最底部、设置按钮旁边',
-    'sleep.choice.error': '保存失败：{message}',
     // The one-time announcement of a new feature. An installation that already
     // existed never sees the install prompt again, so this card is the only way
     // a new feature reaches it.
@@ -826,37 +808,26 @@
     cancelNothingPending: 'There is no pending restart to cancel.',
     cancelUnknownSession: 'The current session is unknown, so its own request cannot be withdrawn.',
     cancelNoRoute: 'The cancel route is not available (the Host is too old).',
-    // The one-time install prompt (the choice is asked exactly once).
-    // "Backup" is the verb and BOTH options share the "configuration" base:
-    // the plugins are an ADDITION to the configuration, never a rival of it.
-    backupChoiceTitle: 'Automatic pre-restart backup: include the installed plugins too?',
-    backupChoiceBody: 'A snapshot of the current configuration is taken before every restart - an archive you can roll back by hand; the plugin never uses it on its own.',
-    backupChoiceWithPlugins: 'Configuration + installed plugins',
-    backupChoiceWithPluginsHint: 'About 3 seconds and 117 MB more; if a plugin breaks the boot, you can roll back to this snapshot by hand.',
-    backupChoiceConfigOnly: 'Configuration only',
-    backupChoiceConfigOnlyHint: 'Instant, about 66 KB; plugin problems cannot be rolled back and need a manual reinstall.',
-    backupChoiceFootnote: 'You can change this later in Settings → Auto-restart & shut down',
-    backupChoicePickPrimary: 'Use this',
-    backupChoicePickSecondary: 'Configuration only',
-    backupChoiceRecommended: 'Recommended',
-    backupChoiceDismissAria: 'Close this one-time prompt',
-    backupChoiceError: 'Could not save the choice: {message}',
-    'supervisor.title': 'Let DSH bring itself back up?',
-    'supervisor.body': 'This hosted DSH instance is started by hand (or by something else) — when it dies it does not come back. I can install a supervisor of my own: it starts at login, it starts the host again when the process is gone, and it restores the last snapshot when the host does not come up. The supervisor never touches your session data; it only starts, watches and rolls back.',
-    'supervisor.changes': 'What it changes: a new <stateDir>/supervisor/ directory (the supervisor script, its configuration, its log and its lock); on Windows a login record (the scheduled task dsh-autorestart-web), on Linux a systemd user service. What it does NOT change: your session data, your model configuration, the installed plugins.',
-    'supervisor.rights': 'Which rights it needs: on Windows NO administrator rights (it runs "at login"; if the machine forbids ordinary users from creating scheduled tasks, it falls back to the startup folder, which needs none either); on Linux it needs write access to your own home directory (systemctl --user — an ordinary user is enough).',
-    'supervisor.uninstall': 'How to remove it: one click on "Start at login → Uninstall" in the settings; or by hand: schtasks /Delete /TN "dsh-autorestart-web" /F (on Linux: systemctl --user disable --now dsh-autorestart-web.service && rm ~/.config/systemd/user/dsh-autorestart-web.service). Both ways also delete the <stateDir>/supervisor/ directory.',
-    'supervisor.install': 'Install it for me (recommended)',
-    'supervisor.installHint': 'It writes a supervisor script into <stateDir>/supervisor/ and registers a login record on Windows / a systemd user service on Linux. No administrator rights needed. After that the host is started again within seconds when its process is gone; when it does not come up, the snapshot of the last restart is restored. You can uninstall it with one click at any time.',
-    'supervisor.keep': 'Keep the way I start it',
-    'supervisor.keepHint': 'Nothing is changed. Whatever starts the host today keeps starting it. The price: the host does not come back by itself when its process is gone — the restart only works while something else (a docker "restart: always", your own systemd unit) brings it back.',
-    'supervisor.later': 'Later',
-    'supervisor.laterHint': 'This card does not come back. You can install the supervisor by hand at any time in "Settings → Auto-restart & shut down → Start at login".',
-    'supervisor.error': 'That did not work: {message}',
-    'supervisor.busy': 'Working…',
+    // THE ONLY ONE-TIME QUESTION LEFT (user decision, 2026-11-30): the first
+    // start of the plugin asks ONE thing - shall a rescue button be put on the
+    // desktop? The questions about the backup scope, about the shutdown button
+    // and about the supervisor are GONE: they asked about things that already
+    // have a default (and a place in the settings page), so the user was asked
+    // about them twice for nothing.
+    // THE ONLY ONE-TIME QUESTION: shall a rescue button be put on the
+    // desktop? (the button opens the rescue desk when DSH does not come up)
+    'rescueIcon.title': 'Put a rescue button on the desktop?',
+    'rescueIcon.body': 'When DSH does not come up, double-click it to open the rescue desk and pick a backup to go back to.',
+    'rescueIcon.install': 'Yes, put it on the desktop (recommended)',
+    'rescueIcon.installHint': 'One more icon on your desktop: double-click it to open the rescue desk, which lists every backup and lets you go back to one of them.',
+    'rescueIcon.skip': 'No',
+    'rescueIcon.skipHint': 'Nothing is added to your desktop. You can turn it on again in the settings whenever you want it.',
+    'rescueIcon.footnote': 'This card does not come back. You can change your mind in the settings.',
+    'rescueIcon.error': 'That did not work: {message}',
+    'rescueIcon.recommended': 'Recommended',
+    'rescueIcon.dismissAria': 'Close this one-time prompt',
     // The graceful-shutdown (sleep) surfaces: the button at the foot of the
-    // left sidebar, the floating countdown card, the waiting card and the
-    // second install question.
+    // left sidebar, the floating countdown card and the waiting card.
     'sleep.button.label': 'Shut down',
     'sleep.button.cancel': 'Cancel the shutdown',
     'sleep.button.aria': 'Graceful shutdown: wait for every session to finish, then power off',
@@ -873,6 +844,16 @@
     // this page lives behind one of these, so the page shows only titles and
     // controls until somebody asks for the words.
     'settings.viewHint': 'Show details',
+    // THE WAY BACK TO THE RESCUE BUTTON (user decision, 2026-11-30).
+    //
+    // The one-time question asks whether the user wants the button on the
+    // desktop; this row is the way BACK — the icon was deleted, or the answer
+    // was 「No」 and the user changed their mind. The button posts to the very
+    // route the question used; there is no second way to install it.
+    'settings.rescueIcon.place': 'Put a rescue button on the desktop',
+    'settings.rescueIcon.hint': 'If the icon was deleted, click here to put it back.',
+    'settings.rescueIcon.done': 'It is on the desktop now',
+    'settings.rescueIcon.failed': 'That did not work: {message}',
     'settings.pluginFiles.watch': 'Do not restart or shut down while plugins are installing',
     'settings.pluginFiles.watchHint': 'While plugins are being installed (even by hand), neither a restart nor a shutdown happens — the plugin folder has to settle first.',
     'settings.pluginFiles.stable': 'How many seconds without a file change mean the plugin is installed',
@@ -889,6 +870,8 @@
     'settings.seconds.hint': 'Once every conversation is done, this countdown is shown on screen (pick "Never mind, keep it on" to cancel); the machine goes off when it reaches zero. Raise it when you want more time to write.',
     'settings.gate.label': 'Block the "ask me" card while shutting down',
     'settings.gate.hint': 'After you click "Shut down", it stops asking you with a card: it writes the questions that need your decision into the conversation and first does what you already agreed to; cancelling the shutdown puts everything back to normal.',
+    'settings.sleep.button.label': 'Show the "Shut down" button in the left sidebar',
+    'settings.sleep.button.hint': 'With it off the moon button is gone from the bottom of the left sidebar; turn it on again in the settings whenever you want it.',
     'settings.restartGrace.label': 'Restart countdown',
     'settings.restartGrace.hint': 'Set the restart countdown (0 seconds by default); if you use a memory or summary plugin that writes after the conversation ended, set it to 10 seconds or more.',
     'settings.restartGrace.value': '{n} seconds',
@@ -1111,17 +1094,6 @@
     'sleep.shuttingDown.body': 'Powering off — the whale turned off the lights.',
     'sleep.shuttingDown.dryRun': 'Dry run: nothing will really be powered off (it would have run {command})',
     'sleep.shuttingDown.dismiss': 'Close this notice',
-    'sleep.choice.title': 'Keep the graceful shutdown button?',
-    'sleep.choice.body': 'It lives at the very bottom of the left sidebar, next to the Settings button: one click waits for every session to finish, counts down and powers the machine off.',
-    'sleep.choice.keep': 'Keep it (recommended)',
-    'sleep.choice.keepCta': 'Keep it',
-    'sleep.choice.keepHint': 'One moon button at the bottom of the left sidebar: one click to shut down gracefully.',
-    'sleep.choice.hide': 'No button, thanks',
-    'sleep.choice.hideCta': 'No button',
-    'sleep.choice.hideHint': 'The interface stays as it is; turn it on again in the settings whenever you want it.',
-    'sleep.choice.footnote': 'You can change this later in Settings → Auto-restart & shut down',
-    'sleep.choice.diagramLabel': 'The button sits at the bottom of the left sidebar, next to Settings',
-    'sleep.choice.error': 'Could not save the choice: {message}',
     // The one-time announcement of a new feature. An installation that already
     // existed never sees the install prompt again, so this card is the only way
     // a new feature reaches it.
@@ -3237,10 +3209,6 @@
       const DEFAULT_BACKUP_LIMIT_URL = ROUTE_PREFIX + '/backup-limit'
       // The route that persists the one-time install choice.
       const DEFAULT_CHOICE_URL = ROUTE_PREFIX + '/choice'
-      // The browser-side record of the one-time install choice. The prompt is
-      // shown only while this key is missing, so it is asked exactly once.
-      const BACKUP_CHOICE_KEY = 'dsh-autorestart:backup-choice-v1'
-
       /**
        * The route that installs, uninstalls and reports the supervisor.
        *
@@ -3248,6 +3216,15 @@
        * the fallback for a Host that is older than the supervisor.
        */
       const DEFAULT_SUPERVISOR_URL = '/__dsh_autorestart/supervisor'
+      // The route that puts the rescue button on the desktop (or records that
+      // the user does not want it). It is a sibling of the health route and
+      // shares its prefix, so it is derived the very same way.
+      const DEFAULT_RESCUE_ICON_URL = ROUTE_PREFIX + '/rescue-icon'
+      // The browser-side record of the one-time answer about the rescue
+      // button. The card is shown only while this key is missing, so it is
+      // asked exactly once (the same rule the backup and shutdown questions
+      // follow).
+      const RESCUE_ICON_KEY = 'dsh-autorestart:rescue-icon-v1'
       // The cadence lives with the state it follows (see POLL_MS/POLL_FAST_MS
       // above): the shared poll speeds up while a restart is moving.
       // The brand accent (blue-purple). The pending-restart marker is a brand
@@ -3724,39 +3701,6 @@
         const sent = info && typeof info.pluginInventoryUrl === 'string' ? info.pluginInventoryUrl.trim() : ''
         if (sent.startsWith('/')) return sent
         return '/__dsh_autorestart/plugin-inventory'
-      }
-
-      /**
-       * Whether the one-time install prompt may be shown.
-       *
-       * It may be shown only while the browser has no record of a choice yet,
-       * i.e. while `localStorage['dsh-autorestart:backup-choice-v1']` is
-       * missing. A browser without a usable localStorage answers "no": the
-       * prompt must not come back on every reload there.
-       */
-      function backupChoicePending() {
-        try {
-          if (typeof window === 'undefined' || !window.localStorage) return false
-          return window.localStorage.getItem(BACKUP_CHOICE_KEY) === null
-        } catch {
-          return false
-        }
-      }
-
-      /**
-       * Record the one-time choice in the browser.
-       *
-       * The key is written as soon as the user picks an option (or closes the
-       * prompt), so the question is asked exactly once.
-       */
-      function writeBackupChoice(value) {
-        try {
-          if (typeof window === 'undefined' || !window.localStorage) return false
-          window.localStorage.setItem(BACKUP_CHOICE_KEY, String(value))
-          return true
-        } catch {
-          return false
-        }
       }
 
       /** A short, human readable description of a failed request. */
@@ -5095,21 +5039,13 @@
       }
 
       /**
-       * The one-time install prompt.
+       * THE ONE-TIME INSTALL PROMPT (user decision, 2026-11-30).
        *
-       * It asks TWO questions, one after the other:
-       *
-       *   1. should the pre-restart backup also snapshot the installed plugin
-       *      tree? (the first question — its behaviour is unchanged);
-       *   2. should the graceful-shutdown button stay at the foot of the left
-       *      sidebar?
-       *
-       * The first answer is persisted BEFORE the second question appears: the
-       * two questions are never stacked on top of each other, and the second
-       * one only shows up after the first one really reached the Host.
-       *
-       * "Backup" is the verb and BOTH options share the "configuration" base:
-       * the plugins are an addition to the configuration, never a rival of it.
+       * It asks ONE question, and only one: shall a rescue button be put on
+       * the desktop? The questions about the backup scope, about the shutdown
+       * button and about the supervisor are GONE (2026-11-30): they asked
+       * about things that already have a default (and a place in the settings
+       * page), so the user was asked about them twice for nothing.
        *
        * It is deliberately NOT a modal: it is an ordinary block in the composer
        * dock (`role="status"`), so the input box stays usable, nothing is
@@ -5117,203 +5053,111 @@
        * picks an option or closes it. It is keyboard reachable (focusable, Esc
        * closes it) and adapts to a narrow window.
        *
-       * The answer goes to the Host, which writes it into the profile
-       * configuration (the same key the settings page edits).
+       * THE HOST DECIDES WHETHER THE QUESTION IS STILL OPEN: the state payload
+       * carries `rescueIconOffer`, so the card waits for the Host instead of
+       * guessing. Without a Host (nothing reported yet) NOTHING is drawn —
+       * a card that appears before the Host answered would be a guess.
        */
       function BackupChoicePanel() {
         const info = useSharedInfo(true)
-        // 'backup' is the first question, 'sleep' the second one, 'persisting'
-        // the short moment in between (the first answer is on its way to the
-        // Host) and 'done' when there is nothing left to ask.
-        //
-        // The two questions are judged SEPARATELY: an installation that already
-        // answered the backup question still has to be asked about the shutdown
-        // button (that is how the arrow sketch ever reaches a user who
-        // installed the plugin before this question existed).
-        const [step, setStep] = useState(
-          backupChoicePending()
-            ? 'backup'
-            : (sleepChoicePending() ? 'sleep' : (supervisorChoicePending(info) ? 'supervisor' : 'done')),
-        )
+        // The answer the user gave HERE. Once it is given the card is gone for
+        // good, even if the Host still reports the question as open.
+        const [answered, setAnswered] = useState(false)
         const [busy, setBusy] = useState(false)
         const [error, setError] = useState('')
         const t = makeTranslate(translate)
 
-        /**
-         * Hand the FIRST answer to the Host.
-         *
-         * The browser records the choice FIRST (so the question is never asked
-         * twice) and then posts it to the Host, which persists it in the
-         * profile configuration. The SECOND question only appears once that
-         * answer really left the browser.
-         */
-        const choose = (includePlugins) => {
-          if (busy) return
-          setBusy(true)
-          setError('')
-          writeBackupChoice(includePlugins ? 'plugins' : 'config-only')
-          setStep('persisting')
-          void (async () => {
-            let failed = false
-            try {
-              const response = await fetch(choiceUrlFor(info), {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(buildChoiceBody({ includePlugins })),
-              })
-              if (!response.ok) {
-                failed = true
-                setError(fill(t('backupChoiceError'), { message: String(response.status) }))
-              }
-            } catch (failure) {
-              failed = true
-              setError(fill(t('backupChoiceError'), { message: describeError(failure) }))
-            } finally {
-              setBusy(false)
-              if (failed) {
-                // The answer did not reach the Host: the first question stays
-                // on screen with the reason, so it can be answered again.
-                setStep('backup')
-                return
-              }
-              // The first answer is persisted: the second question may follow.
-              setStep(sleepChoicePending() ? 'sleep' : 'done')
-            }
-          })()
-        }
+        // The question is open when the Host says so. Before the Host has
+        // reported (nothing is known yet) the browser's own record decides:
+        // a fresh installation has none, so the question is still open.
+        const pending = info ? rescueIconChoicePending(info) : rescueIconChoiceUnanswered()
+        const show = !answered && pending
 
         /**
-         * Hand the THIRD answer to the Host: what should happen with the
-         * self-starting supervisor?
+         * Hand the answer to the Host: shall a rescue button be put on the
+         * desktop?
          *
-         * `choice` is 'install' (the card IS the confirmation: the user just
-         * read what would change), 'external' (keep the way you start it) or
-         * 'dismissed' (later).
+         * `action` is 'install' (put the button on the desktop) or 'skip' (do
+         * not want it). The Host creates the shortcut and remembers the
+         * answer; the browser remembers it too, so the card does not come
+         * back here.
          */
-        const chooseSupervisor = (choice) => {
+        const chooseRescueIcon = (action) => {
           if (busy) return
           setBusy(true)
           setError('')
           void (async () => {
+            let failure = ''
             try {
-              const response = await fetch(supervisorUrlFor(info), {
+              const response = await fetch(rescueIconUrlFor(info), {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({
-                  action: choice === 'install' ? 'install' : 'external',
-                  confirmed: true,
-                  choice: choice === 'install' ? 'install' : 'external',
-                }),
+                body: JSON.stringify({ action, confirmed: true }),
               })
               const body = await response.json().catch(() => null)
-              if (!response.ok) {
-                const message = body && typeof body === 'object' ? (body.error || String(response.status)) : String(response.status)
-                setError(fill(t('supervisor.error'), { message }))
-                return
+              if (!response.ok || (body && typeof body === 'object' && body.ok === false)) {
+                failure = body && typeof body === 'object' ? (body.error || String(response.status)) : String(response.status)
               }
-            } catch (failure) {
-              setError(fill(t('supervisor.error'), { message: describeError(failure) }))
-              return
+            } catch (problem) {
+              failure = describeError(problem)
             } finally {
               setBusy(false)
             }
-            setStep('done')
+            if (failure !== '') {
+              setError(fill(t('rescueIcon.error'), { message: failure }))
+              if (action === 'skip') {
+                // The user refused: the card goes away even when the Host was
+                // unreachable — nothing was installed, so nothing can have
+                // gone wrong.
+                writeRescueIconChoice('skip')
+                setAnswered(true)
+                return
+              }
+              // The button could not be created: the reason is shown and the
+              // card stays, so the user can try again or close it. The answer
+              // is NOT recorded — the question was never answered.
+              return
+            }
+            // The answer reached the Host: the card is done.
+            writeRescueIconChoice(action)
+            // The install prompt is where the features of a fresh installation
+            // are explained, so no announcement may follow it.
+            void acknowledgeAnnouncement(ANNOUNCED_FEATURE).catch(() => {})
+            setAnswered(true)
           })()
         }
 
         /**
-         * Hand the SECOND answer to the Host: should the shutdown button stay?
+         * Close the question without answering: no button is put on the
+         * desktop (that is the default) and the question is not asked again.
          */
-        const chooseSleep = (showSleepButton) => {
+        const dismissRescueIcon = () => {
           if (busy) return
-          setBusy(true)
-          setError('')
-          writeSleepChoice(showSleepButton ? 'keep' : 'hide')
+          // "Do not want it" is recorded, so the question is never asked again.
+          writeRescueIconChoice('skip')
           void (async () => {
             try {
-              const response = await fetch(choiceUrlFor(info), {
+              await fetch(rescueIconUrlFor(info), {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(buildChoiceBody({ showSleepButton })),
-              })
-              if (!response.ok) {
-                setError(fill(t('sleep.choice.error'), { message: String(response.status) }))
-                setStep('sleep')
-                return
-              }
-            } catch (failure) {
-              setError(fill(t('sleep.choice.error'), { message: describeError(failure) }))
-              setStep('sleep')
-              return
-            } finally {
-              setBusy(false)
-            }
-            // The shutdown button is settled: the supervisor question may follow.
-            setStep(supervisorChoicePending(info) ? 'supervisor' : 'done')
-          })()
-        }
-
-        /**
-         * Close the FIRST question without answering: the default (the
-         * configuration AND the installed plugins) stays in place, the question
-         * is not asked again — and the second one is not asked either, because
-         * closing the prompt means "do not ask me again".
-         */
-        const dismissBackup = () => {
-          if (busy) return
-          writeBackupChoice('dismissed')
-          writeSleepChoice('dismissed')
-          // "Do not ask me again" also covers the new-feature announcement: the
-          // install prompt is where the features of a fresh installation are
-          // explained, so no announcement may follow it.
-          void acknowledgeAnnouncement(ANNOUNCED_FEATURE).catch(() => {})
-          setStep('done')
-        }
-
-        /**
-         * Close the SECOND question without answering: the button stays (the
-         * default) and the question is not asked again.
-         */
-        const dismissSleep = () => {
-          if (busy) return
-          writeSleepChoice('dismissed')
-          void acknowledgeAnnouncement(ANNOUNCED_FEATURE).catch(() => {})
-          setStep('done')
-        }
-
-        /** Esc closes the prompt (the panel itself is focusable). */
-        const onKeyDown = (event) => {
-          if (!event) return
-          if (event.key === 'Escape' || event.key === 'Esc') {
-            if (step === 'supervisor') dismissSupervisor()
-            else if (step === 'sleep') dismissSleep()
-            else dismissBackup()
-          }
-        }
-
-        /**
-         * Close the supervisor question without answering: the card does not
-         * come back, and the user can install the supervisor by hand later.
-         */
-        const dismissSupervisor = () => {
-          if (busy) return
-          // "Later" is recorded, so the question is never asked again.
-          void (async () => {
-            try {
-              await fetch(supervisorUrlFor(info), {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ action: 'external', confirmed: true, choice: 'dismissed' }),
+                body: JSON.stringify({ action: 'skip', confirmed: true }),
               })
             } catch {
               // The card is gone either way; the Host asks again next time.
             }
           })()
           void acknowledgeAnnouncement(ANNOUNCED_FEATURE).catch(() => {})
-          setStep('done')
+          setAnswered(true)
         }
 
-        if (step === 'done' || step === 'persisting') return null
+        /** Esc closes the prompt (the panel itself is focusable). */
+        const onKeyDown = (event) => {
+          if (!event) return
+          if (event.key === 'Escape' || event.key === 'Esc') dismissRescueIcon()
+        }
+
+        if (!show) return null
+
         ensureChoiceStyle()
 
         /**
@@ -5358,7 +5202,7 @@
                 'span',
                 { className: 'dsh-autorestart-choice__title' },
                 recommended
-                  ? h('span', { className: 'dsh-autorestart-choice__badge' }, t('backupChoiceRecommended'))
+                  ? h('span', { className: 'dsh-autorestart-choice__badge' }, t('rescueIcon.recommended'))
                   : null,
                 h('span', { className: 'dsh-autorestart-choice__name' }, name),
               ),
@@ -5380,141 +5224,7 @@
           )
         }
 
-        // The FIRST question: the backup scope (its behaviour is unchanged).
-        if (step === 'backup') {
-          return h(
-            'div',
-            {
-              className: 'dsh-autorestart-choice',
-              role: 'status',
-              'aria-live': 'polite',
-              tabIndex: 0,
-              onKeyDown,
-              'data-dsh-autorestart-backup-choice': 'true',
-              'data-dsh-autorestart-choice-step': 'backup',
-            },
-            h(
-              'div',
-              { className: 'dsh-autorestart-choice__head' },
-              h('h3', null, t('backupChoiceTitle')),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dsh-autorestart-choice__close',
-                  'aria-label': t('backupChoiceDismissAria'),
-                  title: t('backupChoiceDismissAria'),
-                  disabled: busy,
-                  onClick: dismissBackup,
-                },
-                '×',
-              ),
-            ),
-            h('p', { className: 'dsh-autorestart-choice__subtitle' }, t('backupChoiceBody')),
-            h(
-              'div',
-              { className: 'dsh-autorestart-choice__options' },
-              optionRow(
-                'plugins',
-                t('backupChoiceWithPlugins'),
-                t('backupChoiceWithPluginsHint'),
-                t('backupChoicePickPrimary'),
-                'primary',
-                true,
-                () => choose(true),
-                'data-backup-choice',
-              ),
-              optionRow(
-                'config-only',
-                t('backupChoiceConfigOnly'),
-                t('backupChoiceConfigOnlyHint'),
-                t('backupChoicePickSecondary'),
-                'secondary',
-                false,
-                () => choose(false),
-                'data-backup-choice',
-              ),
-            ),
-            h('p', { className: 'dsh-autorestart-choice__footnote' }, t('backupChoiceFootnote')),
-            error === '' ? null : h('p', { role: 'alert' }, error),
-          )
-        }
-
-        // The THIRD question: shall the supervisor be installed?
-        if (step === 'supervisor') {
-          return h(
-            'div',
-            {
-              className: 'dsh-autorestart-choice',
-              role: 'status',
-              'aria-live': 'polite',
-              tabIndex: 0,
-              onKeyDown,
-              'data-dsh-autorestart-backup-choice': 'true',
-              'data-dsh-autorestart-choice-step': 'supervisor',
-            },
-            h(
-              'div',
-              { className: 'dsh-autorestart-choice__head' },
-              h('h3', null, t('supervisor.title')),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dsh-autorestart-choice__close',
-                  'aria-label': t('backupChoiceDismissAria'),
-                  title: t('backupChoiceDismissAria'),
-                  disabled: busy,
-                  onClick: dismissSupervisor,
-                },
-                '×',
-              ),
-            ),
-            h('p', { className: 'dsh-autorestart-choice__subtitle' }, t('supervisor.body')),
-            // The three things the card has to say: what it changes, which rights
-            // it needs, and how to remove it again.
-            h('p', { className: 'dsh-autorestart-choice__footnote' }, t('supervisor.changes')),
-            h('p', { className: 'dsh-autorestart-choice__footnote' }, t('supervisor.rights')),
-            h('p', { className: 'dsh-autorestart-choice__footnote' }, t('supervisor.uninstall')),
-            h(
-              'div',
-              { className: 'dsh-autorestart-choice__options' },
-              optionRow(
-                'install',
-                t('supervisor.install'),
-                t('supervisor.installHint'),
-                t('supervisor.install'),
-                'primary',
-                true,
-                () => chooseSupervisor('install'),
-                'data-supervisor-choice',
-              ),
-              optionRow(
-                'external',
-                t('supervisor.keep'),
-                t('supervisor.keepHint'),
-                t('supervisor.keep'),
-                'secondary',
-                false,
-                () => chooseSupervisor('external'),
-                'data-supervisor-choice',
-              ),
-              optionRow(
-                'later',
-                t('supervisor.later'),
-                t('supervisor.laterHint'),
-                t('supervisor.later'),
-                'secondary',
-                false,
-                dismissSupervisor,
-                'data-supervisor-choice',
-              ),
-            ),
-            error === '' ? null : h('p', { role: 'alert' }, error),
-          )
-        }
-
-        // The SECOND question: should the graceful-shutdown button stay?
+        // THE ONE QUESTION: shall a rescue button be put on the desktop?
         return h(
           'div',
           {
@@ -5524,60 +5234,51 @@
             tabIndex: 0,
             onKeyDown,
             'data-dsh-autorestart-backup-choice': 'true',
-            'data-dsh-autorestart-choice-step': 'sleep',
+            'data-dsh-autorestart-choice-step': 'rescue-icon',
           },
           h(
             'div',
             { className: 'dsh-autorestart-choice__head' },
-            h('h3', null, t('sleep.choice.title')),
+            h('h3', null, t('rescueIcon.title')),
             h(
               'button',
               {
                 type: 'button',
                 className: 'dsh-autorestart-choice__close',
-                'aria-label': t('backupChoiceDismissAria'),
-                title: t('backupChoiceDismissAria'),
+                'aria-label': t('rescueIcon.dismissAria'),
+                title: t('rescueIcon.dismissAria'),
                 disabled: busy,
-                onClick: dismissSleep,
+                onClick: dismissRescueIcon,
               },
               '×',
             ),
           ),
-          h(
-            'div',
-            {
-              className: 'dsh-autorestart-choice__diagram',
-              role: 'img',
-              'aria-label': t('sleep.choice.diagramLabel'),
-            },
-            sleepDiagram(),
-          ),
-          h('p', { className: 'dsh-autorestart-choice__subtitle' }, t('sleep.choice.body')),
+          h('p', { className: 'dsh-autorestart-choice__subtitle' }, t('rescueIcon.body')),
           h(
             'div',
             { className: 'dsh-autorestart-choice__options' },
             optionRow(
-              'keep',
-              t('sleep.choice.keep'),
-              t('sleep.choice.keepHint'),
-              t('sleep.choice.keepCta'),
+              'install',
+              t('rescueIcon.install'),
+              t('rescueIcon.installHint'),
+              t('rescueIcon.install'),
               'primary',
               true,
-              () => chooseSleep(true),
-              'data-sleep-choice',
+              () => chooseRescueIcon('install'),
+              'data-rescue-icon-choice',
             ),
             optionRow(
-              'hide',
-              t('sleep.choice.hide'),
-              t('sleep.choice.hideHint'),
-              t('sleep.choice.hideCta'),
+              'skip',
+              t('rescueIcon.skip'),
+              t('rescueIcon.skipHint'),
+              t('rescueIcon.skip'),
               'secondary',
               false,
-              () => chooseSleep(false),
-              'data-sleep-choice',
+              () => chooseRescueIcon('skip'),
+              'data-rescue-icon-choice',
             ),
           ),
-          h('p', { className: 'dsh-autorestart-choice__footnote' }, t('sleep.choice.footnote')),
+          h('p', { className: 'dsh-autorestart-choice__footnote' }, t('rescueIcon.footnote')),
           error === '' ? null : h('p', { role: 'alert' }, error),
         )
       }
@@ -5732,26 +5433,61 @@
         return status
       }
 
+      /** The route that installs, uninstalls and reports the supervisor. */
+      function supervisorUrlFor(info) {
+        const sent = info && typeof info.supervisorUrl === 'string' ? info.supervisorUrl.trim() : ''
+        if (sent.startsWith('/')) return sent
+        return DEFAULT_SUPERVISOR_URL
+      }
+
       /**
-       * Whether the browser has no record of the sleep-button answer yet.
+       * The route that puts the rescue button on the desktop (or records that
+       * the user does not want it).
+       *
+       * The Host sends the authoritative one with the state payload; this is
+       * the fallback, exactly like the supervisor route above.
+       */
+      function rescueIconUrlFor(info) {
+        const sent = info && typeof info.rescueIconUrl === 'string' ? info.rescueIconUrl.trim() : ''
+        if (sent.startsWith('/')) return sent
+        return DEFAULT_RESCUE_ICON_URL
+      }
+
+      /**
+       * Whether this host can put a shortcut on the user's desktop.
+       *
+       * The Host reports the platform it runs on (`instance.platform`); a
+       * desktop shortcut can be created on Windows, macOS and Linux. A platform
+       * this browser does not know is NOT assumed to support it — the card
+       * asks, the Host refuses with a reason, and the reason is shown.
+       */
+      function desktopShortcutSupported(info) {
+        const instance = info && typeof info.instance === 'object' ? info.instance : null
+        const platform = instance && typeof instance.platform === 'string' ? instance.platform.trim().toLowerCase() : ''
+        return platform === 'win32' || platform === 'darwin' || platform === 'linux'
+      }
+
+      /**
+       * Whether the browser has no record of the rescue-button answer yet.
        *
        * The question is asked exactly once, so the key is written as soon as
-       * the user answers — or closes the prompt.
+       * the user answers — or closes the prompt. This is the same rule the
+       * backup and the shutdown question follow.
        */
-      function sleepChoicePending() {
+      function rescueIconChoiceUnanswered() {
         try {
           if (typeof window === 'undefined' || !window.localStorage) return false
-          return window.localStorage.getItem(SLEEP_BUTTON_KEY) === null
+          return window.localStorage.getItem(RESCUE_ICON_KEY) === null
         } catch {
           return false
         }
       }
 
-      /** Record the sleep-button answer in the browser. */
-      function writeSleepChoice(value) {
+      /** Record the rescue-button answer in the browser. */
+      function writeRescueIconChoice(value) {
         try {
           if (typeof window === 'undefined' || !window.localStorage) return false
-          window.localStorage.setItem(SLEEP_BUTTON_KEY, String(value))
+          window.localStorage.setItem(RESCUE_ICON_KEY, String(value))
           return true
         } catch {
           return false
@@ -5759,23 +5495,39 @@
       }
 
       /**
-       * Whether the question about the self-starting supervisor may be shown.
+       * Whether the one-time question about the desktop rescue button may be
+       * shown.
        *
-       * The HOST decides: only a HOSTED host is asked (the desktop app brings
-       * itself back up, so the question would be noise there), and only while
-       * the question was never answered. The Host reports it as
-       * `supervisorOffer` in the state payload.
+       * The HOST decides, the same way it decides the supervisor question: it
+       * knows whether the question was already answered, and it keeps that
+       * answer across a reload and across a restart. The Host reports that in
+       * the state payload as `rescueIconOffer` — the exact sibling of
+       * `supervisorOffer`.
+       *
+       * THE ORDER IS THE HOST FIRST (user decision, 2026-11-30):
+       *
+       *   1. the Host says yes or no: the Host wins, in BOTH directions. The
+       *      browser's own record must not be able to veto it — it used to come
+       *      first, and that let one leftover value in one browser silence the
+       *      card forever: the Host said "ask again" (its record was gone), the
+       *      browser said "already answered" (its value was still there), and
+       *      the card never came back;
+       *   2. the Host does not report the flag (a Host that predates the
+       *      question): the browser's own record decides, because that Host
+       *      knows nothing about this question;
+       *   3. and only then the platform decides, because that is the one thing
+       *      this host already publishes (`instance.platform`) — a desktop
+       *      shortcut can only be made on Windows, macOS and Linux.
+       *
+       * THE ANSWER IS STILL WRITTEN IN BOTH PLACES: the browser writes it (so
+       * the card is gone at once, in this page) AND the Host records it (so it
+       * is gone after a reload and after a restart). That did not change.
        */
-      function supervisorChoicePending(info) {
+      function rescueIconChoicePending(info) {
         if (!info || typeof info !== 'object') return false
-        return info.supervisorOffer === true
-      }
-
-      /** The route that installs, uninstalls and reports the supervisor. */
-      function supervisorUrlFor(info) {
-        const sent = info && typeof info.supervisorUrl === 'string' ? info.supervisorUrl.trim() : ''
-        if (sent.startsWith('/')) return sent
-        return DEFAULT_SUPERVISOR_URL
+        if (typeof info.rescueIconOffer === 'boolean') return info.rescueIconOffer
+        if (!rescueIconChoiceUnanswered()) return false
+        return desktopShortcutSupported(info)
       }
 
       // The styles of the sleep surfaces. They live in ONE <style> element so
@@ -6874,6 +6626,13 @@
         const [compareValue, setCompareValue] = useState(null)
         const [compareBusy, setCompareBusy] = useState(false)
         const [compareNote, setCompareNote] = useState(null)
+        // THE RESCUE BUTTON ON THE DESKTOP, AGAIN (user decision, 2026-11-30).
+        // The icon was deleted (or the user answered 「不要」 and changed their
+        // mind), so the settings page offers the way back. `rescueIconNote`
+        // carries what the Host answered: the reason when it refused, the
+        // confirmation when it did it.
+        const [rescueIconNote, setRescueIconNote] = useState('')
+        const [rescueIconBusy, setRescueIconBusy] = useState(false)
 
         /**
          * WRITE THE COPY LIMIT (user decision, 2026-11-02).
@@ -6960,6 +6719,12 @@
           : true
         const backupIncludePlugins = status && typeof status === 'object' && typeof status.backupIncludePlugins === 'boolean'
           ? status.backupIncludePlugins
+          : true
+        // THE SHUTDOWN BUTTON ITSELF (user decision, 2026-11-30): the first
+        // install does not ask about it any more, so the settings page is the
+        // one place where it can be turned on and off.
+        const showSleepButton = status && typeof status === 'object' && typeof status.showSleepButton === 'boolean'
+          ? status.showSleepButton
           : true
 
         // The RESTART reserve: the Host reports it in milliseconds, the
@@ -7186,6 +6951,46 @@
             setError(fill(t('supervisor.error'), { message: describeError(failure) }))
           } finally {
             setBusy(false)
+          }
+        }
+
+        /**
+         * PUT THE RESCUE BUTTON ON THE DESKTOP AGAIN (user decision,
+         * 2026-11-30).
+         *
+         * THE SAME ROUTE AS THE QUESTION: the one-time card posts
+         * `{"action":"install","confirmed":true}` to `POST /rescue-icon`, and
+         * so does this button. The Host creates the shortcut and remembers the
+         * answer. There is NO second way to install it and NO new endpoint —
+         * the Host already owns the whole thing (it knows the profile, the
+         * desktop directory and the icon).
+         *
+         * A refusal is never a success: the Host's own reason is shown, in the
+         * Host's own Chinese words.
+         */
+        const installRescueIcon = async () => {
+          if (rescueIconBusy) return
+          setRescueIconBusy(true)
+          setRescueIconNote('')
+          try {
+            const response = await fetch(rescueIconUrlFor(info), {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ action: 'install', confirmed: true }),
+            })
+            const body = await response.json().catch(() => null)
+            if (!response.ok || !body || typeof body !== 'object' || body.ok === false) {
+              const message = body && typeof body === 'object'
+                ? (body.error || String(response.status))
+                : String(response.status)
+              setRescueIconNote(fill(t('settings.rescueIcon.failed'), { message }))
+              return
+            }
+            setRescueIconNote(t('settings.rescueIcon.done'))
+          } catch (failure) {
+            setRescueIconNote(fill(t('settings.rescueIcon.failed'), { message: describeError(failure) }))
+          } finally {
+            setRescueIconBusy(false)
           }
         }
 
@@ -7638,37 +7443,6 @@
                   t('settings.restartGrace.hint'),
                 ),
               }),
-              // ② HOW THE RESTART COMMAND IS STARTED. It is a setting of the
-              // RESTART, so it lives with the restart settings (user decision,
-              // 2026-11-24) — it used to hide in the 「更多设置」 fold.
-              settingsRow(t, {
-                rowKey: 'restartWindow',
-                title: t('settings.window.label'),
-                controlId: 'dsh-autorestart-setting-restartWindow',
-                control: h(
-                  'select',
-                  {
-                    className: 'dsh-autorestart-settings__select',
-                    id: 'dsh-autorestart-setting-restartWindow',
-                    value: restartWindow,
-                    disabled: busy,
-                    'data-dsh-autorestart-setting': 'restartWindow',
-                    onChange: (event) => {
-                      const value = event && event.target ? String(event.target.value) : ''
-                      if (value !== 'foreground' && value !== 'background') return
-                      if (value === restartWindow) return
-                      void save({ restartWindow: value })
-                    },
-                  },
-                  h('option', { key: 'foreground', value: 'foreground' }, t('settings.window.foreground')),
-                  h('option', { key: 'background', value: 'background' }, t('settings.window.background')),
-                ),
-                hint: h(
-                  'span',
-                  { className: 'dsh-autorestart-settings__hint' },
-                  t('settings.window.hint'),
-                ),
-              }),
               // ② THE PRE-RESTART BACKUP.
               //
               // Its explanation carries the two paragraphs that used to lie
@@ -7848,6 +7622,38 @@
                   { className: 'dsh-autorestart-settings__hint', 'data-dsh-autorestart-backup': 'limit-note' },
                   limitNote,
                 ),
+                // THE WAY BACK TO THE RESCUE BUTTON (user decision, 2026-11-30).
+                //
+                // The one-time question asked whether the user wants the button on
+                // the desktop; this row is the way back for the case the question
+                // cannot cover — the icon was deleted, or the answer was 「不要」
+                // and the user changed their mind. It is a SIBLING of 「保留份数」
+                // (same indent, same row shape), never inside the 「具体备份信息」
+                // fold below: the user must find it without opening anything. The
+                // route is the one the question used — nothing new is invented.
+                settingsRow(t, {
+                  rowKey: 'rescueIcon',
+                  titleClass: 'dsh-autorestart-settings__hint',
+                  title: t('settings.rescueIcon.hint'),
+                  control: h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-autorestart-settings__button',
+                      disabled: rescueIconBusy,
+                      'data-dsh-autorestart-rescue-icon': 'install',
+                      onClick: () => void installRescueIcon(),
+                    },
+                    t('settings.rescueIcon.place'),
+                  ),
+                }),
+                rescueIconNote === ''
+                  ? null
+                  : h(
+                    'span',
+                    { className: 'dsh-autorestart-settings__hint', 'data-dsh-autorestart-rescue-icon': 'note' },
+                    rescueIconNote,
+                  ),
             ),
             // MORE THAN ONE PROFILE = NO BACKUPS AT ALL (2026-11-02): the Host
             // cannot tell which profile to copy, so backups and rollbacks are
@@ -8173,6 +7979,38 @@
             h(
               'div',
               { className: 'dsh-autorestart-settings__rows' },
+              // ① HOW THE RESTART COMMAND IS STARTED (user decision, 2026-11-30).
+              // It is a setting that is set once and then forgotten, so it lives
+              // in the 「更多设置」 fold with the other ones — it used to sit at
+              // the top level of the restart group, next to 「重启倒计时时间」.
+              settingsRow(t, {
+                rowKey: 'restartWindow',
+                title: t('settings.window.label'),
+                controlId: 'dsh-autorestart-setting-restartWindow',
+                control: h(
+                  'select',
+                  {
+                    className: 'dsh-autorestart-settings__select',
+                    id: 'dsh-autorestart-setting-restartWindow',
+                    value: restartWindow,
+                    disabled: busy,
+                    'data-dsh-autorestart-setting': 'restartWindow',
+                    onChange: (event) => {
+                      const value = event && event.target ? String(event.target.value) : ''
+                      if (value !== 'foreground' && value !== 'background') return
+                      if (value === restartWindow) return
+                      void save({ restartWindow: value })
+                    },
+                  },
+                  h('option', { key: 'foreground', value: 'foreground' }, t('settings.window.foreground')),
+                  h('option', { key: 'background', value: 'background' }, t('settings.window.background')),
+                ),
+                hint: h(
+                  'span',
+                  { className: 'dsh-autorestart-settings__hint' },
+                  t('settings.window.hint'),
+                ),
+              }),
               // ② THE PLUGIN-FOLDER WATCHDOG: an install that never goes
               // through the market (a manual `pnpm add`, the host plugin
               // manager) touches exactly these files, so a restart or a
@@ -8390,6 +8228,30 @@
             h(
               'div',
               { className: 'dsh-autorestart-settings__rows' },
+              // ① THE SHUTDOWN BUTTON ITSELF (2026-11-30): the first install
+              // does not ask about it any more, so this switch is the only
+              // place where it can be turned on and off.
+              settingsRow(t, {
+                rowKey: 'showSleepButton',
+                title: t('settings.sleep.button.label'),
+                controlId: 'dsh-autorestart-setting-showSleepButton',
+                control: settingsSwitch({
+                  settingKey: 'showSleepButton',
+                  id: 'dsh-autorestart-setting-showSleepButton',
+                  checked: showSleepButton,
+                  disabled: busy,
+                  onChange: (event) => {
+                    const value = Boolean(event && event.target ? event.target.checked : false)
+                    if (value === showSleepButton) return
+                    void save({ showSleepButton: value })
+                  },
+                }),
+                hint: h(
+                  'span',
+                  { className: 'dsh-autorestart-settings__hint' },
+                  t('settings.sleep.button.hint'),
+                ),
+              }),
               settingsRow(t, {
                 rowKey: 'sleepCountdownSeconds',
                 title: t('settings.seconds.label'),
@@ -8673,116 +8535,6 @@
             { className: 'dsh-autorestart-sleep-button__error', role: 'alert' },
             error,
           ),
-        )
-      }
-
-      /**
-       * A small sketch of the workspace with the shutdown button at the foot of
-       * the left sidebar: the arrow points at the place the button appears.
-       *
-       * It carries no copy of its own: the words around it come from the
-       * locale files.
-       */
-      function sleepDiagram() {
-        return h(
-          'svg',
-          {
-            className: 'dsh-autorestart-choice__diagram__art',
-            viewBox: '0 0 260 120',
-            width: '260',
-            height: '120',
-            'aria-hidden': 'true',
-            focusable: 'false',
-          },
-          // The window.
-          h('rect', {
-            x: '6',
-            y: '6',
-            width: '248',
-            height: '108',
-            rx: '10',
-            fill: 'var(--dsw-alias-bg-layer-2,transparent)',
-            stroke: 'var(--dsw-alias-border-l1)',
-          }),
-          h('line', {
-            x1: '6',
-            y1: '24',
-            x2: '254',
-            y2: '24',
-            stroke: 'var(--dsw-alias-border-l1)',
-          }),
-          // The left sidebar.
-          h('line', {
-            x1: '78',
-            y1: '24',
-            x2: '78',
-            y2: '114',
-            stroke: 'var(--dsw-alias-border-l1)',
-          }),
-          // Two session rows in the sidebar.
-          h('rect', {
-            x: '16',
-            y: '36',
-            width: '46',
-            height: '7',
-            rx: '3.5',
-            fill: 'var(--dsw-alias-border-l2,var(--dsw-alias-border-l1))',
-          }),
-          h('rect', {
-            x: '16',
-            y: '50',
-            width: '52',
-            height: '7',
-            rx: '3.5',
-            fill: 'var(--dsw-alias-border-l2,var(--dsw-alias-border-l1))',
-          }),
-          // The button at the foot of the sidebar, right above the Settings row.
-          h('rect', {
-            x: '14',
-            y: '80',
-            width: '52',
-            height: '18',
-            rx: '6',
-            fill: 'var(--dsw-alias-state-business-primary,var(--dsw-alias-brand-primary,#4d6bfe))',
-          }),
-          h(
-            'g',
-            { transform: 'translate(-4 45)' },
-            h('path', {
-              d: 'M28 44a6 6 0 0 1 8-8 6 6 0 1 0 7 7 6 6 0 0 1-8 8 6 6 0 0 1-7-7z',
-              fill: 'var(--dsw-alias-bg-layer-1,#fff)',
-            }),
-          ),
-          // The Settings row underneath it.
-          h('circle', {
-            cx: '20',
-            cy: '107',
-            r: '4.5',
-            fill: 'none',
-            stroke: 'var(--dsw-alias-label-secondary)',
-            'stroke-width': '1.5',
-          }),
-          h('rect', {
-            x: '30',
-            y: '103',
-            width: '34',
-            height: '7',
-            rx: '3.5',
-            fill: 'var(--dsw-alias-border-l2,var(--dsw-alias-border-l1))',
-          }),
-          // The arrow that points at the bottom-left corner.
-          h('path', {
-            d: 'M186 100 L74 92',
-            fill: 'none',
-            stroke: 'var(--dsw-alias-label-secondary)',
-            'stroke-width': '2',
-            'stroke-linecap': 'round',
-            'stroke-dasharray': '5 4',
-          }),
-          h('path', {
-            d: 'M74 92 l12-1 -5 10 z',
-            fill: 'var(--dsw-alias-label-secondary)',
-          }),
         )
       }
 
@@ -9466,11 +9218,20 @@
         const [busy, setBusy] = useState(false)
         const t = makeTranslate(translate)
 
+        // THE HOST DECIDES (2026-11-30): the install prompt owns the dock
+        // while it is unanswered, and the ONE question it asks is the rescue
+        // button. So the announcement waits for THAT question — a fresh
+        // installation must never get two cards at once.
+        const info = useSharedInfo(true)
+        // Without a Host the browser's own record decides: a fresh
+        // installation has none, so the install prompt is still open.
+        const promptPending = info ? rescueIconChoicePending(info) : rescueIconChoiceUnanswered()
+
         useEffect(() => {
           let cancelled = false
           // The install prompt owns the dock while it is unanswered: a fresh
           // installation must never get two prompts at once.
-          if (backupChoicePending() || sleepChoicePending()) return undefined
+          if (promptPending) return undefined
           const load = async () => {
             let pending = []
             let status = null
@@ -9490,7 +9251,7 @@
           }
           void load()
           return () => { cancelled = true }
-        }, [])
+        }, [promptPending])
 
         /**
          * The "知道了" button: the Host records the announcement and the card

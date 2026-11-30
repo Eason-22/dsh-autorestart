@@ -52,13 +52,161 @@ function fixture(t, label) {
     'utf8',
   )
   fs.writeFileSync(path.join(profile, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n', 'utf8')
-  let linked = true
-  try {
-    fs.symlinkSync(source, path.join(profile, 'node_modules', 'demo-plugin'), 'junction')
-  } catch {
-    linked = false
+  // THE LINK IS MADE AND READ BACK — see makeAndVerifyLink().
+  const link = path.join(profile, 'node_modules', 'demo-plugin')
+  const linkProbe = makeAndVerifyLink(link, source)
+  // THE TIMESTAMPS ARE PUT IN THE PAST — see ageSource().
+  const timeProbe = ageSource(source)
+  return {
+    dir,
+    profile,
+    source,
+    backups,
+    linked: linkProbe.ok,
+    linkReason: linkProbe.reason,
+    timed: timeProbe.ok,
+    timeReason: timeProbe.reason,
   }
-  return { dir, profile, source, backups, linked }
+}
+
+/** A readable reason out of whatever went wrong. */
+function messageOf(error) {
+  return error && error.message ? error.message : String(error)
+}
+
+/** The same path, spelled the same way (Windows does not care about case). */
+function samePath(a, b) {
+  const norm = (value) => {
+    const resolved = path.resolve(String(value)).replace(/[\\/]+$/, '')
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+  return norm(a) === norm(b)
+}
+
+/**
+ * MAKE THE LINK AND READ IT BACK — a link that cannot be proven is no link.
+ *
+ * WHY (2026-11-30): `fs.symlinkSync` may report success while the filesystem
+ * quietly made something else — so "it did not throw" is NOT proof that the
+ * entry is a symbolic link pointing at the plugin source. The link is therefore
+ * READ BACK: `lstat` must call it a symbolic link, and it must RESOLVE to the
+ * directory it was made for. Anything else is reported with the reason, and the
+ * caller skips with that sentence instead of quietly running a test whose
+ * fixture is not what it claims to be.
+ *
+ * @param {string} link where the link goes
+ * @param {string} source what it must point at
+ * @returns {{ ok: boolean, reason: string|null }}
+ */
+function makeAndVerifyLink(link, source) {
+  try {
+    fs.symlinkSync(source, link, 'junction')
+  } catch (error) {
+    return { ok: false, reason: 'symlinkSync refused: ' + messageOf(error) }
+  }
+  let raw = 'readlink failed'
+  try {
+    raw = fs.readlinkSync(link)
+  } catch (error) {
+    raw = 'readlink failed: ' + messageOf(error)
+  }
+  let stat = null
+  try {
+    stat = fs.lstatSync(link)
+  } catch (error) {
+    return { ok: false, reason: 'the link cannot be read back: ' + messageOf(error) }
+  }
+  if (stat.isSymbolicLink() !== true) {
+    return { ok: false, reason: 'the entry is not a symbolic link (readlink says: ' + raw + ')' }
+  }
+  try {
+    const reached = fs.realpathSync(link)
+    const expected = fs.realpathSync(source)
+    if (samePath(reached, expected) !== true) {
+      return { ok: false, reason: 'the link resolves to ' + reached + ', not to ' + expected }
+    }
+  } catch (error) {
+    return { ok: false, reason: 'the link cannot be resolved: ' + messageOf(error) }
+  }
+  return { ok: true, reason: null }
+}
+
+/**
+ * HOW FAR IN THE PAST THE PLUGIN FILES ARE PUT BEFORE THE COPY IS TAKEN.
+ *
+ * WHY (2026-11-30): the comparison keeps borg's quick check — a file whose size,
+ * inode and modification time are all unchanged is not read at all (that is the
+ * fast layer, and it is sound AS LONG AS the timestamp can tell two writes
+ * apart). A filesystem that stamps modification times coarsely gives the SAME
+ * timestamp to two writes microseconds apart — measured on this machine: WSL's
+ * ext4 under /tmp moves its clock one tick every 4 ms, so a same-length rewrite
+ * a couple of milliseconds after the copy keeps the copy's timestamp, the quick
+ * check answers "nothing happened", and the changed byte is never read.
+ *
+ * THE FIXTURE THEREFORE PUTS THE PLUGIN FILES AN HOUR IN THE PAST before the
+ * copy, so the edit that follows can never share the copy's timestamp, whatever
+ * the granularity. Nothing about the verdict is relaxed: the assertions stay
+ * exactly as they are, and the test now proves the thing it claims to prove
+ * instead of racing the clock.
+ */
+const STALE_BY_MS = 60 * 60 * 1000
+
+/**
+ * PUT THE PLUGIN FILES IN THE PAST — and report whether the filesystem
+ * honoured it. A filesystem that refuses to move a modification time into the
+ * past cannot make the quick check fail, so the caller must skip rather than
+ * run a test whose outcome depends on the clock.
+ *
+ * @param {string} source the plugin source directory
+ * @returns {{ ok: boolean, reason: string|null }}
+ */
+function ageSource(source) {
+  let aged = 0
+  for (const name of fs.readdirSync(source)) {
+    const abs = path.join(source, name)
+    let stat = null
+    try {
+      stat = fs.statSync(abs)
+    } catch (error) {
+      return { ok: false, reason: 'the plugin source cannot be read: ' + messageOf(error) }
+    }
+    if (stat.isFile() !== true) continue
+    try {
+      const before = stat.mtimeMs
+      const past = new Date(before - STALE_BY_MS)
+      fs.utimesSync(abs, past, past)
+      const after = fs.statSync(abs).mtimeMs
+      if (!(after < before - 1000)) {
+        return { ok: false, reason: 'this filesystem does not honour a modification time in the past (' + name + ')' }
+      }
+      aged += 1
+    } catch (error) {
+      return { ok: false, reason: 'the modification time of ' + name + ' cannot be moved: ' + messageOf(error) }
+    }
+  }
+  if (aged === 0) return { ok: false, reason: 'the plugin source holds no file' }
+  return { ok: true, reason: null }
+}
+
+/**
+ * THE FIXTURE'S OWN PRECONDITIONS — a test that cannot build its fixture does
+ * not run, and says exactly why. Neither precondition is guessed: the link and
+ * the timestamps are both read back before the test trusts them.
+ *
+ * @param {object} t the test context
+ * @param {object} setup what fixture() built
+ * @returns {boolean} true when the test may go on
+ */
+function fixtureIsUsable(t, setup) {
+  if (setup.linked !== true) {
+    t.skip('this filesystem does not hold a real symbolic link: ' + setup.linkReason)
+    return false
+  }
+  if (setup.timed !== true) {
+    t.skip('this filesystem cannot tell two writes apart by their timestamp: ' + setup.timeReason)
+    return false
+  }
+  return true
 }
 
 /** One complete copy of the profile, plugins included. */
@@ -80,10 +228,7 @@ function touchForward(abs, seconds = 60) {
 
 test('① a copy records sha256 per file, and touching a file is not a change', async (t) => {
   const setup = fixture(t, 'touch')
-  if (setup.linked !== true) {
-    t.skip('this filesystem refuses symlinks/junctions')
-    return
-  }
+  if (fixtureIsUsable(t, setup) !== true) return
   const copyDir = await writeCopy(setup.profile, setup.backups)
 
   // ① THE MANIFEST HOLDS THE BYTES' FINGERPRINTS — plugin files AND configuration.
@@ -110,10 +255,7 @@ test('① a copy records sha256 per file, and touching a file is not a change', 
 
 test('② one changed byte is a change, and the difference names that file', async (t) => {
   const setup = fixture(t, 'byte')
-  if (setup.linked !== true) {
-    t.skip('this filesystem refuses symlinks/junctions')
-    return
-  }
+  if (fixtureIsUsable(t, setup) !== true) return
   await writeCopy(setup.profile, setup.backups)
 
   // THE SAME LENGTH ON PURPOSE: a size-only comparison would call this "same".
@@ -134,10 +276,7 @@ test('② one changed byte is a change, and the difference names that file', asy
 
 test('③ an older copy without per-file hashes falls back to reading both sides', async (t) => {
   const setup = fixture(t, 'old')
-  if (setup.linked !== true) {
-    t.skip('this filesystem refuses symlinks/junctions')
-    return
-  }
+  if (fixtureIsUsable(t, setup) !== true) return
   const copyDir = await writeCopy(setup.profile, setup.backups)
 
   // MAKE IT AN OLD COPY: rewrite the manifest without the hash map, exactly the
@@ -168,10 +307,7 @@ test('③ an older copy without per-file hashes falls back to reading both sides
 
 test('④ an added or removed file is a change, whichever side it is on', async (t) => {
   const setup = fixture(t, 'files')
-  if (setup.linked !== true) {
-    t.skip('this filesystem refuses symlinks/junctions')
-    return
-  }
+  if (fixtureIsUsable(t, setup) !== true) return
   const copyDir = await writeCopy(setup.profile, setup.backups)
 
   // ADDED: a new file in the live plugin.

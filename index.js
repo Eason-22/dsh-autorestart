@@ -492,7 +492,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.1.0'
+const PLUGIN_VERSION_FALLBACK = '1.1.1'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -1463,6 +1463,21 @@ function resolveSupervisorPath(config) {
 }
 
 /**
+ * Resolve the rescue-icon-route path: a sibling of the health route, under the
+ * same prefix (`POST /rescue-icon` records the answer of the one-time question
+ * about the rescue button on the desktop, and installs it on demand).
+ *
+ * @param {object} config
+ * @returns {string}
+ */
+function resolveRescueIconPath(config) {
+  const healthPath = resolveHealthPath(config)
+  const index = healthPath.lastIndexOf('/')
+  const prefix = index > 0 ? healthPath.slice(0, index) : '/__dsh_autorestart'
+  return `${prefix}/rescue-icon`
+}
+
+/**
  * Resolve the sleep-route path: a sibling of the health route, under the same
  * prefix (`GET /sleep` reports the state of the graceful sleep, `POST /sleep`
  * arms or cancels it).
@@ -1776,6 +1791,54 @@ function resolveStateDir(config) {
 const INSTALL_CHOICE_FILE = 'install-choice.json'
 
 /**
+ * THE ONE-TIME QUESTION ABOUT THE RESCUE BUTTON ON THE DESKTOP (2026-11-30).
+ *
+ * The user asked for it in one sentence: 「弹窗问用户要不要用这个功能，要的话，
+ * 就会在桌面放一个救援按钮」. The answer has to be remembered, so that the
+ * question is asked ONCE.
+ *
+ * WHY THIS RECORD HAS A FILE OF ITS OWN AND DOES NOT LIVE IN
+ * `state.onboarding`:
+ *
+ * `state.onboarding` holds exactly ONE answer - `recordOnboarding()` writes
+ * `state.onboarding = record`, so the next answer overwrites the previous one.
+ * The only question that uses that record today is the one about the
+ * supervisor: both `onboardingChoice` and `supervisorOffer` look at
+ * `record.feature === 'supervisor'`. Writing the rescue icon into the same
+ * record would ERASE the supervisor answer, and the supervisor card would
+ * come back on the next boot.
+ *
+ * A record of its own cannot do that. It lives next to the other records of
+ * the state directory (`install-choice.json`, `last-sleep.json`,
+ * `restart-gate.json`), it survives a restart, and it does not touch the
+ * answer of any other question.
+ */
+const RESCUE_ICON_CHOICE_FILE = 'rescue-icon-choice.json'
+
+/**
+ * The id of the question. It is the same id the interface and the record use,
+ * so a record written by one build is read by the next one.
+ */
+const RESCUE_ICON_FEATURE = 'rescueIcon'
+
+/**
+ * The version of THAT question (not the version of the package): a question
+ * that changes its wording gets a new version, and the answer is kept.
+ */
+const RESCUE_ICON_FEATURE_VERSION = '1'
+
+/**
+ * The two answers the user can give.
+ */
+const RESCUE_ICON_CHOICES = ['install', 'skip']
+
+/**
+ * The platforms that can build a desktop shortcut at all. On every other
+ * platform the question is not asked and the route says so out loud.
+ */
+const RESCUE_ICON_PLATFORMS = ['win32', 'linux', 'darwin']
+
+/**
  * Read the recorded install choice from the fallback file.
  *
  * @param {string} stateDir
@@ -1849,6 +1912,70 @@ function writeInstallChoice(stateDir, values) {
   fs.mkdirSync(stateDir, { recursive: true })
   fs.writeFileSync(file, JSON.stringify(payload, null, 2), 'utf8')
   return file
+}
+
+/**
+ * Read the recorded answer of the one-time question about the rescue button
+ * on the desktop.
+ *
+ * A record that cannot be read is DROPPED: the question is asked again. That
+ * is much better than a card that never comes back because of a half-written
+ * file. A record that belongs to ANOTHER question is dropped as well - this
+ * file holds the answer of this question and of nothing else.
+ *
+ * @param {string} stateDir
+ * @returns {{ feature: string, version: string, choice: string, answeredAt: number }|null}
+ */
+function readRescueIconChoice(stateDir) {
+  try {
+    const raw = fs.readFileSync(path.join(stateDir, RESCUE_ICON_CHOICE_FILE), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    const feature = typeof parsed.feature === 'string' ? parsed.feature : ''
+    const choice = typeof parsed.choice === 'string' ? parsed.choice : ''
+    if (feature !== RESCUE_ICON_FEATURE) return null
+    if (!RESCUE_ICON_CHOICES.includes(choice)) return null
+    const answeredAt = Number(parsed.answeredAt)
+    return {
+      feature,
+      version: typeof parsed.version === 'string' && parsed.version !== ''
+        ? parsed.version
+        : RESCUE_ICON_FEATURE_VERSION,
+      choice,
+      answeredAt: Number.isFinite(answeredAt) ? answeredAt : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Write the answer of the one-time question about the rescue button on the
+ * desktop.
+ *
+ * The record has the SAME shape as the onboarding record of the checkpoint
+ * (`feature` / `version` / `choice` / `answeredAt`), but it lives in a file of
+ * its own, so it cannot overwrite the answer of another question.
+ *
+ * @param {string} stateDir
+ * @param {{ choice?: string, version?: string, now?: number }} values
+ * @returns {{ feature: string, version: string, choice: string, answeredAt: number }}
+ */
+function writeRescueIconChoice(stateDir, { choice, version = RESCUE_ICON_FEATURE_VERSION, now = Date.now() } = {}) {
+  const picked = typeof choice === 'string' && RESCUE_ICON_CHOICES.includes(choice) ? choice : 'skip'
+  const record = {
+    feature: RESCUE_ICON_FEATURE,
+    version: typeof version === 'string' && version !== '' ? version : RESCUE_ICON_FEATURE_VERSION,
+    choice: picked,
+    answeredAt: Number.isFinite(Number(now)) ? Number(now) : Date.now(),
+  }
+  fs.mkdirSync(stateDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(stateDir, RESCUE_ICON_CHOICE_FILE),
+    JSON.stringify(record, null, 2),
+    'utf8',
+  )
+  return record
 }
 
 /**
@@ -9313,25 +9440,96 @@ const titleOfSummary = (item) => {
       }
     },
     /**
+     * The answer of the one-time question about the rescue button on the
+     * desktop (null while it was never answered).
+     *
+     * It lives in a file of its own and NOT in `state.onboarding`: that record
+     * holds ONE answer, and the one that is in it today belongs to the
+     * question about the supervisor. A second question must not erase it.
+     */
+    get rescueIconChoice() {
+      return readRescueIconChoice(stateDirOf())
+    },
+    /**
+     * Whether the one-time question about the rescue button may be asked.
+     *
+     * It is a BOOLEAN, the exact sibling of `supervisorOffer`: the interface
+     * reads it out of the state payload and shows the card only when it is
+     * true. FALSE means one of two things: the platform cannot build a
+     * desktop shortcut at all, or the question was already answered.
+     *
+     * @returns {boolean}
+     */
+    get rescueIconOffer() {
+      const supported = RESCUE_ICON_PLATFORMS.includes(env.platform)
+      if (!supported) return false
+      return readRescueIconChoice(stateDirOf()) === null
+    },
+    /**
+     * Record the answer of the one-time question about the rescue button.
+     *
+     * @param {string} choice 'install' | 'skip'
+     * @returns {object} the recorded answer
+     */
+    recordRescueIconChoice(choice) {
+      const record = writeRescueIconChoice(stateDirOf(), {
+        choice,
+        version: RESCUE_ICON_FEATURE_VERSION,
+        now: Date.now(),
+      })
+      log.warn('the answer about the rescue button was recorded', {
+        feature: record.feature,
+        choice: record.choice,
+      })
+      return record
+    },
+    /**
+     * Put the rescue button on the desktop.
+     *
+     * The installer is IMPORTED, not spawned: `tools/rescue/install-shortcut.mjs`
+     * knows where the launcher, the icon and the desktop are, and it copies the
+     * icon to a short path FIRST (a shortcut whose IconLocation points straight
+     * into the repository shows a blank sheet on Windows).
+     *
+     * @param {{ desktopDir?: string, iconCopyPath?: string }} [options] where the
+     *   desktop and the icon copy are; the installer finds the real ones when
+     *   this is not said.
+     * @returns {Promise<object>} the outcome of the installation
+     */
+    async installRescueIcon(options = {}) {
+      try {
+        const mod = await import('./tools/rescue/install-shortcut.mjs')
+        if (typeof mod.installRescueShortcut !== 'function') {
+          return { ok: false, error: '安装器模块没有提供 installRescueShortcut，装不了桌面救援按钮。' }
+        }
+        const profile = profileDirInfo().profile
+        const result = await mod.installRescueShortcut({
+          profileDir: typeof profile === 'string' && profile !== '' ? profile : undefined,
+          ...(typeof options.desktopDir === 'string' && options.desktopDir !== ''
+            ? { desktopDir: options.desktopDir }
+            : {}),
+          ...(typeof options.iconCopyPath === 'string' && options.iconCopyPath !== ''
+            ? { iconCopyPath: options.iconCopyPath }
+            : {}),
+        })
+        return result && typeof result === 'object' ? result : { ok: false, error: '安装器没有返回结果。' }
+      } catch (error) {
+        return { ok: false, error: `装不上桌面救援按钮：${describeError(error)}` }
+      }
+    },
+    /**
      * Whether the one-time question about the supervisor may be asked.
      *
-     * ONLY for the HOSTED hosts: the desktop app brings itself back up
-     * (`restartMode: app`), so asking a hosted user "shall I install a
-     * supervisor?" would be noise there.
+     * ALWAYS FALSE (user decision, 2026-11-30): the one-time question at the
+     * first start asks ONE thing only — the rescue button on the desktop.
+     * The supervisor is not asked about any more; it stays what it always
+     * was, a thing the settings page installs and uninstalls by hand.
      *
-     * And NEVER when somebody else is already in charge: a second supervisor
-     * would fight over the port with the first one — that is the double start
-     * the whole external-supervisor detection exists to prevent.
+     * The getter itself stays, so the answer of the question (the record in
+     * `state.onboarding`) and the settings page keep working.
      */
     get supervisorOffer() {
-      if (env.isDesktopApp) return false
-      const record = state.onboarding
-      if (record && typeof record === 'object' && record.feature === 'supervisor') return false
-      try {
-        const status = supervisorStatusOf()
-        if (status && status.mode === 'external') return false
-      } catch {}
-      return true
+      return false
     },
     env,
     stateFile,
@@ -14274,11 +14472,12 @@ function buildChoiceRoute(ctx, runtime, config) {
         // The one-time install prompt explained the features to the user, so
         // the announcement of a fresh installation must not follow it.
         //
-        // Only the install prompt sends `includePlugins` and `showSleepButton`
-        // (the settings page writes `backupIncludePlugins`,
-        // `backupOnRestart` and `sleepCountdownSeconds`), so these two keys
-        // are exactly the "the install question was answered" moment.
-        if (hasInclude || hasShow) {
+        // ONLY `includePlugins` is that moment (2026-11-30): the install
+        // prompt does not send it any more (it asks about the rescue button,
+        // which has a route of its own), and `showSleepButton` is written by
+        // the SETTINGS PAGE — that is a setting, not the end of a question,
+        // so it must never mark the announcements as seen.
+        if (hasInclude) {
           const seen = runtime.markAllFeaturesSeen()
           if (seen.length > 0) {
             runtime.log.info(`the install question marked the feature announcements as seen: ${seen.join(', ')}`)
@@ -14519,6 +14718,140 @@ function buildSupervisorRoute(ctx, runtime, config) {
           error: 'unknown-action',
           instruction: 'Send { "action": "status" | "plan" | "install" | "uninstall" }.',
         }))
+      }).catch((error) => {
+        res.statusCode = 500
+        res.setHeader('content-type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify({ ok: false, error: describeError(error) }))
+      })
+    },
+  }
+}
+
+/**
+ * Build the POST `/rescue-icon` route: the answer of the one-time question
+ * about the rescue button on the desktop.
+ *
+ * The contract (the interface is written against it):
+ *
+ *   POST /rescue-icon
+ *   body: { "action": "install" | "skip", "confirmed": true }
+ *   200:  { "ok": true, "choice": "install" | "skip", "shortcut": { ... } | null }
+ *   fail: { "ok": false, "error": "<a Chinese reason a human can read>" }
+ *
+ * `install` really puts the button on the desktop; `skip` only records the
+ * answer and touches nothing on the machine. BOTH record the answer, so the
+ * question is not asked again.
+ *
+ * @param {object} ctx
+ * @param {object} runtime
+ * @param {object} config
+ * @returns {object} the route
+ */
+export function buildRescueIconRoute(ctx, runtime, config) {
+  const routePath = resolveRescueIconPath(config)
+  return {
+    kind: 'exact',
+    path: routePath,
+    handler: (req, res) => {
+      const remote = req && req.socket ? req.socket.remoteAddress : undefined
+      const loopback = remote === undefined
+        || remote === '127.0.0.1'
+        || remote === '::1'
+        || remote === '::ffff:127.0.0.1'
+      if (!loopback && !admittedByConnection(ctx, req)) {
+        res.statusCode = 403
+        res.setHeader('content-type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify({ ok: false, error: '这个接口只接受本机的请求。' }))
+        return
+      }
+      if (!req || req.method !== 'POST') {
+        res.statusCode = 405
+        res.setHeader('content-type', 'application/json; charset=utf-8')
+        res.setHeader('allow', 'POST')
+        res.end(JSON.stringify({ ok: false, error: '这个接口只接受 POST。' }))
+        return
+      }
+      // A route that changes the machine only accepts JSON: a cross-site
+      // simple request (a form post, or text/plain) must not be able to
+      // reach it.
+      if (!requireJsonContentType(req, res)) return
+      void readJsonBody(req).then(async (payload) => {
+        const body = payload && typeof payload === 'object' ? payload : {}
+        const action = typeof body.action === 'string' ? body.action.trim() : ''
+        if (action !== 'install' && action !== 'skip') {
+          res.statusCode = 400
+          res.setHeader('content-type', 'application/json; charset=utf-8')
+          res.setHeader('cache-control', 'no-store')
+          res.end(JSON.stringify({
+            ok: false,
+            error: '只能回答「要」（install）或「不要」（skip）。',
+          }))
+          return
+        }
+        if (action === 'install') {
+          // The card is the confirmation: without it nothing is written to
+          // the machine.
+          if (body.confirmed !== true) {
+            res.statusCode = 400
+            res.setHeader('content-type', 'application/json; charset=utf-8')
+            res.setHeader('cache-control', 'no-store')
+            res.end(JSON.stringify({
+              ok: false,
+              error: '还没有确认，用户点头之后再来一次。',
+            }))
+            return
+          }
+          // CAN THIS PLATFORM BUILD A DESKTOP SHORTCUT AT ALL? The platform
+          // decides that - NOT `rescueIconOffer`, which says whether the
+          // question may still be asked (it is false once the user answered).
+          if (!RESCUE_ICON_PLATFORMS.includes(runtime.env.platform)) {
+            res.statusCode = 400
+            res.setHeader('content-type', 'application/json; charset=utf-8')
+            res.setHeader('cache-control', 'no-store')
+            res.end(JSON.stringify({
+              ok: false,
+              error: `这个系统（${runtime.env.platform}）建不了桌面快捷方式，装不了救援按钮。`,
+            }))
+            return
+          }
+          const result = await runtime.installRescueIcon()
+          if (result.ok !== true) {
+            // A failure is reported as a failure: the reason is in Chinese,
+            // so the interface can show it instead of pretending it worked.
+            res.statusCode = 500
+            res.setHeader('content-type', 'application/json; charset=utf-8')
+            res.setHeader('cache-control', 'no-store')
+            res.end(JSON.stringify({
+              ok: false,
+              error: typeof result.error === 'string' && result.error !== ''
+                ? result.error
+                : '装不上桌面救援按钮。',
+            }))
+            return
+          }
+          runtime.recordRescueIconChoice('install')
+          res.statusCode = 200
+          res.setHeader('content-type', 'application/json; charset=utf-8')
+          res.setHeader('cache-control', 'no-store')
+          res.end(JSON.stringify({
+            ok: true,
+            choice: 'install',
+            shortcut: {
+              path: typeof result.path === 'string' ? result.path : null,
+              platform: typeof result.platform === 'string' ? result.platform : runtime.env.platform,
+              desktopDir: typeof result.desktopDir === 'string' ? result.desktopDir : null,
+              iconLocation: typeof result.iconLocation === 'string' ? result.iconLocation : null,
+              target: typeof result.target === 'string' ? result.target : null,
+            },
+          }))
+          return
+        }
+        // 'skip': nothing is written to the machine, only the answer is kept.
+        runtime.recordRescueIconChoice('skip')
+        res.statusCode = 200
+        res.setHeader('content-type', 'application/json; charset=utf-8')
+        res.setHeader('cache-control', 'no-store')
+        res.end(JSON.stringify({ ok: true, choice: 'skip', shortcut: null }))
       }).catch((error) => {
         res.statusCode = 500
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -15323,13 +15656,20 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
             // up (the four checks). Without it a restart has no visible
             // result at all.
             lastRestart: runtime.lastRestartVerdict(),
-            // Whether the one-time question about the supervisor may be asked.
-            supervisorOffer: runtime.supervisorOffer,
             // The answer of the one-time question about the supervisor (null
             // while it was never answered).
             onboarding: runtime.onboardingChoice,
             // The route that installs, uninstalls and reports the supervisor.
             supervisorUrl: resolveSupervisorPath(config),
+            // Whether the one-time question about the rescue button on the
+            // desktop may be asked. It is a BOOLEAN, the exact sibling of
+            // `supervisorOffer`: the interface shows the card only when it
+            // is true.
+            rescueIconOffer: runtime.rescueIconOffer,
+            // The answer of that question (null while it was never answered).
+            rescueIconChoice: runtime.rescueIconChoice,
+            // The route that records the answer and installs the button.
+            rescueIconUrl: resolveRescueIconPath(config),
             // "REPORT A PROBLEM": the diagnostic text (built by ONE generator on
             // the host, so the browser and the host can never drift) and the
             // two places a report can go.
@@ -15533,6 +15873,10 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
     // (2026-11-06). APPENDED for the same reason: the order of the earlier
     // routes is pinned by tests.
     routes.push({ name: 'shell-backups', route: buildShellBackupsRoute(ctx, runtime, config) });
+    // ...and the ONE-TIME question about the rescue button on the desktop
+    // (2026-11-30). APPENDED for the same reason: the order of the earlier
+    // routes is pinned by tests.
+    routes.push({ name: 'rescue-icon', route: buildRescueIconRoute(ctx, runtime, config) });
     // One late reading per boot; the timer is unref'ed so it never holds the
     // process open.
     // Kept LOCAL on purpose: the timer belongs to this boot and nothing else

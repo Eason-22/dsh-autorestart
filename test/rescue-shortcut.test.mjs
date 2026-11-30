@@ -6,7 +6,12 @@
  *   1. 试运行（dry-run）只报计划：报出「会建到哪个路径、指向哪个文件」，
  *      一个字节都不写。
  *   2. 桌面上已有同名、且指向同一个目标的快捷方式 → 不重写（skipped）。
- *   3. 桌面上已有同名、但指向别处的快捷方式 → 不覆盖它，改名另建。
+ *   3. 桌面上已有同名、但指向别处（或读不出来）的快捷方式 → **重写同一个
+ *      文件**（`rewritten`），不另建 `DSH救援 (2).lnk`；只有重写也失败时
+ *      才改名另建兜底。
+ *      「存在」不等于「正确」：机制来源：dsh-undo-savepoint v0.5.3
+ *      lib/core.mjs:1635（其 W59 修复）——旧口径「.lnk 存在就跳过」让指向
+ *      旧安装位置的快捷方式一直没人发现。
  *   4. 没有桌面图标的平台 → 不建图标，把一条可复制的命令交给用户。
  *      （这条用例原来用的是 'linux'。Linux 现在有自己的桌面图标了，所以
  *      它换成了 'freebsd'——要证明的事情一个字都没变。）
@@ -14,7 +19,7 @@
  *      码会得到 `G:\����`，于是路径被误判成「桌面不存在」。
  *   6. REG_EXPAND_SZ 里的 `%USERPROFILE%` 会被展开成一个真的路径。
  *   7. 读不到注册表时退回 `<home>/Desktop`，并且说清退回了哪条路、为什么。
- *   8. Windows 上真的能建出 `.lnk`，并且真的不覆盖用户已有的文件。
+ *   8. Windows 上真的能建出 `.lnk`，并且真的能把它读回来比对。
  *   9. 图标自动绑到「装它的那一份 profile」：包装脚本里确实带着那个路径，
  *      而且是以 `--profile-dir` 的形式传下去的。
  *  10. 说不清是哪一份时**不猜**：图标照样建，但会大声说「可能看错」。
@@ -114,6 +119,37 @@ function fakeShell(options) {
   };
 }
 
+/**
+ * A shell that remembers what it wrote, so a shortcut can be read back.
+ *
+ * `fakeShell` always answers the same target, whatever the path - it cannot
+ * show "the icon on the desktop now points somewhere else". This one keeps a
+ * path -> target map, the way a real `.lnk` does.
+ *
+ * @param {{ readTarget?: (p: string) => Promise<string>|string, create?: (d: object) => void|Promise<void> }} [options]
+ * @returns {{ readTarget: (p: string) => Promise<string>, create: (d: object) => Promise<string>, created: object[] }}
+ */
+function recordingShell(options = {}) {
+  const created = [];
+  const targets = new Map();
+  return {
+    created,
+    async readTarget(shortcutPath) {
+      if (typeof options.readTarget === 'function') return options.readTarget(shortcutPath);
+      const known = targets.get(shortcutPath);
+      if (known === undefined) throw new Error('这个快捷方式读不出指向哪个文件');
+      return known;
+    },
+    async create(descriptor) {
+      created.push(descriptor);
+      if (typeof options.create === 'function') await options.create(descriptor);
+      else fs.writeFileSync(descriptor.path, `FAKE-SHORTCUT:${descriptor.target}`);
+      targets.set(descriptor.path, descriptor.target);
+      return descriptor.path;
+    },
+  };
+}
+
 after(() => {
   for (const dir of temporaries) {
     try {
@@ -172,12 +208,12 @@ test('同名且指向同一个目标 → 不重写', async () => {
   );
 });
 
-test('同名但指向别处 → 不覆盖它，改名另建', async () => {
+test('同名但指向别处 → 重写同一个文件（不再改名另建）', async () => {
   const desktop = tempDesktop('other-target');
   const shortcut = path.join(desktop, `${SHORTCUT_BASE_NAME}.lnk`);
   const target = path.join(desktop, 'launch-rescue.bat');
   const somewhereElse = path.join(desktop, 'something-else.bat');
-  fs.writeFileSync(shortcut, 'THE-USERS-OWN-SHORTCUT');
+  fs.writeFileSync(shortcut, 'THE-SHORTCUT-THAT-POINTS-TO-THE-OLD-PLACE');
   const shell = fakeShell({ target: somewhereElse });
 
   const result = await installRescueShortcut({
@@ -188,16 +224,147 @@ test('同名但指向别处 → 不覆盖它，改名另建', async () => {
   });
 
   assert.equal(result.ok, true);
-  assert.equal(result.path, path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`));
-  assert.equal(result.renamedFrom, shortcut);
-  assert.equal(
-    fs.readFileSync(shortcut, 'utf8'),
-    'THE-USERS-OWN-SHORTCUT',
-    '用户已有的文件绝不许被覆盖',
-  );
+  assert.equal(result.path, shortcut, '重写的是同一个文件');
+  assert.equal(result.rewritten, true, '返回里必须标出「已重写」');
+  assert.equal(result.renamedFrom, undefined, '不改名另建');
   assert.equal(shell.created.length, 1);
-  assert.equal(shell.created[0].path, path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`));
+  assert.equal(shell.created[0].path, shortcut);
   assert.equal(shell.created[0].target, target);
+  assert.equal(
+    fs.existsSync(path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`)),
+    false,
+    '桌面上不许越攒越多指向旧位置的图标',
+  );
+});
+
+test('图标已经存在且指向正确 → 不重写（连第二次创建都没有）', async () => {
+  const desktop = tempDesktop('exists-correct');
+  const shortcut = path.join(desktop, `${SHORTCUT_BASE_NAME}.lnk`);
+  const target = path.join(desktop, 'launch-rescue.bat');
+  fs.writeFileSync(target, '@echo off\r\n');
+  const shell = recordingShell();
+
+  const first = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.created, true);
+  assert.equal(shell.created.length, 1, '第一次当然要建');
+
+  const second = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+
+  assert.equal(second.ok, true);
+  assert.equal(second.skipped, true, '已存在且正确：返回里必须标出来');
+  assert.equal(second.path, shortcut);
+  assert.equal(shell.created.length, 1, '不能有第二次创建');
+  assert.equal(
+    fs.existsSync(path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`)),
+    false,
+    '指向同一个目标时不该另建图标',
+  );
+});
+
+test('图标已经存在但指向旧路径 → 被重写成新路径', async () => {
+  const desktop = tempDesktop('exists-stale');
+  const shortcut = path.join(desktop, `${SHORTCUT_BASE_NAME}.lnk`);
+  const oldTarget = path.join(desktop, 'old-install', 'launch-rescue.bat');
+  const newTarget = path.join(desktop, 'new-install', 'launch-rescue.bat');
+  fs.writeFileSync(shortcut, 'THE-SHORTCUT-FROM-THE-OLD-INSTALL');
+  const shell = recordingShell({ readTarget: () => oldTarget });
+
+  const result = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target: newTarget,
+    shell,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.path, shortcut, '重写的是同一个文件');
+  assert.equal(result.rewritten, true, '返回里必须标出「已重写」');
+  assert.equal(result.renamedFrom, undefined, '不改名另建');
+  assert.equal(result.existingTarget, oldTarget, '要报出原来指向哪');
+  assert.equal(shell.created.length, 1);
+  assert.equal(shell.created[0].path, shortcut, '写回同一个路径');
+  assert.equal(shell.created[0].target, newTarget, '指向新的目标');
+  assert.equal(
+    fs.existsSync(path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`)),
+    false,
+    '桌面上不许越攒越多指向旧位置的图标',
+  );
+});
+
+test('图标存在但读不回（内容损坏）→ 被重写，不当成「跳过」', async () => {
+  const desktop = tempDesktop('exists-broken');
+  const shortcut = path.join(desktop, `${SHORTCUT_BASE_NAME}.lnk`);
+  const target = path.join(desktop, 'launch-rescue.bat');
+  fs.writeFileSync(shortcut, 'NOT-A-REAL-SHORTCUT-AT-ALL');
+  const shell = recordingShell({
+    readTarget: () => {
+      throw new Error('这个文件不是合法的快捷方式');
+    },
+  });
+
+  const result = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+
+  assert.equal(result.ok, true, '读不回来不等于失败');
+  assert.equal(result.error, null);
+  assert.equal(result.path, shortcut, '重写的是同一个文件');
+  assert.equal(result.rewritten, true);
+  assert.equal(shell.created.length, 1);
+  assert.equal(shell.created[0].path, shortcut);
+  assert.equal(shell.created[0].target, target);
+  assert.ok(
+    (result.warnings ?? []).some((line) => line.includes('不是合法的快捷方式')),
+    '要说清原来那个读不出来：' + JSON.stringify(result.warnings),
+  );
+  assert.equal(
+    fs.existsSync(path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`)),
+    false,
+    '读不回来也不该改名另建',
+  );
+});
+
+test('重写同一个文件失败 → 才改名另建 (2).lnk 兜底', async () => {
+  const desktop = tempDesktop('rewrite-fails');
+  const shortcut = path.join(desktop, `${SHORTCUT_BASE_NAME}.lnk`);
+  const oldTarget = path.join(desktop, 'old-install', 'launch-rescue.bat');
+  const target = path.join(desktop, 'launch-rescue.bat');
+  fs.writeFileSync(shortcut, 'THE-SHORTCUT-FROM-THE-OLD-INSTALL');
+  const shell = recordingShell({
+    readTarget: () => oldTarget,
+    create: (descriptor) => {
+      if (descriptor.path === shortcut) throw new Error('这个文件被别的程序占着，写不进去');
+    },
+  });
+
+  const result = await installRescueShortcut({
+    platform: 'win32',
+    desktopDir: desktop,
+    target,
+    shell,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.path, path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`));
+  assert.equal(result.renamedFrom, shortcut, '兜底时才改名另建');
+  assert.equal(shell.created.length, 2, '先试重写同一个文件，再改名另建');
+  assert.equal(shell.created[0].path, shortcut);
+  assert.equal(shell.created[1].path, path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`));
+  assert.equal(shell.created[1].target, target);
 });
 
 // The platform here used to be 'linux', because Linux had no desktop icon
@@ -245,6 +412,7 @@ test('REG_EXPAND_SZ 里的 %USERPROFILE% 会被展开成一个真的路径', asy
   const result = await resolveDesktopDir({
     platform: 'win32',
     env: { USERPROFILE: home },
+    readDesktopFolder: async () => '',
     readRegistry: async () => ({
       candidates: [
         { encoding: 'gbk', type: 'REG_EXPAND_SZ', value: '%USERPROFILE%\\Desktop' },
@@ -263,6 +431,7 @@ test('读不到注册表 → 退回 <home>/Desktop，并且说清为什么', asy
   const result = await resolveDesktopDir({
     platform: 'win32',
     homeDir: home,
+    readDesktopFolder: async () => '',
     readRegistry: async () => {
       throw new Error('reg.exe: 系统找不到指定的注册表项或值');
     },
@@ -279,12 +448,41 @@ test('不指定桌面目录时，桌面来源和原因都答得出来', async ()
 
   assert.equal(result.ok, true);
   assert.ok(result.path.endsWith(`${SHORTCUT_BASE_NAME}.lnk`));
-  assert.ok(['registry', 'fallback'].includes(result.desktopSource));
+  assert.ok(['shell', 'registry', 'fallback'].includes(result.desktopSource));
   assert.ok(result.desktopReason.length > 0, '必须说清桌面是怎么找到的');
 });
 
+test('GetFolderPath 读得到就用它，注册表只是后备', async () => {
+  // 机制来源：dsh-undo-savepoint v0.5.3 lib/core.mjs:1572 — GetFolderPath
+  // 处理 OneDrive 桌面重定向，比硬拼路径可靠。这里注入一个能读到的假实现，
+  // 断言它优先于注册表被采用。
+  const desktop = tempDesktop('gfp');
+  const result = await resolveDesktopDir({
+    platform: 'win32',
+    readDesktopFolder: async () => desktop,
+    readRegistry: async () => ({
+      candidates: [{ encoding: 'utf-8', type: 'REG_SZ', value: 'C:\\definitely-not-the-desktop' }],
+    }),
+  });
+  assert.equal(result.source, 'shell', 'GetFolderPath 读到了就必须用它');
+  assert.equal(result.dir, desktop);
+});
+
+test('GetFolderPath 读不到（返回空串）→ 落回注册表', async () => {
+  const desktop = tempDesktop('gfp-fallback');
+  const result = await resolveDesktopDir({
+    platform: 'win32',
+    readDesktopFolder: async () => '',
+    readRegistry: async () => ({
+      candidates: [{ encoding: 'utf-8', type: 'REG_SZ', value: desktop }],
+    }),
+  });
+  assert.equal(result.source, 'registry', 'GetFolderPath 空串时注册表接管');
+  assert.equal(result.dir, desktop);
+});
+
 test(
-  'Windows 上真的能建出 .lnk，而且真的不覆盖用户已有的文件',
+  'Windows 上真的能建出 .lnk，而且指向变了就重写同一个文件',
   { skip: process.platform === 'win32' ? false : '这个用例要真的调 WScript.Shell，只能在 Windows 上跑' },
   async () => {
     const desktop = tempDesktop('real-lnk');
@@ -321,18 +519,23 @@ test(
     assert.deepEqual(fs.readFileSync(created.path), before);
     assert.equal(fs.statSync(created.path).mtimeMs, beforeStat.mtimeMs);
 
-    // 3) 换个目标 → 原来的一个字节都不动，新的另建为 (2)
+    // 3) 换个目标 → 同一个图标被重写，不另建 (2)
     const changed = await installRescueShortcut({
       platform: 'win32',
       desktopDir: desktop,
       target: other,
     });
     assert.equal(changed.ok, true);
-    assert.equal(changed.path, path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`));
-    assert.deepEqual(fs.readFileSync(created.path), before, '原来的快捷方式必须原封不动');
+    assert.equal(changed.path, created.path, '重写的是同一个文件');
+    assert.equal(changed.rewritten, true);
+    assert.equal(
+      fs.existsSync(path.join(desktop, `${SHORTCUT_BASE_NAME} (2).lnk`)),
+      false,
+      '不许另建第二个图标',
+    );
     assert.ok(
       samePath(await readWindowsShortcutTarget({ path: changed.path }), other),
-      '新 shortcut 指向的是新的目标',
+      '同一个图标现在指向的是新的目标',
     );
   },
 );
@@ -828,6 +1031,167 @@ test('.command 是启动脚本的副本，服务路径和 profile 都被写进�
 });
 
 /* ------------------------------------------------------------------------- *
+ * THE POSIX DESKTOP: "EXISTS" IS NOT "CORRECT".
+ *
+ * WHAT THIS BLOCK PROVES:
+ *
+ *  29. Linux 的 `.desktop` 已经存在，而且内容就是这次该写的内容 → **一个字节都
+ *      不动**（不重写、不改名另建）。
+ *  30. Linux 的 `.desktop` 已经存在，但 `Exec=` 指着旧路径（插件换过安装位置）
+ *      → **就地重写同一个文件**，桌面上不会多出一个 `(2)`。
+ *  31. macOS 的 `.command` 内容正确 → 不重写；内容过期 → 就地重写。
+ *
+ * 机制来源：dsh-undo-savepoint v0.5.3 lib/core.mjs:1635（其 W59 修复）——
+ * 旧口径「存在就跳过」让指向旧安装位置的图标一直没人发现。
+ *
+ * Linux/macOS 与 Windows 不一样：Windows 的 `.lnk` 是二进制，要读回 target；
+ * 这两个平台是**纯文本**（`.desktop` / `.command`），直接读文件内容比对即可。
+ *
+ * EVERY fixture still goes into the system temp directory. The real desktop
+ * of the machine running this test is NEVER written to.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * A moment in the past, so "was this file rewritten?" is answerable.
+ *
+ * The timestamp is the witness: a file that was really rewritten carries the
+ * current time, a file that was left alone still carries this one.
+ *
+ * @returns {Date}
+ */
+function longAgo() {
+  return new Date(Date.now() - 60_000);
+}
+
+test('linux：.desktop 已经存在而且内容就是该写的 → 一个字节都不动', async () => {
+  const desktop = tempDesktop('linux-already-correct');
+  const options = {
+    platform: 'linux',
+    desktopDir: desktop,
+    target: POSIX_LAUNCHER,
+    env: {},
+    exec: missingCommand(),
+  };
+
+  const first = await installRescueShortcut(options);
+  assert.equal(first.ok, true, first.error ?? '');
+  const entry = path.join(desktop, `${SHORTCUT_BASE_NAME}.desktop`);
+  const content = fs.readFileSync(entry, 'utf8');
+
+  // 把时间戳拨到一分钟前：真重写了就一定看得出来。
+  const stamp = longAgo();
+  fs.utimesSync(entry, stamp, stamp);
+
+  const second = await installRescueShortcut(options);
+
+  assert.equal(second.ok, true, second.error ?? '');
+  assert.equal(second.alreadyCorrect, true, '必须说清「已存在且正确」');
+  assert.equal(second.skipped, true);
+  assert.equal(second.rewritten, false, '不该重写');
+  assert.equal(second.refreshed, false);
+  assert.equal(second.created, false);
+  assert.equal(second.path, entry, '不该改名另建');
+  assert.equal(fs.readFileSync(entry, 'utf8'), content, '内容必须一模一样');
+  assert.ok(
+    Math.abs(fs.statSync(entry).mtimeMs - stamp.getTime()) < 1000,
+    '一个字节都不许动（时间戳也不能变）：' + fs.statSync(entry).mtimeMs,
+  );
+  assert.deepEqual(
+    fs.readdirSync(desktop),
+    [`${SHORTCUT_BASE_NAME}.desktop`],
+    '桌面上只该有一个图标',
+  );
+});
+
+test('linux：.desktop 已经存在但 Exec= 指着旧路径 → 就地重写，不改名另建', async () => {
+  const desktop = tempDesktop('linux-stale-entry');
+  const entry = path.join(desktop, `${SHORTCUT_BASE_NAME}.desktop`);
+  // 旧版本装出来的图标：没有标记行，Exec= 指着上一个安装位置。
+  fs.writeFileSync(entry, [
+    '[Desktop Entry]',
+    'Type=Application',
+    'Name=DSH救援',
+    'Exec="/old/dsh-autorestart/tools/rescue/launch-rescue.sh"',
+    'Terminal=false',
+    '',
+  ].join('\n'), 'utf8');
+
+  const result = await installRescueShortcut({
+    platform: 'linux',
+    desktopDir: desktop,
+    target: POSIX_LAUNCHER,
+    env: {},
+    exec: missingCommand(),
+  });
+
+  assert.equal(result.ok, true, result.error ?? '');
+  assert.equal(result.path, entry, '必须就地重写同一个文件');
+  assert.equal(result.rewritten, true, '必须说清是重写了');
+  assert.equal(result.alreadyCorrect, false);
+  assert.equal(result.renamedFrom, '', '不该改名另建');
+
+  const content = fs.readFileSync(entry, 'utf8');
+  assert.ok(content.includes(POSIX_LAUNCHER), 'Exec= 必须指向现在的启动器：' + content);
+  assert.ok(!content.includes('/old/dsh-autorestart'), '旧路径不许留着');
+  assert.deepEqual(
+    fs.readdirSync(desktop),
+    [`${SHORTCUT_BASE_NAME}.desktop`],
+    '桌面上只该有一个图标，不许攒出 (2)',
+  );
+});
+
+test('macOS：.command 内容正确 → 不重写；内容过期 → 就地重写', async () => {
+  const desktop = tempDesktop('mac-already-correct');
+  const options = {
+    platform: 'darwin',
+    desktopDir: desktop,
+    env: {},
+    exec: missingCommand(),
+  };
+
+  const first = await installRescueShortcut(options);
+  assert.equal(first.ok, true, first.error ?? '');
+  const command = path.join(desktop, `${SHORTCUT_BASE_NAME}.command`);
+  const content = fs.readFileSync(command, 'utf8');
+  const stamp = longAgo();
+  fs.utimesSync(command, stamp, stamp);
+
+  const second = await installRescueShortcut(options);
+  assert.equal(second.ok, true, second.error ?? '');
+  assert.equal(second.alreadyCorrect, true, '.command 内容已经对 → 不该重写');
+  assert.equal(second.skipped, true);
+  assert.equal(second.rewritten, false);
+  assert.equal(fs.readFileSync(command, 'utf8'), content);
+  assert.ok(
+    Math.abs(fs.statSync(command).mtimeMs - stamp.getTime()) < 1000,
+    '一个字节都不许动（时间戳也不能变）：' + fs.statSync(command).mtimeMs,
+  );
+
+  // 内容过期（服务路径变了）→ 就地重写同一个文件。
+  fs.writeFileSync(command, [
+    '#!/bin/sh',
+    "DSH_RESCUE_SERVER='/old/install/tools/rescue/rescue-server.mjs'",
+    'export DSH_RESCUE_SERVER',
+    'exec "$NODE" "$SERVER" "$@"',
+    '',
+  ].join('\n'), 'utf8');
+
+  const third = await installRescueShortcut(options);
+  assert.equal(third.ok, true, third.error ?? '');
+  assert.equal(third.path, command, '必须就地重写同一个文件');
+  assert.equal(third.rewritten, true);
+  assert.equal(third.alreadyCorrect, false);
+  const rewritten = fs.readFileSync(command, 'utf8');
+  assert.ok(!rewritten.includes('/old/install'), '旧路径不许留着');
+  assert.ok(rewritten.includes('DSH_RESCUE_SERVER='), '必须还认得出服务路径');
+  assert.deepEqual(
+    fs.readdirSync(desktop),
+    [`${SHORTCUT_BASE_NAME}.command`],
+    '桌面上只该有一个图标，不许攒出 (2)',
+  );
+});
+
+/* ------------------------------------------------------------------------- *
  * THE WSL FORM.
  *
  * WHAT THIS BLOCK PROVES:
@@ -1050,6 +1414,133 @@ test('WSL 形态：试运行一个字节都不写', async () => {
   assert.equal(result.ok, true, result.error ?? '');
   assert.equal(result.dryRun, true);
   assert.deepEqual(fs.readdirSync(fake.desktops[0]), [], '试运行不许写任何文件');
+});
+
+test('WSL 形态：.bat 已经存在而且内容就是该写的 → 一个字节都不动', async () => {
+  const fake = fakeWindowsUsers('wsl-already-correct', [['Administrator', 'Desktop']]);
+
+  const first = await installRescueShortcut(wslOptions(fake.usersRoot));
+  assert.equal(first.ok, true, first.error ?? '');
+  const bat = path.join(fake.desktops[0], `${SHORTCUT_BASE_NAME}.bat`);
+  const content = fs.readFileSync(bat, 'utf8');
+
+  // 把时间戳拨到一分钟前：真重写了就一定看得出来。
+  const stamp = longAgo();
+  fs.utimesSync(bat, stamp, stamp);
+
+  const second = await installRescueShortcut(wslOptions(fake.usersRoot));
+
+  assert.equal(second.ok, true, second.error ?? '');
+  assert.equal(second.alreadyCorrect, true, '必须说清「已存在且正确」');
+  assert.equal(second.skipped, true);
+  assert.equal(second.rewritten, false, '不该重写');
+  assert.equal(second.refreshed, false);
+  assert.equal(second.created, false);
+  assert.equal(second.path, bat, '不该改名另建');
+  assert.equal(fs.readFileSync(bat, 'utf8'), content, '内容必须一模一样');
+  assert.ok(
+    Math.abs(fs.statSync(bat).mtimeMs - stamp.getTime()) < 1000,
+    '一个字节都不许动（时间戳也不能变）：' + fs.statSync(bat).mtimeMs,
+  );
+  assert.deepEqual(
+    fs.readdirSync(fake.desktops[0]).filter((name) => name.endsWith('.bat')),
+    [`${SHORTCUT_BASE_NAME}.bat`],
+    '桌面上只该有一个 .bat',
+  );
+});
+
+test('WSL 形态：.bat 已经存在但内容过期（还是旧发行版）→ 就地重写同一个文件', async () => {
+  const fake = fakeWindowsUsers('wsl-stale-bat', [['Administrator', 'Desktop']]);
+
+  // 先按旧发行版装一次。
+  const first = await installRescueShortcut(wslOptions(fake.usersRoot));
+  assert.equal(first.ok, true, first.error ?? '');
+  const bat = path.join(fake.desktops[0], `${SHORTCUT_BASE_NAME}.bat`);
+  assert.ok(
+    fs.readFileSync(bat, 'utf8').includes('Ubuntu-22.04'),
+    '第一次装出来指着 Ubuntu-22.04',
+  );
+
+  // 换了个发行版再装一次：桌面上的 .bat 已经过期了。
+  const second = await installRescueShortcut(wslOptions(fake.usersRoot, {
+    distro: 'Debian-12',
+    env: { WSL_DISTRO_NAME: 'Debian-12' },
+  }));
+
+  assert.equal(second.ok, true, second.error ?? '');
+  assert.equal(second.path, bat, '必须就地重写同一个文件');
+  assert.equal(second.rewritten, true, '必须说清是重写了');
+  assert.equal(second.alreadyCorrect, false);
+  assert.equal(second.renamedFrom, '', '不该改名另建');
+  const content = fs.readFileSync(bat, 'utf8');
+  assert.ok(content.includes('Debian-12'), '必须指着现在的发行版：' + content);
+  assert.ok(!content.includes('Ubuntu-22.04'), '旧发行版不许留着');
+  assert.deepEqual(
+    fs.readdirSync(fake.desktops[0]).filter((name) => name.endsWith('.bat')),
+    [`${SHORTCUT_BASE_NAME}.bat`],
+    '桌面上只该有一个 .bat，不许攒出 (2)',
+  );
+});
+
+test('WSL 形态：.bat 已经存在但内容过期（指着旧路径）→ 就地重写同一个文件', async () => {
+  const fake = fakeWindowsUsers('wsl-stale-path', [['Administrator', 'Desktop']]);
+
+  const first = await installRescueShortcut(wslOptions(fake.usersRoot));
+  assert.equal(first.ok, true, first.error ?? '');
+  const bat = path.join(fake.desktops[0], `${SHORTCUT_BASE_NAME}.bat`);
+
+  // 插件换过安装位置（路径变了），桌面上的 .bat 还指着旧路径。
+  const second = await installRescueShortcut(wslOptions(fake.usersRoot, {
+    pluginDir: '/opt/dsh/plugins/dsh-autorestart',
+    serverFile: '/opt/dsh/plugins/dsh-autorestart/tools/rescue/rescue-server.mjs',
+  }));
+
+  assert.equal(second.ok, true, second.error ?? '');
+  assert.equal(second.path, bat, '必须就地重写同一个文件');
+  assert.equal(second.rewritten, true, '必须说清是重写了');
+  const content = fs.readFileSync(bat, 'utf8');
+  assert.ok(content.includes('/opt/dsh/plugins/dsh-autorestart'), '要指着现在的位置');
+  assert.ok(!content.includes('/home/u/.dsh/plugins/dsh-autorestart'), '旧路径不许留着');
+  assert.deepEqual(
+    fs.readdirSync(fake.desktops[0]).filter((name) => name.endsWith('.bat')),
+    [`${SHORTCUT_BASE_NAME}.bat`],
+    '桌面上只该有一个 .bat，不许攒出 (2)',
+  );
+});
+
+test('WSL 形态：用户自己的同名 .bat 绝不覆盖，另起一个空名字', async () => {
+  const fake = fakeWindowsUsers('wsl-user-own', [['Administrator', 'Desktop']]);
+  const bat = path.join(fake.desktops[0], `${SHORTCUT_BASE_NAME}.bat`);
+  // 用户自己写的同名文件：认不出是我们的，绝不碰它。
+  fs.writeFileSync(bat, '@echo off\nrem 这是我自己的脚本\n', 'utf8');
+
+  const result = await installRescueShortcut(wslOptions(fake.usersRoot));
+
+  assert.equal(result.ok, true, result.error ?? '');
+  assert.equal(result.renamedFrom, bat, '必须说清是从哪个名字挪开的');
+  assert.notEqual(result.path, bat, '不能写到用户那个文件上');
+  assert.equal(
+    fs.readFileSync(bat, 'utf8'),
+    '@echo off\nrem 这是我自己的脚本\n',
+    '用户的文件一个字节都不许动',
+  );
+  assert.ok(fs.existsSync(result.path), '新文件要建出来');
+});
+
+test('WSL 形态：来源标注写在这一段里（机制来源要能查得到）', () => {
+  const source = fs.readFileSync(
+    path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\//, '')), '..', 'tools', 'rescue', 'install-shortcut.mjs'),
+    'utf8',
+  );
+  // installWslDesktopShortcut 这一段（到 installRescueShortcut 之前）。
+  const start = source.indexOf('export async function installWslDesktopShortcut');
+  const end = source.indexOf('export async function installRescueShortcut');
+  assert.ok(start !== -1 && end > start, '要能找到 WSL 这一段');
+  const wslSection = source.slice(start, end);
+  assert.ok(
+    wslSection.includes('机制来源：dsh-undo-savepoint v0.5.3 lib/core.mjs:1635（其 W59 修复）'),
+    'WSL 这一段必须写明机制来源',
+  );
 });
 
 test('WSL 形态：Windows 桌面目录的找法（排除系统目录，中文桌面目录也认）', async () => {

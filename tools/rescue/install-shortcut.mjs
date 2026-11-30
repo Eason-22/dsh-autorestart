@@ -189,6 +189,55 @@ export async function readRegistryDesktop(options = {}) {
 }
 
 /**
+ * Ask Windows where the desktop is: `[Environment]::GetFolderPath('Desktop')`.
+ *
+ * Why this is tried BEFORE the registry (机制来源：dsh-undo-savepoint v0.5.3
+ * lib/core.mjs:1572 — it resolves the desktop the same way, and its note is
+ * that this API handles the OneDrive desktop redirect, which the raw registry
+ * value does NOT: the registry can hold `%USERPROFILE%\OneDrive\Desktop` while
+ * the real folder lives somewhere else entirely).
+ *
+ * Returns the path, or `''` when it cannot be read — it NEVER throws, so a
+ * machine where `powershell.exe` is unavailable falls through to the registry
+ * instead of failing the whole install.
+ *
+ * @param {{ exec?: Function }} [options]
+ * @returns {Promise<string>}
+ */
+export async function readDesktopFolderPath(options = {}) {
+  const run = typeof options.exec === 'function' ? options.exec : execFileAsync;
+  let stdout;
+  try {
+    // `encoding: 'buffer'` — PowerShell writes its output in the console
+    // codepage, not UTF-8. On a Chinese Windows that is GBK: asking Node for a
+    // string here yields `G:\????` and the path then looks non-existent, which
+    // is exactly the failure this whole decoder dance exists to avoid. Read the
+    // bytes, then try UTF-8 and GBK (the same order the registry path uses).
+    const result = await run(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', "[Environment]::GetFolderPath('Desktop')"],
+      {
+        windowsHide: true,
+        timeout: 15000,
+        encoding: 'buffer',
+        maxBuffer: 1024 * 1024,
+      },
+    );
+    stdout = result?.stdout;
+  } catch {
+    return '';
+  }
+
+  for (const decoded of decodeRegistryCandidates(stdout)) {
+    const value = decoded.text.replace(/\r?\n/g, '').trim();
+    if (value !== '' && fs.existsSync(value)) {
+      return value;
+    }
+  }
+  return '';
+}
+
+/**
  * Where is the desktop?
  *
  * The answer always says WHERE it came from and WHY: a caller that gets
@@ -214,6 +263,36 @@ export async function resolveDesktopDir(options = {}) {
 
   if (platform !== 'win32') {
     return fallback(`当前系统是 ${platform}，没有 Windows 桌面目录这一说`);
+  }
+
+  // `GetFolderPath('Desktop')` FIRST, the registry as the fallback.
+  //
+  // 机制来源：dsh-undo-savepoint v0.5.3 lib/core.mjs:1572（其 resolveDesktopDir）
+  // 它的实测结论（引用，不重复实测）：`GetFolderPath` 处理 OneDrive 桌面重定向，
+  // 比 `USERPROFILE\Desktop` 可靠。
+  //
+  // 本插件适配（不许照搬）：它只拿 `GetFolderPath` 和硬拼路径比，**没有注册表这一路**。
+  // 我们保留注册表读取，理由有两层：
+  //   ① 我们的注册表读取带 GBK / UTF-16 解码，能处理中文用户名（本机桌面就在
+  //      `G:\桌面`，纯 UTF-8 解出来是乱码，路径会被判成「不存在」）；
+  //   ② 某些环境里 `powershell.exe` 根本起不来（被策略禁用、PATH 里没有），
+  //      那时只有注册表可读。
+  // 所以顺序是「先问系统、问不到再自己读」，不是「用新的换掉旧的」。
+  const readDesktopFolder =
+    typeof options.readDesktopFolder === 'function' ? options.readDesktopFolder : readDesktopFolderPath;
+
+  try {
+    const viaShell = await readDesktopFolder({ exec: options.exec });
+    if (viaShell !== '' && fs.existsSync(viaShell)) {
+      return {
+        dir: viaShell,
+        source: 'shell',
+        reason: 'GetFolderPath(Desktop)（能处理 OneDrive 桌面重定向）',
+        encoding: null,
+      };
+    }
+  } catch {
+    // 读不到就往下走注册表，不在这里失败：桌面目录拿不到不该让整个安装崩掉。
   }
 
   const read = typeof options.readRegistry === 'function' ? options.readRegistry : readRegistryDesktop;
@@ -1194,23 +1273,75 @@ export async function installPosixDesktopEntry(options = {}) {
     });
   if (built.error) return { ...base, error: built.error };
 
-  // A file the user owns is never overwritten: a same-named file that this
-  // installer did not write gets a free name next to it instead.
+  // 「存在」不等于「正确」。
+  //
+  // 机制来源：dsh-undo-savepoint v0.5.3 lib/core.mjs:1635（其 W59 修复）
+  //
+  // 它的实测结论（这里直接引用，不重复实测）：旧口径「.lnk 存在就跳过」让指向
+  // 旧安装位置的快捷方式一直没人发现——图标还在，点下去却是坏的。现在读回
+  // target 与当前安装位置比对：一致才跳过，不一致就重写。
+  //
+  // 本插件的适配（Linux/macOS 与 Windows 不同，不许照搬那套读 target 的做法）：
+  // Windows 的 `.lnk` 是二进制，要 `readWindowsShortcutTarget` 读回它指向哪；
+  // Linux 的 `.desktop` 和 macOS 的 `.command` 都是**纯文本**，直接读文件内容
+  // 比对即可。比对的是「这次该写出来的内容」：Linux 是 buildDesktopEntry 的
+  // 产物（Exec= 行里带着启动器绝对路径），macOS 是 buildCommandEntry 的产物
+  // （DSH_RESCUE_SERVER= 带着路径）。路径变了（插件换过安装位置）就是不一致，
+  // 必须重写。图标文件一个字节都不动。
   const existed = fs.existsSync(entryPath);
+  let existing = '';
+  let readable = true;
+  try {
+    existing = existed ? fs.readFileSync(entryPath, 'utf8') : '';
+  } catch {
+    // 读不回来（文件损坏 / 不是 UTF-8 文本）不是「跳过」的理由：重写它。
+    readable = false;
+  }
+  const sameText = (text) => String(text).replace(/\r\n/g, '\n').replace(/\s+$/, '');
+  const alreadyCorrect = existed && readable && sameText(existing) === sameText(built.content);
+  // 是我们自己写的吗？有标记行算；旧版本写的可能没有标记行，但只要还认得出
+  // 是救援入口（DSH_RESCUE_SERVER= / Exec= 指着 launch-rescue.sh），也算。
+  const ours = !readable
+    || isGeneratedFile(entryPath)
+    || existing.includes('DSH_RESCUE_SERVER')
+    || /^Exec=.*(launch-rescue\.sh|rescue-server\.mjs)/m.test(existing);
+
   let targetPath = entryPath;
   let renamedFrom = '';
   let refreshed = false;
-  if (existed && !isGeneratedFile(entryPath)) {
-    targetPath = findFreeDesktopEntryPath(desktop.dir, baseName, extension);
-    renamedFrom = entryPath;
-  } else if (existed) {
-    refreshed = true;
+  if (existed && !alreadyCorrect) {
+    if (ours) {
+      // 内容过期了（启动器换位置了）→ 就地重写同一个文件。
+      refreshed = true;
+    } else {
+      // 用户自己的同名文件绝不覆盖：换个空名字另建。
+      targetPath = findFreeDesktopEntryPath(desktop.dir, baseName, extension);
+      renamedFrom = entryPath;
+    }
   }
 
-  try {
-    fs.writeFileSync(targetPath, built.content, { encoding: 'utf8' });
-  } catch (error) {
-    return { ...base, error: `写不了 ${targetPath}（${errorText(error)}）` };
+  if (!alreadyCorrect) {
+    try {
+      fs.writeFileSync(targetPath, built.content, { encoding: 'utf8' });
+    } catch (error) {
+      if (targetPath !== entryPath) {
+        return { ...base, error: `写不了 ${targetPath}（${errorText(error)}）` };
+      }
+      // 就地重写也失败 → 才改名另建兜底（否则桌面上会越攒越多指向旧位置的图标）。
+      const free = findFreeDesktopEntryPath(desktop.dir, baseName, extension);
+      try {
+        fs.writeFileSync(free, built.content, { encoding: 'utf8' });
+      } catch (fallbackError) {
+        return {
+          ...base,
+          error: `写不了 ${entryPath}（${errorText(error)}）；`
+            + `改名另建 ${free} 也失败了（${errorText(fallbackError)}）`,
+        };
+      }
+      targetPath = free;
+      renamedFrom = entryPath;
+      refreshed = false;
+    }
   }
 
   // The executable bit. Without it, neither GNOME nor the Finder will run
@@ -1254,8 +1385,17 @@ export async function installPosixDesktopEntry(options = {}) {
     path: targetPath,
     created: !existed || renamedFrom !== '',
     refreshed,
+    // 已经存在，而且内容就是这次该写的内容 → 一个字节都没动（跟 Windows
+    // 那条分支同一个口径：skipped）。
+    alreadyCorrect,
+    skipped: alreadyCorrect,
+    // 内容过期 → 就地重写了同一个文件（不是改名另建）。
+    rewritten: refreshed,
     renamedFrom,
     executable,
+    warnings: readable
+      ? base.warnings
+      : [...base.warnings, '原来那个图标读不出内容（可能不是文本文件），已经重新写好了。'],
   };
 }
 
@@ -1758,17 +1898,67 @@ export async function installWslDesktopShortcut(options = {}) {
     };
   }
 
+  // 「存在」不等于「正确」。
+  //
+  // 机制来源：dsh-undo-savepoint v0.5.3 lib/core.mjs:1635（其 W59 修复）
+  //
+  // 它的实测结论（这里直接引用，不重复实测）：旧口径「文件存在就跳过」让指向
+  // 旧安装位置的入口一直没人发现——图标还在，点下去却是坏的。现在把文件读回来，
+  // 与「这次该写出来的内容」比对：一致才跳过，不一致（或读不出来）就重写。
+  //
+  // 本插件的适配（WSL 形态跟 Windows 那一套不一样，不许照搬）：
+  // - Windows 的 `.lnk` 是二进制，要 readWindowsShortcutTarget 读回它指向哪；
+  //   WSL 形态在 WINDOWS 桌面上放的是**纯文本** `.bat`（内容是 wsl.exe 调起
+  //   WSL 里的救援服务），所以比对的是 `.bat` 的**内容**。比对的对象是我们
+  //   自己的 `.bat`，不是别的插件的 launch-undo.bat。
+  // - 它用 `dsh-undo-savepoint.lnk` 命名；本插件沿用 `DSH救援` 命名规则。
+  // - 图标文件（findIconFile / findIconImage 那一族）一个字节都不动。
+  // - 路径不是纯 ASCII 时，真正的路径写在旁边的 sidecar `.txt` 里，`.bat` 只写
+  //   那个文件名：`.bat` 一个字没变、`.txt` 里的路径过期了，一样是坏的。所以
+  //   两边一起比、一起重写。
+  const existed = fs.existsSync(batPath);
+  let existing = '';
+  let readable = true;
+  try {
+    existing = existed ? fs.readFileSync(batPath, 'utf8') : '';
+  } catch {
+    // 读不回来（文件被占 / 不是文本）不是「跳过」的理由：重写它。
+    readable = false;
+  }
+  const sameText = (text) => String(text).replace(/\r\n/g, '\n').replace(/\s+$/, '');
+  const sidecarPaths = built.sidecars.map((sidecar) => path.join(desktop.dir, sidecar.name));
+  const sidecarsCorrect = built.sidecars.every((sidecar, index) => {
+    try {
+      return sameText(fs.readFileSync(sidecarPaths[index], 'utf8')) === sameText(sidecar.content);
+    } catch {
+      return false;
+    }
+  });
+  const alreadyCorrect = existed
+    && readable
+    && sameText(existing) === sameText(built.batContent)
+    && sidecarsCorrect;
+  // 是我们自己写的吗？标记行算；旧版本写的可能没有标记行，但只要还认得出是
+  // 这个 WSL 救援入口（wsl.exe + 我们自己那几个 WSL_ 变量），也算 ours ——
+  // 那种文件正是「过期」的那一种，要就地重写，不能在桌面上越攒越多指向旧位置
+  // 的图标。用户自己写的同名 .bat（认不出是我们的）永远不覆盖。
+  const ours = !readable
+    || existing.includes(GENERATED_MARKER)
+    || (existing.includes('wsl.exe') && /WSL_(PLUGIN_DIR|SERVER|NODE|PROFILE)=/.test(existing));
+
   // A file the user owns is never overwritten: a same-named file that this
   // installer did not write gets a free name next to it instead.
-  const existed = fs.existsSync(batPath);
   let targetPath = batPath;
   let renamedFrom = '';
   let refreshed = false;
-  if (existed && !isGeneratedFile(batPath)) {
-    targetPath = findFreeDesktopEntryPath(desktop.dir, baseName, '.bat');
-    renamedFrom = batPath;
-  } else if (existed) {
-    refreshed = true;
+  if (existed && !alreadyCorrect) {
+    if (ours) {
+      // 内容过期了（发行版换了 / 路径换了）→ 就地重写同一个文件。
+      refreshed = true;
+    } else {
+      targetPath = findFreeDesktopEntryPath(desktop.dir, baseName, '.bat');
+      renamedFrom = batPath;
+    }
   }
 
   // The one thing this whole scheme exists to prevent.
@@ -1776,13 +1966,34 @@ export async function installWslDesktopShortcut(options = {}) {
     return { ...base, error: '生成的 .bat 里有非 ASCII 字符，绝不能写进 .bat' };
   }
 
-  try {
-    fs.writeFileSync(targetPath, built.batContent, { encoding: 'utf8' });
-    for (const sidecar of built.sidecars) {
-      fs.writeFileSync(path.join(desktop.dir, sidecar.name), sidecar.content, { encoding: 'utf8' });
+  if (!alreadyCorrect) {
+    try {
+      fs.writeFileSync(targetPath, built.batContent, { encoding: 'utf8' });
+      for (const sidecar of built.sidecars) {
+        fs.writeFileSync(path.join(desktop.dir, sidecar.name), sidecar.content, { encoding: 'utf8' });
+      }
+    } catch (error) {
+      if (targetPath !== batPath) {
+        return { ...base, error: `写不了 ${targetPath}（${errorText(error)}）` };
+      }
+      // 就地重写也失败 → 才改名另建兜底（否则桌面上会越攒越多指向旧位置的图标）。
+      const free = findFreeDesktopEntryPath(desktop.dir, baseName, '.bat');
+      try {
+        fs.writeFileSync(free, built.batContent, { encoding: 'utf8' });
+        for (const sidecar of built.sidecars) {
+          fs.writeFileSync(path.join(desktop.dir, sidecar.name), sidecar.content, { encoding: 'utf8' });
+        }
+      } catch (fallbackError) {
+        return {
+          ...base,
+          error: `写不了 ${batPath}（${errorText(error)}）；`
+            + `改名另建 ${free} 也失败了（${errorText(fallbackError)}）`,
+        };
+      }
+      targetPath = free;
+      renamedFrom = batPath;
+      refreshed = false;
     }
-  } catch (error) {
-    return { ...base, error: `写不了 ${targetPath}（${errorText(error)}）` };
   }
 
   return {
@@ -1792,8 +2003,17 @@ export async function installWslDesktopShortcut(options = {}) {
     target: targetPath,
     created: !existed || renamedFrom !== '',
     refreshed,
+    // 已经存在，而且内容就是这次该写的内容 → 一个字节都没动（跟 Windows 和
+    // POSIX 那两条分支同一个口径：skipped）。
+    alreadyCorrect,
+    skipped: alreadyCorrect,
+    // 内容过期 → 就地重写了同一个文件（不是改名另建）。
+    rewritten: refreshed,
     renamedFrom,
     sidecarPaths: built.sidecars.map((sidecar) => path.join(desktop.dir, sidecar.name)),
+    warnings: readable
+      ? base.warnings
+      : [...base.warnings, '原来那个 .bat 读不出内容（可能不是文本文件），已经重新写好了。'],
   };
 }
 
@@ -1810,8 +2030,10 @@ export async function installWslDesktopShortcut(options = {}) {
  *   go and what it WOULD point at.
  * - A shortcut with the same name already exists and points at the same
  *   target: it is left alone (nothing is rewritten).
- * - A shortcut with the same name exists and points somewhere else: it is
- *   NOT overwritten; the new one is created next to it as `DSH救援 (2).lnk`.
+ * - A shortcut with the same name exists and points somewhere else, or
+ *   cannot be read at all: the SAME file is rewritten, so the desktop does
+ *   not collect one stale icon per install. Renaming it to `DSH救援 (2).lnk`
+ *   is only the fallback for when the rewrite itself fails.
  *
  * @param {{
  *   platform?: string, desktopDir?: string, target?: string, dryRun?: boolean,
@@ -1824,7 +2046,7 @@ export async function installWslDesktopShortcut(options = {}) {
  *   desktopDir?: string, desktopSource?: string, desktopReason?: string,
  *   desktopEncoding?: string|null, target?: string, icon?: string|null,
  *   dryRun?: boolean, skipped?: boolean, created?: boolean, renamedFrom?: string,
- *   existingTarget?: string,
+ *   existingTarget?: string, rewritten?: boolean, warnings?: string[],
  * }>}
  */
 export async function installRescueShortcut(options = {}) {
@@ -1933,23 +2155,72 @@ export async function installRescueShortcut(options = {}) {
   }
 
   if (fs.existsSync(shortcutPath)) {
+    // 「存在」不等于「正确」。
+    //
+    // 机制来源：dsh-undo-savepoint v0.5.3 lib/core.mjs:1635（其 W59 修复）
+    //
+    // 它的实测结论（这里直接引用，不重复实测）：旧口径「.lnk 存在就跳过」让指向
+    // 旧安装位置的快捷方式一直没人发现 —— 图标还在，点下去却是坏的。现在读回
+    // target 与当前安装位置比对：一致才跳过（用户自己改过的图标原样保留），
+    // 不一致或目标失效就重写。
+    //
+    // 本插件的适配（口径不一样，不许照搬）：
+    // - 它比对的是 `launch-undo.bat`；本插件比对的是自己的 `launch-rescue.bat`
+    //   （绑了 profile 时是那个包装脚本）。
+    // - 它用 `dsh-undo-savepoint.lnk` 命名；本插件沿用 `DSH救援.lnk` 命名规则。
+    // - 图标文件（findIconFile / findIconImage 那一族）一个字节都不动。
     let existing = '';
+    let readable = true;
+    let readError = '';
     try {
       existing = await shell.readTarget(shortcutPath);
     } catch (error) {
-      return { ...base, error: `读不了已有的快捷方式 ${shortcutPath}（${errorText(error)}）` };
+      // 读不回来（文件损坏 / 不是合法的 .lnk）不是「跳过」的理由：重写它。
+      readable = false;
+      readError = errorText(error);
     }
-    if (samePath(existing, target)) {
+    if (readable && samePath(existing, target)) {
+      // 已存在且正确：一个字节都不动。
       return { ...base, ok: true, path: shortcutPath, skipped: true, existingTarget: existing };
     }
-    const free = findFreeShortcutPath(desktop.dir, baseName);
-    await shell.create({
-      path: free,
-      target,
-      icon,
-      description: SHORTCUT_DESCRIPTION,
-    });
-    return { ...base, ok: true, path: free, renamedFrom: shortcutPath, existingTarget: existing };
+    // 不一致，或者读不回来 → 重写同一个文件。
+    // 改名另建（`DSH救援 (2).lnk`）只在重写也失败时兜底：否则桌面上会越攒越多
+    // 指向旧安装位置的图标，每一个都像还能用。
+    try {
+      await shell.create({
+        path: shortcutPath,
+        target,
+        icon,
+        description: SHORTCUT_DESCRIPTION,
+      });
+    } catch (error) {
+      const free = findFreeShortcutPath(desktop.dir, baseName);
+      try {
+        await shell.create({
+          path: free,
+          target,
+          icon,
+          description: SHORTCUT_DESCRIPTION,
+        });
+      } catch (fallbackError) {
+        return {
+          ...base,
+          error: `写不了快捷方式 ${shortcutPath}（${errorText(error)}）；`
+            + `改名另建 ${free} 也失败了（${errorText(fallbackError)}）`,
+        };
+      }
+      return { ...base, ok: true, path: free, renamedFrom: shortcutPath, existingTarget: existing };
+    }
+    return {
+      ...base,
+      ok: true,
+      path: shortcutPath,
+      rewritten: true,
+      existingTarget: existing,
+      ...(readable ? {} : {
+        warnings: [`原来那个快捷方式读不出指向哪个文件（${readError}），已经重新写好了。`],
+      }),
+    };
   }
 
   await shell.create({
@@ -2084,6 +2355,8 @@ export async function main(argv = process.argv.slice(2)) {
     console.log('桌面上已经有一个指向同一个目标的快捷方式，没有改动它。');
   } else if (result.renamedFrom) {
     console.log(`桌面上已有一个指向别处的同名快捷方式，没有覆盖它；新的建在：${result.path}`);
+  } else if (result.rewritten) {
+    console.log('桌面上已有一个同名但指向不对的快捷方式，已经把它改写成指向当前的位置。');
   } else if (result.refreshed) {
     console.log('已经更新了上一次建的那个图标。');
   } else if (result.created) {

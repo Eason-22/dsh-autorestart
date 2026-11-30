@@ -1,3 +1,65 @@
+## 1.1.0 — 2026-11-30
+
+中文 / English
+
+### 一、DSH 起不来时也能打开救援页
+
+新增一个独立的本地网页，**不启动 DSH 也能打开**：页面上看得到全部快照，哪一份被标为推荐回滚一眼能看出来，回滚也能一键点。
+
+- 这个网页只监听本机地址，外部访问不到。
+- 每次打开都带一个一次性令牌，用过就作废。
+
+### 二、每次启动都留一条「这次成功」的记录
+
+新增 `boot-state.json`：启动开始时先写一条「开始」，正常启动完成后写一条「成功」。下次启动时如果发现上一次只写了「开始」、没写「成功」，就**判定上一次是崩着退出的**。
+
+### 三、上次没起来，会自动回滚
+
+判定上一次崩溃后，插件**自动把 profile 配置回滚到最近一份快照的内容**。
+
+- 回滚前的坏配置另存一份，不会悄悄丢掉。
+
+### 四、任意一份历史快照都能回滚
+
+不再只认「最近一份」：**旧的快照格式也会被列出来**，可以选中任意一份回滚。
+
+### 五、桌面救援图标在三个平台上都能正确安装
+
+Windows `.lnk`、Linux `.desktop`、macOS `.command`、WSL `.bat` 四种桌面救援图标都能正确安装。
+
+- 图标已存在但指向旧位置时，**就地改写成新位置**（以前是视而不见，或者另建一个带 `(2)` 的新文件）；指向正确时一个字节都不动。
+- Windows 上桌面目录改成优先问系统（`GetFolderPath`），OneDrive 把桌面同步走的情况也能找到，读不到才回退读注册表；中文系统下按 GBK 解码，否则中文用户名、中文桌面路径会被当成「不存在」。
+
+## English
+
+### 1. The rescue page opens even when DSH cannot start
+
+A new standalone local web page opens **even when DSH itself cannot start**: every snapshot is listed there, the one recommended for rollback is marked, and the rollback itself is one click away.
+
+- The page listens on the local machine only, so nothing outside can reach it.
+- Every visit carries a one-time token, which is spent on first use.
+
+### 2. Every boot leaves a record of "this one succeeded"
+
+A new `boot-state.json` records "starting" when the boot begins and "succeeded" after a normal start completes. If the next start finds only "starting" and no "succeeded" for the previous run, the previous run is **judged to have crashed**.
+
+### 3. If the last boot never came up, it rolls back automatically
+
+Once that crash is detected, the plugin **automatically rolls the profile configuration back** to the content of the most recent snapshot.
+
+- The bad configuration from before the rollback is saved to a separate copy instead of being dropped silently.
+
+### 4. Any historical snapshot can be rolled back to
+
+It is no longer limited to the most recent snapshot: **older snapshot formats are listed too**, and any one of them can be rolled back to.
+
+### 5. The desktop rescue shortcut installs correctly on all three platforms
+
+All four desktop rescue shortcut flavours install correctly: Windows `.lnk`, Linux `.desktop`, macOS `.command` and WSL `.bat`.
+
+- When a shortcut already exists but still points at an old location, it is **rewritten in place** to the new one (it used to be ignored, or a second file with a `(2)` suffix was created); when it already points at the right location, not a single byte is touched.
+- On Windows the desktop folder is now asked of the system first (`GetFolderPath`), so a desktop redirected through OneDrive is found as well, and the registry is only consulted when the system cannot answer; on Chinese systems the value is decoded as GBK, otherwise Chinese user names and Chinese desktop paths would be treated as "not there".
+
 ## 1.0.2 — 2026-11-27
 
 中文 / English

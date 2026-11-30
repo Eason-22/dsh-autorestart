@@ -2,7 +2,7 @@
   "name": "dsh-autorestart",
   "version": "1.1.0",
   "type": "module",
-  "description": "DeepSeek Harness plugin: idle-aware restart with session resume — it also holds while a plugin update is queued or installing from the market — a snapshot of the configuration and plugins before every restart, an optional windowless restart that shows no console window, a clear-out of the stale login cookies behind \"Web authentication failed\", and a countdown shutdown; verified on the Windows desktop client and on hosted dsh web on WSL with systemd; implemented but not yet verified on hosted dsh web on Windows, on WSL without systemd, and on native Linux.",
+  "description": "DeepSeek Harness plugin: idle-aware restart with session resume — it also holds while a plugin update is queued or installing from the market — a snapshot of the configuration and plugins before every restart, an optional windowless restart, a clear-out of the stale login cookies behind \"Web authentication failed\", a countdown shutdown, and a rescue page that opens even when DSH itself will not start: list every snapshot and roll back any of them from outside DSH, with automatic rollback when the last boot never finished.",
   "license": "MIT",
   "keywords": [
     "dsh",

@@ -1,3 +1,45 @@
+中文 / English
+
+## 1.1.2 — 2026-12-03
+
+这一版只修重启流程里的三个问题，没有新功能。
+
+### 一、重启等待期间，不再提前把有目标的会话停掉
+
+以前只要重启在排队，插件就会立刻把「有目标的会话」缴械——重启可能还要等很久，这些会话看起来像被停住了，用户不知道发生了什么。
+
+现在改成：先等**所有没有目标的会话跑完**，再缴械有目标的会话；缴械只禁止开始下一轮，**正在跑的那一轮一定会跑完**（不打断、不丢进度）。重启完成后，目标自动归还。
+
+### 二、发起重启的会话，重启后一定能回来
+
+以前有个漏洞：发起重启的会话如果自己没有目标，它这一轮结束后记录就被清掉了，重启时插件根本看不见它——它能回来纯属宿主兜底，插件的记录里查不到。
+
+现在：重启等待期间，发起者的记录会一直留着；重启后由插件主动接回来，并留下恢复记录。
+
+### 三、用户手动「拿回」过的目标，只在本次重启周期内受保护
+
+用户把目标重新打开（拿回）之后，以前这个状态会一直生效，导致之后的新重启再也不会缴械它。现在只保护**当前这一次**重启；新的一次重启会重新判断。
+
+---
+
+This release fixes three problems in the restart flow; there are no new features.
+
+### 1. A session with a goal is no longer stopped ahead of time while a restart waits
+
+The plugin used to disarm goal-driven sessions the moment a restart was queued. A restart can wait for a long time, so those sessions looked stopped for no visible reason.
+
+Now the plugin waits until every session WITHOUT a goal has finished before disarming the ones with a goal. Disarming only prevents the NEXT round; the round that is running always finishes (no interruption, no lost progress). Goals are handed back automatically after the restart.
+
+### 2. The session that asked for the restart always comes back
+
+There was a hole: when the session that asked for the restart had no goal of its own, its record was deleted as soon as its turn ended, so the restart recovery never saw it — the session came back only because the host did it, and nothing in the plugin's records said so.
+
+Now the requester's record is kept for the whole wait, and the plugin itself brings the session back and notes the recovery.
+
+### 3. A goal the user took back is protected only for the current restart cycle
+
+After the user re-armed a goal, that state used to stick for ever, so later restarts never disarmed it. It is now protected only for the restart in progress; a new request makes its own decision.
+
 ## 1.1.1 — 2026-11-30
 
 这一版**只修上一版没做好的地方**，没有新功能。

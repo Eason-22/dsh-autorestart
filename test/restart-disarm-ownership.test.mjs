@@ -239,7 +239,7 @@ test('R3: a goal the user armed again is not taken away a second time', async (t
         disarmedAt: 1000,
         resumedAt: null,
         reason: 'restart-blocking',
-        cycle: 640,
+        cycle: 641,
         goalRevision: 5,
       },
     },

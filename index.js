@@ -492,7 +492,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.1.1'
+const PLUGIN_VERSION_FALLBACK = '1.1.2'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -5015,7 +5015,10 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
     if (!record || typeof record !== 'object') return false
     const goal = goalFor(sessionId)
     if (!goal || typeof goal !== 'object') return false
-    return isGoalTakenBackByUser(record, goal)
+    // A takeover belongs to the restart cycle that saw it (2026-12-03): the
+    // same record must not silence the disarms of the NEXT request.
+    const cycle = Number.isFinite(state.restart?.generation) ? state.restart.generation : null
+    return isGoalTakenBackByUser(record, goal, { cycle })
   }
 
   const disarmBlockingGoals = (busy) => {
@@ -5043,15 +5046,23 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
         .filter((sessionId) => sessionId !== ''),
     )
     if (requesterIds.size > 0) {
-      for (const entry of list) {
+      // ONLY A RUNNING REQUESTER HOLDS THE OTHER DISARMS (bug, 2026-12-03).
+      //
+      // A requester that is merely IDLE BETWEEN TWO ROUNDS does not hold the
+      // restart — the goal round driver has not started its next turn yet. The
+      // old loop treated every listed requester as running, and the goal list
+      // now also carries round-idle sessions, so a requester's own idle goal
+      // would have blocked the disarm of every other session for minutes.
+      const stillRunning = list.filter((entry) => {
         const sessionId = entry && entry.sessionId != null ? String(entry.sessionId) : ''
-        if (sessionId !== '' && requesterIds.has(sessionId)) {
-          log.info(
-            `the sessions that asked for the restart are still running: the goals of the other sessions are left alone`,
-            { requesters: [...requesterIds] },
-          )
-          return { disarmed: [], reported: [], skipped: 'requesters-still-running' }
-        }
+        return sessionId !== '' && requesterIds.has(sessionId)
+      })
+      if (stillRunning.length > 0) {
+        log.info(
+          `the sessions that asked for the restart are still running: the goals of the other sessions are left alone`,
+          { requesters: [...requesterIds] },
+        )
+        return { disarmed: [], reported: [], skipped: 'requesters-still-running' }
       }
     }
     // THE GOALS THE USER TOOK BACK (bug, 2026-11-12).
@@ -5089,12 +5100,19 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
       }
     }
     for (const sessionId of takenBack) {
+      // STAMP THE TAKEOVER ONCE, NOT ON EVERY POLL (bug, 2026-12-03). Refreshing
+      // it every three seconds made the interface say "just taken back" for
+      // ever and kept the fact alive past the restart it belonged to.
+      const record = disarmedGoalEntry(state, sessionId)
+      if (record && record.tookBackAt != null) continue
       const at = Date.now()
       // The goal is the user's again: the record says so (the interface shows
-      // the goal as resumed), and the takeover is remembered so the next poll
-      // does not take the goal away again.
+      // the goal as resumed), and the takeover is remembered — together with
+      // the cycle that saw it — so the next poll does not take the goal away
+      // again and the NEXT restart cycle owns its goals anew.
       stampResumedGoal(state, sessionId, { resumedAt: at })
-      markGoalTookBack(state, sessionId, { at })
+      const cycle = Number.isFinite(state.restart?.generation) ? state.restart.generation : null
+      markGoalTookBack(state, sessionId, { at, cycle })
       log.info(`session ${sessionId} armed its goal again (the user restored it): the goal is not taken away a second time; the restart waits for it`)
     }
     if (takenBack.length > 0) persist()
@@ -5844,7 +5862,9 @@ const titleOfSummary = (item) => {
       if (!entry) continue
       entry.pendingResume = false
       entry.interrupted = false
-      markIdle(state, sessionId, { now: Date.now() })
+      // releaseRequester: the request is being withdrawn — keepRequester would
+      // put the session straight back into the recovery it is being released from.
+      markIdle(state, sessionId, { now: Date.now(), releaseRequester: true })
     }
   }
 
@@ -7699,7 +7719,7 @@ const titleOfSummary = (item) => {
     // Last chance to park a goal-driven session: without it the detached
     // helper would refuse to kill the process and the restart would wait.
     try {
-      disarmBlockingGoals(busyAgents())
+      disarmBlockingGoals(mergeDisarmList(busyAgents()))
     } catch (error) {
       log.warn('could not disarm the goals of the blocking sessions:', String(error))
     }
@@ -8609,6 +8629,53 @@ const titleOfSummary = (item) => {
     )
   }
 
+  /**
+   * THE DISARM LIST IS NOT ONLY THE RUNNING SESSIONS (bug, 2026-12-03).
+   *
+   * A goal-driven session is IDLE between two rounds — and that is exactly
+   * when its round driver starts the next one. `busyAgents()` only reports a
+   * running turn or an unclaimed queue, so the goal session was never in the
+   * list: the disarm was never even attempted, the next round started, the
+   * quiet window was reset, and the restart waited for hours. `goalBusySessions`
+   * exists for exactly this case (it reads the live goal and keeps only an
+   * armed goal with rounds left); it was only wired to the power-off path.
+   */
+  const mergeDisarmList = (busy) => {
+    const list = Array.isArray(busy) ? [...busy] : []
+    const seen = new Set()
+    for (const entry of list) {
+      if (entry && entry.sessionId != null) seen.add(String(entry.sessionId))
+    }
+    for (const entry of goalBusySessions()) {
+      const sessionId = entry && entry.sessionId != null ? String(entry.sessionId) : ''
+      if (sessionId === '' || seen.has(sessionId)) continue
+      seen.add(sessionId)
+      list.push({ sessionId, reason: 'goal-active' })
+    }
+    return list
+  }
+
+  /**
+   * A RESTART THAT WAITS FOR AN ARMED GOAL WITHOUT TAKING IT AWAY IS A SILENT
+   * DEADLOCK (bug, 2026-12-03). Say it once a minute instead of leaving the
+   * user with "nothing happens".
+   */
+  let lastUndisarmedWarnAt = 0
+  const warnAboutUndisarmedGoals = (outcome, now) => {
+    if (!state.restart) return
+    const waitedMs = Number.isFinite(state.restart.requestedAt) ? now - state.restart.requestedAt : 0
+    if (waitedMs < 60000) return
+    if (outcome && Array.isArray(outcome.disarmed) && outcome.disarmed.length > 0) return
+    if (now - lastUndisarmedWarnAt < 60000) return
+    const armed = goalBusySessions().map((entry) => entry.sessionId)
+    if (armed.length === 0) return
+    lastUndisarmedWarnAt = now
+    log.warn(
+      `the restart has been waiting ${Math.round(waitedMs / 1000)}s and ${armed.length} goal-driven session(s) still hold an armed goal; no disarm has happened (${outcome && outcome.skipped ? outcome.skipped : 'no-disarm-recorded'})`,
+      { sessions: armed },
+    )
+  }
+
   /** One decision tick while a restart is pending. */
   const tick = () => {
     if (disposed) return
@@ -8641,13 +8708,23 @@ const titleOfSummary = (item) => {
     //
     // The outcome is returned with the tick, so a caller can see that the goals
     // were LEFT ALONE (the requesters were still running) instead of guessing.
+    // 有目标的会话要等「所有没有目标的会话都停止」之后才缴械（用户口径，
+    // 2026-12-03）。提前缴械会让这些会话在重启还没开始时就被停掉，看起来
+    // 像「被搞坏了」；等无目标会话都停了再缴械，只拿走续跑权限，不打断
+    // 正在跑的那一轮。
+    const runningWithoutGoal = busy.filter((entry) => {
+      const sessionId = entry && entry.sessionId != null ? String(entry.sessionId) : ''
+      return sessionId !== '' && !goalFor(sessionId)
+    })
+    const disarmList = runningWithoutGoal.length > 0 ? runningWithoutGoal : mergeDisarmList(busy)
     let disarmOutcome = { disarmed: [], reported: [] }
-    if (busy.length > 0) {
+    if (disarmList.length > 0) {
       try {
-        disarmOutcome = disarmBlockingGoals(busy)
+        disarmOutcome = disarmBlockingGoals(disarmList)
       } catch (error) {
         log.warn('could not disarm the goals of the blocking sessions:', String(error))
       }
+      warnAboutUndisarmedGoals(disarmOutcome, now)
     }
     const decision = restartDecision(state, {
       anyAgentRunning: busy.length > 0,

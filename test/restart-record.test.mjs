@@ -536,7 +536,7 @@ test('the plugin does not offer its own supervisor while an external one is in c
   const payload = JSON.parse(res.body)
   assert.ok(payload.supervisor, 'the supervisor status is reported')
   assert.ok(
-    ['unknown', 'external', 'installed', 'off'].includes(payload.supervisor.mode),
+    ['unknown', 'external', 'installed', 'off', 'app'].includes(payload.supervisor.mode),
     'the mode is one of the known ones',
   )
   assert.notEqual(payload.supervisor.selfReplay, 'allowed', 'an unidentified host is never a free replay')

@@ -413,7 +413,7 @@ test('the state route reports the upper bound of a queued message', (t) => {
   assert.equal(stateOf(routes).queuedGraceMs, 45000)
 })
 
-test('after the hard deadline the restart waits visibly and keeps the request', (t) => {
+test('after the hard deadline the restart waits visibly and keeps the request', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, timers, said } = createContext({ agents: [runningAgent('sess-hold')] })
   const file = tempStateFile('long-wait')
@@ -429,10 +429,11 @@ test('after the hard deadline the restart waits visibly and keeps the request', 
     queuedGraceMs: 60000,
   })
 
-  // The user asks for a restart.
-  const restart = tools.find((tool) => tool.name === 'continuum_restart')
-  assert.ok(restart, 'the continuum_restart tool must be registered')
-  restart.execute({ reason: 'install the plugin update' }, { agent: { id: 'sess-hold', status: 'running' } })
+  // The user asks for a restart - through `continuum_apply` with
+  // `mode: "restart"`, the only door the model has for it since 2026-12-06.
+  const applyTool = tools.find((tool) => tool.name === 'continuum_apply')
+  assert.ok(applyTool, 'the continuum_apply tool must be registered')
+  await applyTool.execute({ mode: 'restart', note: 'install the plugin update' }, { agent: { id: 'sess-hold', status: 'running' } })
 
   // The hard deadline is over: the tick reports a long wait.
   clock.value += 5000

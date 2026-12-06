@@ -113,9 +113,11 @@ async function bootPlugin(label, agents) {
     // where the "mark everybody" write is correct and must keep working.
     forceRestartWhenBusy: true,
   })
-  const tool = harness.tools.find((entry) => entry.name === 'continuum_restart')
-  assert.ok(tool, 'the restart tool is registered')
-  const restart = (args, callerId) => tool.execute(args, { agent: { id: callerId } })
+  // THE RESTART IS ASKED FOR THROUGH `continuum_apply` NOW (2026-12-06): the
+  // model asks for a restart through one door (`mode: "restart"`).
+  const tool = harness.tools.find((entry) => entry.name === 'continuum_apply')
+  assert.ok(tool, 'the continuum_apply tool is registered')
+  const restart = (args, callerId) => tool.execute({ mode: 'restart', note: args.reason }, { agent: { id: callerId } })
   return { setup, tools: harness.tools, tool, restart, harness, restore: harness.restore }
 }
 
@@ -193,7 +195,7 @@ test('an interrupted conversation is NOT a waiter, and is NOT resumed (2026-11-2
 
   let body
   try {
-    const result = await restart({ reason: 'interrupt everybody', resume: true }, 'sess-caller')
+    const result = await restart({ reason: 'interrupt everybody' }, 'sess-caller')
     assert.ok(result, 'the tool answered')
     body = await readReportedState(harness.routes)
   } finally {

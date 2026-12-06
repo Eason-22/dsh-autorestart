@@ -108,10 +108,12 @@ function mount(label, options = {}) {
   const { dir, file } = tempStateFile(label)
   const fake = createFakeContext()
   apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true, ...options })
-  const restart = fake.tools.find((tool) => tool.name === 'continuum_restart')
+  // THE RESTART IS ASKED FOR THROUGH `continuum_apply` NOW (2026-12-06).
+  const applyTool = fake.tools.find((tool) => tool.name === 'continuum_apply')
   const cancel = fake.tools.find((tool) => tool.name === 'continuum_cancel_restart')
-  assert.ok(restart, 'the continuum_restart tool must be registered')
+  assert.ok(applyTool, 'the continuum_apply tool must be registered')
   assert.ok(cancel, 'the continuum_cancel_restart tool must be registered')
+  const restart = (reason, exec) => applyTool.execute({ mode: 'restart', note: reason }, exec)
   return { dir, file, fake, restart, cancel }
 }
 
@@ -210,15 +212,20 @@ test('the summary tells queued from deferred from cancelled', () => {
 // 2. A REQUEST THAT IS POSTPONED IS NOT DROPPED
 // ---------------------------------------------------------------------------
 
-test('a parked restart request is queued, not "done" — and the record says so', () => {
+test('a parked restart request is queued, not "done" — and the record says so', async () => {
   const { dir, file, restart } = mount('queued');
 
-  const answer = restart.execute({ reason: 'reload the plugin' }, { agent: { id: 'sess-a', status: 'running' } });
+  const answer = await restart('reload the plugin', { agent: { id: 'sess-a', status: 'running' } });
 
-  assert.equal(answer.accepted, true);
-  assert.equal(answer.restartRequest.state, 'queued', 'accepted means QUEUED, not restarted');
-  assert.equal(answer.restartRequest.pending, true);
-  assert.equal(answer.restartRequest.deadlineCutsTheRequest, undefined, 'no deadline field is exposed at all');
+  // THE ANSWER OF `continuum_apply` IS NOT THE ANSWER OF THE RESTART TOOL: it
+  // carries the router's six keys, and the request record is read from the
+  // runtime (the same way `continuum_status` reports it).
+  assert.equal(answer.action, 'restart-queued', 'the restart was queued');
+  const runtime = createRuntime(createFakeContext().ctx, normalizeConfig({ stateFile: file }))
+  const request = runtime.restartRequestInfo()
+  assert.equal(request.state, 'queued', 'queued means QUEUED, not restarted');
+  assert.equal(request.pending, true);
+  assert.equal(request.deadlineCutsTheRequest, undefined, 'no deadline field is exposed at all');
 
   const state = readState(file);
   assert.ok(state.restart, 'the request is in the checkpoint');
@@ -268,9 +275,9 @@ test('a postponed request stays alive and its record says "deferred" with the re
 // 3. EVERY CANCEL LEAVES A REASON
 // ---------------------------------------------------------------------------
 
-test('cancelling for everyone leaves a record with reason, who and when', () => {
+test('cancelling for everyone leaves a record with reason, who and when', async () => {
   const { dir, file, restart, cancel } = mount('cancel-all');
-  restart.execute({ reason: 'reload' }, { agent: { id: 'sess-a', status: 'running' } });
+  await restart('reload', { agent: { id: 'sess-a', status: 'running' } });
 
   const answer = cancel.execute({ scope: 'all', reason: 'nobody restarts any more' });
 
@@ -287,9 +294,9 @@ test('cancelling for everyone leaves a record with reason, who and when', () => 
   assert.ok(Number.isFinite(record.at) && Number.isFinite(record.requestedAt), 'both moments are in the record');
 });
 
-test('withdrawing my own last request leaves a record too', () => {
+test('withdrawing my own last request leaves a record too', async () => {
   const { dir, file, restart, cancel } = mount('cancel-mine');
-  restart.execute({ reason: 'reload' }, { agent: { id: 'sess-a', status: 'running' } });
+  await restart('reload', { agent: { id: 'sess-a', status: 'running' } });
 
   const answer = cancel.execute({ reason: 'changed my mind' }, { agent: { id: 'sess-a', status: 'running' } });
   assert.equal(answer.cancelled, true);
@@ -362,9 +369,9 @@ test('a boot SETTLES a request the earlier instance had already started — with
   assert.match(String(record.reason), /consumed-by-boot/);
 });
 
-test('the record survives a reload: a withdrawal is readable by the next instance', () => {
+test('the record survives a reload: a withdrawal is readable by the next instance', async () => {
   const { dir, file, restart, cancel } = mount('reload');
-  restart.execute({ reason: 'reload' }, { agent: { id: 'sess-a', status: 'running' } });
+  await restart('reload', { agent: { id: 'sess-a', status: 'running' } });
   cancel.execute({ scope: 'all', reason: 'stopped by hand' });
 
   // A fresh runtime on the same state directory (that is what a reload is).

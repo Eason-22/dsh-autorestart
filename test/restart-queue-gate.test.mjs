@@ -146,9 +146,11 @@ function tick(timers) {
 
 /** Queue a restart through the REAL tool - which also arms the poller. */
 async function queueRestart(tools) {
-  const tool = tools.get('continuum_restart')
-  assert.ok(tool, 'the continuum_restart tool must be registered')
-  await tool.execute({ reason: 'test' }, { agent: null })
+  // `continuum_apply` with `mode: "restart"` is the door the model has for a
+  // restart since 2026-12-06; `continuum_restart` is not a tool any more.
+  const tool = tools.get('continuum_apply')
+  assert.ok(tool, 'the continuum_apply tool must be registered')
+  await tool.execute({ mode: 'restart', note: 'test' }, { agent: null })
 }
 
 /* ------------------------------------------------------------------ *

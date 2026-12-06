@@ -236,14 +236,14 @@ function runningAgent(id) {
   return { id, status: 'running', session: { id }, inbox: { nextTurn: [], nextStep: [] } }
 }
 
-/** Ask for a restart, exactly like the `continuum_restart` tool does. */
-function requestRestart(tools) {
-  const tool = tools.find((entry) => entry.name === 'continuum_restart')
-  assert.ok(tool, 'the continuum_restart tool must be registered')
-  tool.execute({ reason: 'install the plugin update' }, { agent: { id: 'sess-x', status: 'running' } })
+/** Ask for a restart, exactly like the model does: `continuum_apply`, mode=restart. */
+function requestRestart(availableTools) {
+  const tool = availableTools.find((entry) => entry.name === 'continuum_apply')
+  assert.ok(tool, 'the continuum_apply tool must be registered')
+  return tool.execute({ mode: 'restart', note: 'install the plugin update' }, { agent: { id: 'sess-x', status: 'running' } })
 }
 
-test('routine session events every two seconds do not keep the restart waiting', (t) => {
+test('routine session events every two seconds do not keep the restart waiting', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
   apply(ctx, {
@@ -254,7 +254,7 @@ test('routine session events every two seconds do not keep the restart waiting',
     restartGraceMs: 10000,
     queuedGraceMs: 60000,
   })
-  requestRestart(tools)
+  await requestRestart(tools)
 
   // The interface polls and synchronises: a routine session event every two
   // seconds, forever. Before the fix each of them reset the quiet window, so
@@ -274,7 +274,7 @@ test('routine session events every two seconds do not keep the restart waiting',
   assert.equal(allowed.reason, 'quiet')
 })
 
-test('the grace window of ten seconds still holds the restart back', (t) => {
+test('the grace window of ten seconds still holds the restart back', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
   apply(ctx, {
@@ -285,7 +285,7 @@ test('the grace window of ten seconds still holds the restart back', (t) => {
     restartGraceMs: 10000,
     queuedGraceMs: 60000,
   })
-  requestRestart(tools)
+  await requestRestart(tools)
 
   // Eight seconds of quiet: not enough for a grace of ten seconds.
   clock.value += 8000
@@ -303,7 +303,7 @@ test('the grace window of ten seconds still holds the restart back', (t) => {
   assert.equal(late.gate.reason, 'quiet')
 })
 
-test('without a grace the window is the settle window alone', (t) => {
+test('without a grace the window is the settle window alone', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
   apply(ctx, {
@@ -314,7 +314,7 @@ test('without a grace the window is the settle window alone', (t) => {
     restartGraceMs: 0,
     queuedGraceMs: 60000,
   })
-  requestRestart(tools)
+  await requestRestart(tools)
 
   clock.value += 1000
   fire('session/event', { event: { type: 'session/title' } })
@@ -328,7 +328,7 @@ test('without a grace the window is the settle window alone', (t) => {
   assert.equal(late.gate.reason, 'quiet')
 })
 
-test('a session event that says work happened DOES reset the window', (t) => {
+test('a session event that says work happened DOES reset the window', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
   apply(ctx, {
@@ -339,7 +339,7 @@ test('a session event that says work happened DOES reset the window', (t) => {
     restartGraceMs: 0,
     queuedGraceMs: 60000,
   })
-  requestRestart(tools)
+  await requestRestart(tools)
 
   clock.value += 5000
   const before = gateVerdictOf(routes)
@@ -353,7 +353,7 @@ test('a session event that says work happened DOES reset the window', (t) => {
   assert.ok(after.quietForMs < 1000, `the window must start over: ${after.quietForMs}`)
 })
 
-test('a conversation that is really running blocks the restart for ever', (t) => {
+test('a conversation that is really running blocks the restart for ever', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const agent = runningAgent('sess-busy')
   const { ctx, routes, tools, fire } = createContext({ agents: [agent] })
@@ -365,7 +365,7 @@ test('a conversation that is really running blocks the restart for ever', (t) =>
     restartGraceMs: 10000,
     queuedGraceMs: 60000,
   })
-  requestRestart(tools)
+  await requestRestart(tools)
 
   // Every two seconds the agent reports that it is running.
   for (let round = 1; round <= 20; round += 1) {
@@ -380,7 +380,7 @@ test('a conversation that is really running blocks the restart for ever', (t) =>
   }
 })
 
-test('the gate and the state route agree, and the reason explains an empty blocker list', (t) => {
+test('the gate and the state route agree, and the reason explains an empty blocker list', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
   apply(ctx, {
@@ -391,7 +391,7 @@ test('the gate and the state route agree, and the reason explains an empty block
     restartGraceMs: 10000,
     queuedGraceMs: 60000,
   })
-  requestRestart(tools)
+  await requestRestart(tools)
 
   // A window that is not full yet: no blocker, but the restart is not allowed.
   clock.value += 1000
@@ -413,7 +413,7 @@ test('the gate and the state route agree, and the reason explains an empty block
   assert.equal(stateLater.reason, 'quiet')
 })
 
-test('the pending restart says in the log why the gate says no', (t) => {
+test('the pending restart says in the log why the gate says no', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, timers, tools, logs, fire } = createContext()
   apply(ctx, {
@@ -425,7 +425,7 @@ test('the pending restart says in the log why the gate says no', (t) => {
     queuedGraceMs: 60000,
     deferPollMs: 250,
   })
-  requestRestart(tools)
+  await requestRestart(tools)
 
   clock.value += 3000
   fire('session/event', { event: { type: 'session/title' } })

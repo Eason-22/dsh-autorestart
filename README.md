@@ -35,7 +35,7 @@ There is also a **countdown shutdown**: a moon button at the bottom of the sideb
 
 | Tool | What it does |
 |---|---|
-| `continuum_restart` | Queue a graceful restart (waits for every conversation to be idle) |
+| `continuum_apply` | Make a change on disk take effect: the host reloads the changed plugins, and queues a graceful restart (waits for every conversation to be idle) when one is really needed. Ask for a restart on its own with `mode: "restart"` |
 | `continuum_status` | Phase, generation, queued requests, which sessions are blocking |
 | `continuum_cancel_restart` | Withdraw a queued request (`scope: "mine"` or `"all"`) |
 | `continuum_park_goal` | Disarm a goal so a queued restart can proceed |
@@ -81,7 +81,7 @@ The settings page writes these; the defaults are the ones in the code.
 | `continuationText` | `''` | Override the continuation prompt text |
 | `stateFile` | `''` | Path of the checkpoint file. Empty = `<DSH_HOME>/storages/dsh-autorestart/state.json` |
 | `autoReloadPage` | `true` | Reload the web page after a restart |
-| `blockManualRestart` | `true` | Refuse an agent that tries to kill or relaunch DSH by hand, and point it at `continuum_restart` instead |
+| `blockManualRestart` | `true` | Refuse an agent that tries to kill or relaunch DSH by hand, and point it at `continuum_apply` (with `mode: "restart"`) instead |
 | `healthPath` | `/__dsh_autorestart/health` | Health check route: the boot id, the pid, the phase and the self-check flags |
 | `enabled` | `true` | Turns the whole plugin off |
 | `watchEnabled` | `true` | The **plugin watch**: after the host settles, compare what the loaded plugins provide with the previous reading and report what is no longer there. A report, not an automatic repair |

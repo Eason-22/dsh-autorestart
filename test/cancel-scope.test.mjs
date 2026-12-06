@@ -103,17 +103,20 @@ function mount(label) {
   const { file } = tempStateFile(label)
   const fake = createFakeContext()
   apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true })
-  const restart = fake.tools.find((tool) => tool.name === 'continuum_restart')
+  // THE RESTART IS ASKED FOR THROUGH `continuum_apply` NOW (2026-12-06):
+  // `continuum_restart` is not a model-facing tool any more - one door, not two.
+  const applyTool = fake.tools.find((tool) => tool.name === 'continuum_apply')
   const cancel = fake.tools.find((tool) => tool.name === 'continuum_cancel_restart')
-  assert.ok(restart, 'the continuum_restart tool must be registered')
+  assert.ok(applyTool, 'the continuum_apply tool must be registered')
   assert.ok(cancel, 'the continuum_cancel_restart tool must be registered')
+  const restart = (reason, exec) => applyTool.execute({ mode: 'restart', note: reason }, exec)
   return { file, fake, restart, cancel }
 }
 
-test('withdrawing my own request leaves the request of the other session alone', () => {
+test('withdrawing my own request leaves the request of the other session alone', async () => {
   const { file, restart, cancel } = mount('mine-two')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
-  restart.execute({ reason: 'b' }, { agent: { id: 'sess-b', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
+  await restart('b', { agent: { id: 'sess-b', status: 'running' } })
   const before = readState(file)
   assert.deepEqual(before.restart.requesters.map((item) => item.sessionId), ['sess-b', 'sess-a'])
 
@@ -137,9 +140,9 @@ test('withdrawing my own request leaves the request of the other session alone',
   assert.equal(after.sessions['sess-b'].pendingResume, true, 'the other session still waits for the restart')
 })
 
-test('withdrawing my own request cancels the restart when I was the last one', () => {
+test('withdrawing my own request cancels the restart when I was the last one', async () => {
   const { file, restart, cancel } = mount('mine-last')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
 
   const result = cancel.execute({ reason: 'changed my mind' }, { agent: { id: 'sess-a', status: 'running' } })
 
@@ -152,10 +155,10 @@ test('withdrawing my own request cancels the restart when I was the last one', (
   assert.equal(after.sessions['sess-a'], undefined, 'the waiter is released')
 })
 
-test('the default scope is "mine", not "all"', () => {
+test('the default scope is "mine", not "all"', async () => {
   const { file, restart, cancel } = mount('default-scope')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
-  restart.execute({ reason: 'b' }, { agent: { id: 'sess-b', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
+  await restart('b', { agent: { id: 'sess-b', status: 'running' } })
 
   // No scope at all: only my own request goes.
   const result = cancel.execute({ reason: 'changed my mind' }, { agent: { id: 'sess-a', status: 'running' } })
@@ -167,10 +170,10 @@ test('the default scope is "mine", not "all"', () => {
   assert.deepEqual(after.restart.requesters.map((item) => item.sessionId), ['sess-b'])
 })
 
-test('scope "all" cancels the request for EVERYONE', () => {
+test('scope "all" cancels the request for EVERYONE', async () => {
   const { file, restart, cancel } = mount('scope-all')
   for (const id of ['sess-a', 'sess-b', 'sess-c']) {
-    restart.execute({ reason: 'reload' }, { agent: { id, status: 'running' } })
+    await restart('reload', { agent: { id, status: 'running' } })
   }
   const before = readState(file)
   assert.equal(before.restart.requesters.length, 3)
@@ -189,9 +192,9 @@ test('scope "all" cancels the request for EVERYONE', () => {
   }
 })
 
-test('a session that did not request the restart can NOT cancel it', () => {
+test('a session that did not request the restart can NOT cancel it', async () => {
   const { file, restart, cancel } = mount('not-a-requester')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
   const before = readState(file)
 
   const result = cancel.execute({ reason: 'not mine' }, { agent: { id: 'sess-z', status: 'running' } })
@@ -204,10 +207,10 @@ test('a session that did not request the restart can NOT cancel it', () => {
   assert.equal(after.sessions['sess-a'].pendingResume, true, 'the requester still waits')
 })
 
-test('a call without a known calling session is refused, never a silent "cancel all"', () => {
+test('a call without a known calling session is refused, never a silent "cancel all"', async () => {
   const { file, restart, cancel } = mount('no-session')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
-  restart.execute({ reason: 'b' }, { agent: { id: 'sess-b', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
+  await restart('b', { agent: { id: 'sess-b', status: 'running' } })
   const before = readState(file)
 
   const result = cancel.execute({ reason: 'who am I?' })

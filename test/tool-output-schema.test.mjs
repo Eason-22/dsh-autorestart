@@ -270,18 +270,6 @@ function stubRuntime() {
  */
 const REAL_RUNTIME_SCENARIOS = [
   {
-    label: 'continuum_restart',
-    steps: [
-      // THE REGRESSION: this answer carries `restartRequest`, and until the
-      // schema learned about it the whole call was refused as invalid output.
-      { args: { reason: 'the strict-schema test' }, exec: { agent: { id: 'session-strict-schema' } } },
-      // The same call without a calling session: `willResume` is false then.
-      { args: { reason: 'no session asked', resume: false } },
-      // The request record, as `continuum_status` reports it afterwards.
-      { tool: 'continuum_status', args: {} },
-    ],
-  },
-  {
     label: 'continuum_status',
     steps: [
       { args: {} },
@@ -339,6 +327,21 @@ const REAL_RUNTIME_SCENARIOS = [
       // No `confirmed`: the answer is a refusal, and it must stay a valid one.
       { args: { action: 'install' } },
       { args: { action: 'uninstall' } },
+    ],
+  },
+  {
+    // THE APPLY ROUTER. The fixture's `ctx.get` only knows `webServer`, so
+    // `ctx.get('hmr')` is undefined: the tool takes the "this host has no hot
+    // reload" branch and queues a restart. The answer must fit the schema
+    // there too - that branch is the one a caller reaches first on a host
+    // without hot reload.
+    label: 'continuum_apply',
+    steps: [
+      { args: { changes: ['config'] } },
+      // With a note, and with nothing at all: the answer shape must not
+      // depend on what the model reported.
+      { args: { changes: ['host-code'], note: 'the strict-schema test' } },
+      { args: {} },
     ],
   },
 ]
@@ -425,21 +428,3 @@ test('no tool weakens its output schema to survive', async () => {
   }
 })
 
-test('continuum_restart declares restartRequest, and the declaration allows null', async (t) => {
-  const host = hostFixture(t, 'restart-request')
-  const tool = host.byName.get('continuum_restart')
-  const schema = tool.output.schema
-  assert.ok(Object.hasOwn(schema.properties, 'restartRequest'), 'continuum_restart declares restartRequest')
-
-  const declared = schema.properties.restartRequest
-  const accepts = (value) => violationsOf(declared, value, 'value.restartRequest').length === 0
-  assert.equal(accepts({ state: 'queued', pending: true }), true, 'an object passes (the normal answer)')
-  assert.equal(accepts(null), true, 'null passes (no request record at all)')
-  assert.equal(accepts('queued'), false, 'a bare string does not pass')
-
-  // And the answer really carries it — that is what the schema now covers.
-  const answer = await tool.execute({ reason: 'the strict-schema test' }, { agent: { id: 'session-strict-schema' } })
-  assert.ok(isPlainObject(answer.restartRequest), 'the answer carries the request record')
-  assert.equal(typeof answer.restartRequest.state, 'string', 'the record says in which state the request is')
-  assertAnswerFits(tool, answer, 'continuum_restart (the regression)')
-})

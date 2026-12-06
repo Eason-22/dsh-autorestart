@@ -148,18 +148,18 @@ function applyPlugin(ctx, file, overrides = {}) {
   return { powerOffs }
 }
 
-/** Ask for a restart, exactly like the `continuum_restart` tool does. */
-function requestRestart(tools) {
-  const tool = tools.find((entry) => entry.name === 'continuum_restart')
-  assert.ok(tool, 'the continuum_restart tool must be registered')
-  tool.execute({})
+/** Ask for a restart, exactly like the model does: `continuum_apply`, mode=restart. */
+function requestRestart(availableTools) {
+  const tool = availableTools.find((entry) => entry.name === 'continuum_apply')
+  assert.ok(tool, 'the continuum_apply tool must be registered')
+  return tool.execute({ mode: 'restart' })
 }
 
 test('a pending restart keeps the shutdown from counting down', async () => {
   const file = tempStateFile('pending')
   const { ctx, routes, tools } = createContext()
   applyPlugin(ctx, file)
-  requestRestart(tools)
+  await requestRestart(tools)
 
   const armed = await callSleep(routes, 'POST', { action: 'arm' })
   assert.equal(armed.armed, true, 'the shutdown is armed')
@@ -184,7 +184,7 @@ test('the shutdown intent is written to the checkpoint and survives the restart'
   const file = tempStateFile('intent')
   const { ctx, routes, tools } = createContext()
   applyPlugin(ctx, file)
-  requestRestart(tools)
+  await requestRestart(tools)
 
   await callSleep(routes, 'POST', { action: 'arm' })
   const recorded = readState(file)
@@ -209,7 +209,7 @@ test('once the restart is done the shutdown counts down', async () => {
   const file = tempStateFile('countdown')
   const { ctx, routes, timers, tools } = createContext()
   applyPlugin(ctx, file)
-  requestRestart(tools)
+  await requestRestart(tools)
 
   await callSleep(routes, 'POST', { action: 'arm' })
   assert.equal((await callSleep(routes, 'GET')).phase, 'waiting')

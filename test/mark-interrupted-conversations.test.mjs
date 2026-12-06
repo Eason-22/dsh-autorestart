@@ -125,7 +125,7 @@ const subagent = (sessionId, parentId) =>
 async function bootPlugin(label, agents) {
   const setup = tempStateFile(label)
   const harness = createContext({ agents, stateFile: setup.file, ...setup })
-  apply(harness.ctx, {
+  const runtime = apply(harness.ctx, {
     stateFile: setup.file,
     backupDir: setup.backups,
     restartCommand: 'restart-the-host',
@@ -134,13 +134,23 @@ async function bootPlugin(label, agents) {
     // them, which is exactly when the "mark everybody" write matters.
     forceRestartWhenBusy: true,
   })
-  const tool = harness.tools.find((entry) => entry.name === 'continuum_restart')
-  assert.ok(tool, 'the restart tool is registered')
+  // THE RESTART IS ASKED FOR THROUGH `continuum_apply` NOW (2026-12-06): the
+  // model asks for a restart through one door (`mode: "restart"`), because
+  // `continuum_restart` is not a model-facing tool any more.
+  const tool = harness.tools.find((entry) => entry.name === 'continuum_apply')
+  assert.ok(tool, 'the continuum_apply tool is registered')
   // The caller's identity reaches the handler through `exec.agent`, not through
   // the arguments — this mirrors the host. `restart(...)` takes the session id
   // separately so a test cannot accidentally omit it.
-  const restart = (args, callerId) => tool.execute(args, { agent: { id: callerId } })
-  return { setup, tools: harness.tools, tool, restart, restore: harness.restore, harness }
+  const restart = (args, callerId) => tool.execute({ mode: 'restart', note: args.reason }, { agent: { id: callerId } })
+  // THE HANDLER BEHIND THAT DOOR (2026-12-06): the model door always takes
+  // the default path, but the handler itself still accepts `resume:false` and
+  // `defer_seconds` - and a capability nobody can reach is a capability nobody
+  // can keep alive. The runtime hands it back for exactly this reason.
+  const internal = runtime.internalRestartTool
+  assert.ok(internal, 'the internal restart handler is reachable through the runtime')
+  const restartInternal = (args, callerId) => internal.execute(args, { agent: { id: callerId } })
+  return { setup, tools: harness.tools, tool, restart, internal, restartInternal, restore: harness.restore, harness }
 }
 
 /** Read the persisted checkpoint the plugin writes. */
@@ -176,7 +186,7 @@ test('a restart records EVERY running conversation as interrupted — and queues
     agent('sess-other'),
   ])
   try {
-    const result = await restart({ reason: 'mark everybody', resume: true }, 'sess-caller')
+    const result = await restart({ reason: 'mark everybody' }, 'sess-caller')
     assert.ok(result, 'the tool answered')
   } finally {
     restore()
@@ -202,7 +212,7 @@ test('a subagent is not marked: it has no inbox to continue', async () => {
     subagent('sess-sub', 'sess-caller'),
   ])
   try {
-    await restart({ reason: 'subagent must be skipped', resume: true }, 'sess-caller')
+    await restart({ reason: 'subagent must be skipped' }, 'sess-caller')
   } finally {
     restore()
   }
@@ -233,7 +243,7 @@ test('a session already handed off to a fresh one is left alone', async () => {
       if (entry) entry.handoff = { to: 'sess-fresh', at: Date.now() }
       fs.writeFileSync(setup.file, JSON.stringify(first, null, 2))
     }
-    await restart({ reason: 'handoff must be skipped', resume: true }, 'sess-caller')
+    await restart({ reason: 'handoff must be skipped' }, 'sess-caller')
   } finally {
     restore()
   }
@@ -242,12 +252,18 @@ test('a session already handed off to a fresh one is left alone', async () => {
 test('without resume:true the caller itself is not marked either', async () => {
   // `resume: false` is the "do not bring me back" request; the other
   // conversations are still protected, because they never asked to stop.
-  const { setup, restart, restore } = await bootPlugin('noresume', [
+  //
+  // THE HANDLER IS DRIVEN DIRECTLY (2026-12-06): the model door
+  // (`continuum_apply`) always takes the default path - it is the door the
+  // model uses, and the default IS the design. This case pins the capability
+  // BEHIND that door: `resume: false` is still accepted, still honoured, and
+  // the caller that opted out is not queued for recovery.
+  const { setup, restartInternal, restore } = await bootPlugin('noresume', [
     agent('sess-caller'),
     agent('sess-other'),
   ])
   try {
-    await restart({ reason: 'do not resume me', resume: false }, 'sess-caller')
+    await restartInternal({ reason: 'do not resume me', resume: false }, 'sess-caller')
   } finally {
     restore()
   }

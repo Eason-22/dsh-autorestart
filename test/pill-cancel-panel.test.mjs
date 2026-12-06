@@ -648,9 +648,12 @@ function mountPlugin(label) {
     return undefined
   }
   apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true })
-  const restart = fake.tools.find((tool) => tool.name === 'continuum_restart')
+  // THE RESTART IS ASKED FOR THROUGH `continuum_apply` NOW (2026-12-06).
+  const applyTool = fake.tools.find((tool) => tool.name === 'continuum_apply')
   const cancelRoute = routes.find((route) => route.path === '/__dsh_autorestart/cancel')
+  assert.ok(applyTool, 'the continuum_apply tool must be registered')
   assert.ok(cancelRoute, `the cancel route must be registered: ${routes.map((r) => r.path).join(', ')}`)
+  const restart = (reason, exec) => applyTool.execute({ mode: 'restart', note: reason }, exec)
   return { file, routes, restart, cancelRoute }
 }
 
@@ -685,8 +688,8 @@ async function callCancel(route, body, method = 'POST') {
 
 test('the cancel route withdraws only that session', async () => {
   const { file, restart, cancelRoute } = mountPlugin('mine')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
-  restart.execute({ reason: 'b' }, { agent: { id: 'sess-b', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
+  await restart('b', { agent: { id: 'sess-b', status: 'running' } })
 
   const answer = await callCancel(cancelRoute, { sessionId: 'sess-a', scope: 'mine' })
 
@@ -703,7 +706,7 @@ test('the cancel route withdraws only that session', async () => {
 
 test('the cancel route refuses a body without a session id', async () => {
   const { file, restart, cancelRoute } = mountPlugin('no-session')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
   const before = JSON.parse(fs.readFileSync(file, 'utf8'))
 
   const answer = await callCancel(cancelRoute, { scope: 'mine' })
@@ -717,7 +720,7 @@ test('the cancel route refuses a body without a session id', async () => {
 
 test('the cancel route refuses a session that did not request the restart', async () => {
   const { file, restart, cancelRoute } = mountPlugin('not-a-requester')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
   const before = JSON.parse(fs.readFileSync(file, 'utf8'))
 
   const answer = await callCancel(cancelRoute, { sessionId: 'sess-z', scope: 'mine' })
@@ -732,7 +735,7 @@ test('the cancel route refuses a session that did not request the restart', asyn
 
 test('the cancel route refuses to cancel for everybody', async () => {
   const { file, restart, cancelRoute } = mountPlugin('scope-all')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
   const before = JSON.parse(fs.readFileSync(file, 'utf8'))
 
   const answer = await callCancel(cancelRoute, { sessionId: 'sess-a', scope: 'all' })
@@ -746,7 +749,7 @@ test('the cancel route refuses to cancel for everybody', async () => {
 
 test('the cancel route cancels the restart when the caller was the last requester', async () => {
   const { file, restart, cancelRoute } = mountPlugin('last')
-  restart.execute({ reason: 'a' }, { agent: { id: 'sess-a', status: 'running' } })
+  await restart('a', { agent: { id: 'sess-a', status: 'running' } })
 
   const answer = await callCancel(cancelRoute, { sessionId: 'sess-a', scope: 'mine' })
 

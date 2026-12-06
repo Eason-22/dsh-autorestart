@@ -30,7 +30,7 @@
 
 | 工具 | 作用 |
 |---|---|
-| `continuum_restart` | 排队一次优雅重启（等所有会话空闲） |
+| `continuum_apply` | 让磁盘上的改动生效：宿主重载换掉的插件，确实需要时才排队一次优雅重启（等所有会话空闲）；只要重启的话用 `mode: "restart"` |
 | `continuum_status` | 看阶段、代号、排队中的请求、被哪个会话挡住 |
 | `continuum_cancel_restart` | 撤回排队中的请求（`scope: "mine"` 或 `"all"`） |
 | `continuum_park_goal` | 解除 goal，让排队中的重启能过闸 |
@@ -75,7 +75,7 @@
 | `continuationText` | `''` | 覆盖默认的续接提示文本 |
 | `stateFile` | `''` | 检查点文件路径；空 = `<DSH_HOME>/storages/dsh-autorestart/state.json` |
 | `autoReloadPage` | `true` | 重启后自动刷新页面 |
-| `blockManualRestart` | `true` | 拦下 agent 用命令手动杀掉/重启 DSH，并引导它改用 `continuum_restart` |
+| `blockManualRestart` | `true` | 拦下 agent 用命令手动杀掉/重启 DSH，并引导它改用 `continuum_apply`（要重启就加 `mode: "restart"`）|
 | `healthPath` | `/__dsh_autorestart/health` | 健康检查路由：启动代号、pid、阶段、自检标志 |
 | `enabled` | `true` | 关掉整个插件 |
 | `watchEnabled` | `true` | **插件清单监听**：宿主稳定后比对一次插件提供的工具/界面模块/包，报告这次没起来的那些——它只报告，不自动修 |

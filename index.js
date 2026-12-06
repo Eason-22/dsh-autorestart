@@ -8,9 +8,9 @@
  *      starts the next round automatically), or
  *   3. injects one clearly-marked continuation prompt so the agent picks the work back up.
  *
- * It also registers tools the agent can call to request an idle-aware graceful restart
- * (`continuum_restart`), inspect the lifecycle (`continuum_status`) and cancel a pending
- * restart (`continuum_cancel_restart`).
+ * It also registers tools the agent can call to make a change on disk take effect
+ * (`continuum_apply`, which is also how a restart is asked for), inspect the lifecycle
+ * (`continuum_status`) and cancel a pending restart (`continuum_cancel_restart`).
  *
  * Deliberately dependency-free: only Node builtins and relative modules, so a
  * profile-installed bundle resolves without any `@deepseek-ai/*` package links.
@@ -245,6 +245,7 @@ import {
   writeRecoveryState,
 } from './lib/plugin-recover.js'
 import {
+  BOOT_STATES,
   STARTUP_OK_DELAY_MS,
   classifyStartupFailure,
   detectPreviousCrash,
@@ -252,6 +253,12 @@ import {
   writeBootOk,
   writeBootStarting,
 } from './lib/boot-state.js'
+import {
+  APPLY_ACTIONS,
+  APPLY_CHANGE_KINDS,
+  APPLY_MODES,
+  createApplyService,
+} from './lib/apply.js'
 import {
   buildCustomCommand,
   buildWatchScript,
@@ -2768,11 +2775,76 @@ export function runBootStateWiring(options = {}) {
     outcome.error = 'there is no state directory, so the boot cannot be recorded'
     return outcome
   }
+  // THE MARKER ON DISK THAT BELONGS TO THIS PROCESS.
+  //
+  // WHY (2026-12-06, the host hot reload): the host stops the plugin and
+  // applies it again IN THE SAME PROCESS. The marker of that boot is then still
+  // on the disk — and the next REAL boot would read a 'starting' marker as
+  // "the last boot never finished" and roll a profile that is perfectly fine
+  // back (a false crash is worse than no crash: it costs the user a good
+  // configuration). This process is alive and the plugin loaded again: that is
+  // the proof that this boot did not crash.
+  //
+  // THE EXEMPTION LIVES HERE, NOT IN `detectPreviousCrash` (2026-12-06):
+  // the public function answers "did the last boot finish?" and it has to
+  // answer that from OUTSIDE a process — the rescue server
+  // (tools/rescue/rescue-server.mjs) is exactly such an outside observer, and
+  // it must still report another process's 'starting' marker as a crash. So
+  // the rule "a marker of THIS process is not a crash" is scoped to THIS
+  // plugin's own judgement, right here; the public function stays untouched.
+  //
+  // THE PID IS THE WHOLE TEST (gap A, 2026-12-06) — THE STATE DOES NOT MATTER:
+  // by the time the host reloads the plugin the 30-second timer may already
+  // have written 'ok'. A marker of THIS process is still a marker of THIS boot,
+  // and it must never become the seed of a second 'starting' window: a crash
+  // inside that window would be read as a crash by the next real boot, and a
+  // perfectly good profile would be rolled back.
+  const ownBootMarker = () => {
+    let record = null
+    try { record = boot.readBootState(stateDir) } catch { record = null }
+    if (record === null || record === undefined) return null
+    // ONLY THE MARKER OF THIS PROCESS: the marker of another process is that
+    // process's business (and its crash is still a crash).
+    if (record.pid !== process.pid) return null
+    return record
+  }
+  /**
+   * Close the boot marker of THIS process: 'starting' becomes 'ok'.
+   *
+   * @param {object|null} record the marker of this process (see ownBootMarker)
+   * @returns {boolean} true when the marker really was closed
+   */
+  const closeOwnBootMarker = (record) => {
+    if (record === null || record === undefined) return false
+    // ALREADY 'ok': there is nothing to close — but the marker is still OURS,
+    // and the caller must know that (no second 'starting' window may open).
+    if (record.state !== BOOT_STATES.STARTING) return false
+    try {
+      const written = boot.writeBootOk(stateDir, { at: now(), bootId: record.bootId })
+      return written !== null && written !== undefined && written.ok === true
+    } catch (error) {
+      log.warn('the boot marker of this process could not be closed:', bootErrorText(error))
+      return false
+    }
+  }
+  const own = ownBootMarker()
   // A RELOAD IS NOT A BOOT. The marker of this process is already on disk, and
   // reading it as a crash would roll back a perfectly good profile.
   if (settings.isNewBoot === false) {
+    // THE MARKER MUST NOT SURVIVE THE RELOAD AS 'starting' (see above).
+    closeOwnBootMarker(own)
     outcome.ok = true
     outcome.skipped = 'this is not a new boot (the plugin was reloaded in the same process)'
+    return outcome
+  }
+  // THE MARKER ON DISK BELONGS TO THIS PROCESS: this apply is another apply of
+  // the SAME boot (the host reloaded the plugin without saying so). A second
+  // 'starting' window is exactly what makes the next real boot roll a good
+  // profile back — so the marker is closed here and this apply opens none.
+  if (own !== null) {
+    closeOwnBootMarker(own)
+    outcome.ok = true
+    outcome.skipped = 'the boot marker on disk was written by this very process'
     return outcome
   }
 
@@ -6301,7 +6373,7 @@ const titleOfSummary = (item) => {
       quietForMs: Math.max(0, now - quietSince()),
       settleMs: effectiveSettleMs(),
       canRestartNow: pending,
-      restartNowTool: 'continuum_restart',
+      restartNowTool: 'continuum_apply',
       summary,
     }
   }
@@ -9132,6 +9204,29 @@ const titleOfSummary = (item) => {
       return bootId
     },
     /**
+     * THE RELOAD TOKEN: the page compares it and reloads itself when it
+     * changes. It is NOT the boot token: the boot token says "the host
+     * restarted", this one says "the page has to be refreshed".
+     */
+    get reloadToken() {
+      return currentReloadToken()
+    },
+    /**
+     * BUMP THE RELOAD TOKEN: every open page reloads itself on its next
+     * heartbeat (at most four seconds later). This is the host-side switch
+     * behind "the page has to be refreshed" — no restart, no F5.
+     *
+     * The counter lives in the PROCESS, not in this plugin instance, so the
+     * bump survives the plugin being replaced by a hot reload.
+     *
+     * @returns {string} the new token
+     */
+    bumpReloadToken() {
+      // The module-level function of the same name (an object-literal method
+      // name is not a binding in scope, so this is not a recursion).
+      return bumpReloadToken()
+    },
+    /**
      * THE STATE DIRECTORY of this boot — the checkpoint, the watchdog markers
      * and the scheduling-item leftovers all live in it.
      *
@@ -11375,7 +11470,7 @@ function persistSafely(runtime) {
  * (`additionalProperties: false`), and a single key the schema does not name
  * makes the whole return value invalid — the host then answers the model with
  * "tool returned invalid output" while the action itself already happened (see
- * `continuum_restart` below; that is exactly the bug this split lets a test
+ * the restart handler below; that is exactly the bug this split lets a test
  * pin down). The test drives these definitions directly and compares every key
  * `execute()` returns with the declared `properties`, so "returned a field and
  * forgot to declare it" fails in CI instead of in front of the user.
@@ -11389,10 +11484,28 @@ export function buildLifecycleTools(runtime, config) {
 
   const definitions = []
 
-  /** Collect one tool definition (registration happens in `registerTools`). */
+  /**
+   * Collect one tool definition (registration happens in `registerTools`).
+   *
+   * The definition is RETURNED, so one tool can call another tool's own body:
+   * `continuum_apply` queues its restart through the restart handler's
+   * implementation instead of keeping a second copy of it (two copies of the
+   * restart path are two places to forget the goal-disarming).
+   */
   const tool = (definition) => {
     definitions.push(definition)
+    return definition
   }
+
+  /**
+   * A handler that is NOT a model-facing tool.
+   *
+   * It has the same shape (so it can be called the same way), but it never
+   * reaches `definitions`, so the host never registers it and the model never
+   * sees it. Its name is deliberately NOT a `continuum_` name: nothing that
+   * reads the tool list can mistake it for a tool the model may call.
+   */
+  const internalTool = (definition) => definition
 
   const textOutput = (schema, render) => ({ schema, render })
 
@@ -11407,8 +11520,17 @@ export function buildLifecycleTools(runtime, config) {
   /** The goals this plugin parked, with the outcome of the resume. */
   const parkedGoalDetails = () => parkedGoalList(runtime)
 
-  tool({
-    name: 'continuum_restart',
+  // THE RESTART HANDLER IS NOT A TOOL ANY MORE (2026-12-06): the model asks
+  // for a restart through `continuum_apply` (mode=restart, or the automatic
+  // routing), so a separate `continuum_restart` tool would be a second door
+  // to the same door - and two doors to one door is how an agent ends up
+  // asking the wrong one.
+  //
+  // The BODY is kept, because `continuum_apply` queues its restart through the
+  // very same implementation (the goal-disarming, the checkpoint write and the
+  // queued record all live there). One restart path, not two.
+  const restartTool = internalTool({
+    name: 'internal-restart',
     description:
       'Ask DeepSeek Harness to restart gracefully: the restart waits until EVERY conversation is idle '
       + '(no running turn and no queued inbox work, other sessions, subagents and teammates included) and '
@@ -11422,7 +11544,13 @@ export function buildLifecycleTools(runtime, config) {
       + 'process-local continuation authority, so the round that is running right now still finishes normally '
       + '(no turn is cancelled and nothing is lost), no new round starts, and after the restart the goal is '
       + 're-armed and continues. A goal whose round budget is spent cannot be continued and is reported '
-      + 'instead. Write your final message '
+      + 'instead. The restart replaces the process, so the working state of this turn goes with it: '
+      + 'anything the next turn needs — the paths you found, the conclusions you reached, the todo '
+      + 'list, the user\'s preferences — must be written down BEFORE you restart, in the workspace '
+      + 'files, in `todo_write`, in the goal, or in your final message of this turn. What you keep '
+      + 'only in your head is not remembered after the restart — the next turn has to rediscover it from '
+      + 'what is on disk. '
+      + 'Write your final message '
       + 'in this turn, then stop calling tools — the restart fires as soon as the turn goes idle. '
       + 'Use it only when a restart is genuinely required (for example to load an installed plugin update).',
     parameters: {
@@ -11594,6 +11722,21 @@ export function buildLifecycleTools(runtime, config) {
       }
     },
   })
+
+  // THE INTERNAL RESTART HANDLER IS REACHABLE FROM A TEST (2026-12-06).
+  //
+  // It is NOT a model-facing tool: the model asks for a restart through
+  // `continuum_apply`, which always takes the DEFAULT path (`resume:true`,
+  // `parkGoals:true`, no defer). But the capabilities this body carries
+  // (`resume:false`, `defer_seconds`) are real and have to stay reachable -
+  // a capability nobody can reach is a capability nobody can keep alive.
+  //
+  // `apply()` hands the runtime back for exactly this kind of use ("the
+  // runtime is handed back so a test can look at - and drive - the very
+  // object the routes use"), and nothing in the plugin system reads this
+  // property. It changes no behaviour: the handler is the same object the
+  // plugin already calls.
+  runtime.internalRestartTool = restartTool
 
   tool({
     name: 'continuum_status',
@@ -12358,6 +12501,123 @@ export function buildLifecycleTools(runtime, config) {
     },
   })
 
+  // THE APPLY ROUTER. One instance per plugin instance, so its serial lock is
+  // the lock of THIS instance: two calls of the tool never overlap.
+  const applyService = createApplyService({
+    // THE HOST CONTEXT. `runtime.ctx` is the live context of this plugin
+    // instance, and `ctx.get('hmr')` is Cordis' official door for an OPTIONAL
+    // service. The `hmr` service is never declared in `inject`: this plugin
+    // must load even on a host that has no hot reload at all.
+    getContext: () => runtime.ctx,
+    log,
+    // THE RESTART GOES THROUGH THE RESTART HANDLER'S OWN BODY: the goal
+    // disarming, the checkpoint write and the queued record all live there.
+    // One restart path, not two copies of it.
+    queueRestart: async ({ reason, exec }) => restartTool.execute(
+      { reason, resume: true, parkGoals: true },
+      exec,
+    ),
+    // THE RESULT IS WRITTEN DOWN BEFORE IT IS ANSWERED: the reload may have
+    // replaced this very plugin, and a replaced instance keeps nothing.
+    persist: () => persistSafely(runtime),
+    // THE PAGE REFRESH SWITCH. The reload may have changed the interface
+    // bundle the page runs; when it did, every open page reloads itself on
+    // its next heartbeat (at most four seconds later). The token lives in
+    // the PROCESS, so the bump survives this very plugin being replaced by
+    // the reload - which is exactly when it matters most.
+    bumpReloadToken: () => runtime.bumpReloadToken(),
+  })
+
+  tool({
+    name: 'continuum_apply',
+    description:
+      'Make a change that is already on disk take effect. You say WHAT changed; the HOST decides HOW: '
+      + 'it reloads the changed plugins, and when the host itself (or a module outside the plugin tree) '
+      + 'is what changed, it queues a restart for you. Use it whenever the user wants a change to '
+      + '"take effect", "be applied", "be picked up", "reload it", or right after you edited a plugin, '
+      + 'a profile patch or a plugin manifest on disk. To ask for a restart on its own (the user asked '
+      + 'for one, or the host will not start), call this same tool with `mode: "restart"`. '
+      // A RESTART REPLACES THE PROCESS, SO THE RULE BELOW LIVES HERE.
+      //
+      // This rule used to sit in the description of the restart tool - and that
+      // tool became an INTERNAL one (the model never sees it), so the rule
+      // vanished together with the tool it hung on. A rule that hangs on a
+      // place that can disappear WILL disappear. This description is the only
+      // restart door the model can read, so this is where the rule goes.
+      + 'BEFORE A RESTART, WRITE IT DOWN: a restart replaces the process, so everything that only '
+      + 'exists in memory (your findings, the conclusions you reached, the todo list, what the user '
+      + 'told you) is gone afterwards. Before you ask for one - with `mode: "restart"` or through the '
+      + 'automatic routing - put down whatever the next turn needs: the file paths (and line numbers) '
+      + 'you found, the conclusions you reached, the todo list, the user\'s preferences. Write them '
+      + 'into the workspace files, into `todo_write`, into the goal state, or into your final message '
+      + 'of this turn - and say in that final message what you persisted. What you keep only in your '
+      + 'head is not remembered after the restart: the next turn has to rediscover it from what is on '
+      + 'disk, and what is nowhere on disk is simply lost. '
+      + 'To read the lifecycle state use `continuum_status`, and when nothing on disk changed do not '
+      + 'call this at all (there is nothing to apply - say so instead). '
+      + 'Leave `mode` empty unless the user asked for one gear: empty means the host routes it. '
+      + 'Judge it by the ANSWER, not by the fact that you called it: `replaced` lists the plugins that '
+      + 'now run new code, `pending` lists the modules the host could not swap, `restartReason` is the '
+      + 'host-wide reason a restart is needed, and `nextStep` is the one sentence to say to the user '
+      + 'next. `reason` also says whether the PAGE itself has to be refreshed (and whether that answer '
+      + 'is precise or a rough one) - pass that on to the user as it stands. If `action` is "timeout" '
+      + 'the reload is STILL RUNNING - never report that the change is '
+      + 'live; if it is "busy" the previous reload has not finished, so wait instead of calling it again '
+      + 'in a loop; if it is "restart-queued" the change only takes effect after that queued restart '
+      + 'runs at the next idle moment.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        changes: {
+          type: 'array',
+          items: { type: 'string', enum: [...APPLY_CHANGE_KINDS] },
+          description:
+            'What you changed on disk, as far as you know. It does NOT decide anything: the host reads '
+            + 'its own state and decides whether a reload, a refresh or a restart is needed. Fill it in '
+            + 'anyway - it is what lets the answer point out "you said manifest-only, but the host saw '
+            + 'no change at all".',
+        },
+        note: {
+          type: 'string',
+          description: 'A short note about the change. It does not decide anything either; it is echoed back in the answer.',
+        },
+        mode: {
+          type: 'string',
+          enum: [...APPLY_MODES],
+          description:
+            'Optional. 不填就是自动路由（推荐）。只有用户明确要求某一档、或你在调试时才填。'
+            + 'auto = 自动路由（不填等同这一档）；reload = 只做重载，不刷新页面，也不排队重启；'
+            + 'refresh = 重载之后强制让页面刷新，不管界面产物变没变；restart = 跳过重载，直接排队重启。',
+        },
+      },
+    },
+    output: textOutput(
+      {
+        type: 'object',
+        additionalProperties: false,
+        // EVERY KEY THE ANSWER RETURNS IS NAMED HERE, and nothing else is. A
+        // tool output schema is STRICT (`additionalProperties: false`): one
+        // key the schema does not name makes the WHOLE answer invalid, and
+        // the host then tells the model "tool returned invalid output" while
+        // the action itself already happened.
+        required: ['action', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep'],
+        properties: {
+          action: { type: 'string', enum: [...APPLY_ACTIONS] },
+          replaced: { type: 'array', items: { type: 'string' } },
+          pending: { type: 'array', items: { type: 'object' } },
+          restartReason: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+          reason: { type: 'string' },
+          nextStep: { type: 'string' },
+        },
+      },
+      (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    ),
+    async execute(args = {}, exec) {
+      return applyService.apply(args, exec)
+    },
+  })
+
   return definitions
 }
 
@@ -12392,26 +12652,96 @@ function registerTools(ctx, runtime, config) {
 }
 
 /**
- * Inject a tiny boot-token heartbeat into the served index. A `dsh web` page keeps its
+ * THE RELOAD TOKEN (2026-12-06).
+ *
+ * TWO DIFFERENT THINGS, AND THEY MUST NOT BE CONFUSED WITH ONE ANOTHER:
+ *
+ *   - `bootId` changes      → the HOST restarted: the socket behind the page
+ *                             is dead, so the page has to come back.
+ *   - `reloadToken` changes → the HOST decided that the PAGE has to be
+ *                             refreshed (new bundle, new code) while the host
+ *                             itself stayed up.
+ *
+ * The token is a COUNTER IN MEMORY and is never written to disk: a token that
+ * survived a restart would still differ from the one the page holds, and the
+ * page would reload a second time right after it reloaded for the new boot.
+ *
+ * It lives on `globalThis` under a `Symbol.for` key, so it SURVIVES the plugin
+ * being re-imported (the host hot-reloads the plugin inside the same process)
+ * and dies with the process. A module-level variable would reset itself on
+ * every re-import, and the bump `continuum_apply` asks for would be lost
+ * exactly when the reload happens.
+ */
+const RELOAD_TOKEN_KEY = Symbol.for('dsh-autorestart.reloadToken')
+
+/** The in-memory counter behind the reload token. */
+function reloadTokenCounter() {
+  let state = globalThis[RELOAD_TOKEN_KEY]
+  if (!state || typeof state !== 'object') {
+    state = { counter: 0 }
+    globalThis[RELOAD_TOKEN_KEY] = state
+  }
+  return state
+}
+
+/**
+ * The reload token the page compares: a string that only ever grows.
+ *
+ * @returns {string}
+ */
+export function currentReloadToken() {
+  return 'r' + reloadTokenCounter().counter
+}
+
+/**
+ * BUMP THE RELOAD TOKEN: every open page reloads itself on its next heartbeat
+ * (at most four seconds later). This is the host-side switch behind "the
+ * plugin decided the page has to be refreshed" — no restart, no F5.
+ *
+ * @returns {string} the new token
+ */
+export function bumpReloadToken() {
+  reloadTokenCounter().counter += 1
+  return currentReloadToken()
+}
+
+/**
+ * Inject a tiny heartbeat into the served index. A `dsh web` page keeps its
  * WebSocket after the host process dies; when the backend comes back with a new
- * `bootId`, the page reloads itself instead of staying frozen on a dead connection.
+ * `bootId`, the page reloads itself instead of staying frozen on a dead
+ * connection. The SAME script watches the reload token: when the host bumps
+ * it, the page reloads itself too (the host stayed up, the content changed).
  *
  * @param {string} html
  * @param {string} bootId
  * @param {string} routePath
+ * @param {string} [reloadToken] the token of THIS page (the one to compare with)
  * @returns {string}
  */
-function injectPageHeartbeat(html, bootId, routePath) {
+export function injectPageHeartbeat(html, bootId, routePath, reloadToken) {
   if (typeof html !== 'string') return html
   if (html.includes('data-dsh-autorestart-heartbeat')) return html
+  const token = typeof reloadToken === 'string' && reloadToken !== '' ? reloadToken : ''
   const script = [
     '<script data-dsh-autorestart-heartbeat>',
     `window.__DSH_AUTORESTART_BOOT__=${JSON.stringify(bootId)};`,
+    `window.__DSH_AUTORESTART_RELOAD_TOKEN__=${JSON.stringify(token)};`,
     '(function(){try{var boot=window.__DSH_AUTORESTART_BOOT__;if(!boot)return;',
+    'var tok=window.__DSH_AUTORESTART_RELOAD_TOKEN__||"";',
     'var t=setInterval(function(){fetch(',
     JSON.stringify(routePath),
     ",{cache:'no-store'}).then(function(r){return r.ok?r.json():null}).then(function(j){",
-    'if(!j||!j.bootId)return;if(j.bootId!==boot){clearInterval(t);location.reload();}}).catch(function(){});',
+    'if(!j||!j.bootId)return;',
+    // THE HOST RESTARTED: the connection behind the page is dead.
+    'if(j.bootId!==boot){clearInterval(t);window.__DSH_AUTORESTART_RELOAD_REASON__="host-restart";location.reload();return;}',
+    // THE HOST ASKED FOR A REFRESH: the host is up, the CONTENT is not.
+    'var now=typeof j.reloadToken==="string"?j.reloadToken:"";',
+    'if(now==="")return;',
+    // The first heartbeat REMEMBERS the token (the page may have been served
+    // before the host knew the token yet).
+    'if(tok===""){tok=now;window.__DSH_AUTORESTART_RELOAD_TOKEN__=now;return;}',
+    'if(now!==tok){clearInterval(t);window.__DSH_AUTORESTART_RELOAD_REASON__="host-reload-token";location.reload();}',
+    '}).catch(function(){});',
     '},4000);}catch(e){}})();',
     '</script>',
   ].join('')
@@ -12419,19 +12749,18 @@ function injectPageHeartbeat(html, bootId, routePath) {
 }
 
 /**
- * The system-prompt section that makes the restart policy discoverable to every agent:
- * call `continuum_restart` instead of killing the app by hand. This is a real Host hook,
- * so it applies without touching any AGENTS.md.
+ * The system-prompt section that makes the tool choice discoverable to every agent:
+ * `continuum_apply` makes a change live, and it is ALSO the way to ask for a restart
+ * (`mode: "restart"`). This is a real Host hook, so it applies without touching any
+ * AGENTS.md. Only the trigger criterion is repeated every turn; the long spec lives
+ * in the tool descriptions.
  */
 const AUTORESTART_PROMPT = [
-  '## Restart policy (dsh-autorestart)',
-  '- When DeepSeek Harness itself must restart (for example to load an installed or updated plugin bundle), do NOT kill or relaunch the app yourself with pwsh/taskkill/Stop-Process/npm scripts. A hard guard blocks such commands anyway (denials mention `blockManualRestart`).',
-  '- Call the `continuum_restart` tool instead (optional arguments: `reason`, `resume`, `defer_seconds`, `parkGoals`). It waits until every conversation is idle (no running turn — a running turn ALWAYS blocks; an inbox message nobody claimed blocks only until `queuedGraceMs`, default 60000 ms, after which it is treated as stuck and no longer blocks) AND the host has been quiet for `settleMs` (default 2000 ms); the detached helper re-checks that gate immediately before killing, so other conversations are never killed mid-turn. It then relaunches the app, and after boot this plugin resumes the session and continues the work automatically.',
-  '- A goal-driven session is DISARMED automatically before the restart (its current round still finishes, nothing is lost), because such a session would otherwise keep the restart waiting forever: disarming only removes the process-local continuation authority, so no new round starts and the session goes idle. After the restart the goal is re-armed and continues. A goal whose round budget is spent cannot be continued and is reported instead. You can disarm your own goal on demand with `continuum_park_goal`, and retry a stuck recovery with `continuum_recover_now`.',
-  '- Persist anything the next turn needs before restarting (workspace files, `todo_write`, goal state); do not rely on in-memory state.',
-  '- Inspect the lifecycle with `continuum_status`; cancel a pending restart with `continuum_cancel_restart`. Its default scope is `mine`: it withdraws ONLY the calling session\'s own request and leaves the requests of the other sessions alone (a restart request is coalesced, so several sessions can wait for the same restart). Use `scope: "all"` to cancel the request for EVERYONE.',
-  '- A session whose context exceeds the model window can be handed off to a fresh session with `continuum_handoff` (it carries the goal objective, the recorded reasons and a bounded tail of the conversation); this plugin refuses to auto-resume such a session, so hand it off instead of retrying it.',
-  '- For multi-turn objectives prefer a durable goal (`create_goal`): after a restart the plugin re-arms it and the goal round driver keeps producing rounds. No goal is required for restart continuation — without one the plugin injects a single continuation message that continues the work in a fresh turn.',
+  '## dsh-autorestart',
+  'The host applies changes; by-hand restarts are blocked and interrupt other turns.',
+  '- Anything that must take effect (plugin code/config, a plugin installed/removed) → `continuum_apply`; the host decides reload, refresh or restart.',
+  '- A restart on its own → `continuum_apply` with `mode: "restart"` (no separate restart tool).',
+  '- Only want the state → `continuum_status` (read-only).',
 ].join('\n')
 
 /** Register the restart-policy section in the global system prompt. */
@@ -12492,8 +12821,11 @@ const OS_SHUTDOWN_PATTERN = /\bshutdown\b[^\n]*?(?:\/r|\/s|\/p|-r|-s|-h)\b|\b(?:
 /** Returned to the model when the guard denies a manual restart. */
 const MANUAL_RESTART_DENIAL = [
   'Blocked by dsh-autorestart: shutting down or relaunching DeepSeek Harness by hand is disabled by the',
-  'plugin\'s restart policy. Use the `continuum_restart` tool instead: it waits until every agent is',
-  'idle, relaunches the app through a detached helper, and resumes this session afterwards.',
+  'plugin\'s restart policy. If a change on disk has to take effect, call `continuum_apply` first: it',
+  'reloads the changed plugins and only queues a restart when one is really needed. Call',
+  '`continuum_apply` with `mode: "restart"` only when a restart is genuinely required (the user asked',
+  'for one, or the host will not start): it waits until every agent is idle, relaunches the app',
+  'through a detached helper, and resumes this session afterwards.',
   'If a manual restart is genuinely required, set `blockManualRestart: false` in the dsh-autorestart',
   'row config (or ask the user to do it).',
 ].join(' ')
@@ -12554,7 +12886,7 @@ export function detectManualRestart(exec, { pid = process.pid, ppid = process.pp
 
 /**
  * Register a global tool guard: a model that tries to restart DSH with a shell command is
- * stopped before dispatch and told to use `continuum_restart`. This is the hard complement
+ * stopped before dispatch and told to use `continuum_apply`. This is the hard complement
  * to the advisory system-prompt section.
  */
 function registerManualRestartGuard(ctx, runtime, config) {
@@ -12576,7 +12908,7 @@ function registerManualRestartGuard(ctx, runtime, config) {
         const hit = detectManualRestart(exec, { webPort: runtime.webPort ?? 0 })
         if (hit === null) return undefined
         runtime.manualRestartBlocks += 1
-        runtime.log.warn(`blocked a manual DSH restart attempt (${hit}) through tool "${exec.name}"; steering the agent to continuum_restart`)
+        runtime.log.warn(`blocked a manual DSH restart attempt (${hit}) through tool "${exec.name}"; steering the agent to continuum_apply`)
         return MANUAL_RESTART_DENIAL
       }),
       'dsh-autorestart: manual-restart guard',
@@ -15535,7 +15867,7 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
           //
           // This list used to also collect every session carrying `pendingResume`.
           // That marker means "this conversation was interrupted and will be
-          // resumed" — written by `continuum_restart` for every session that was
+          // resumed" — written by the restart handler for every session that was
           // RUNNING when the restart was requested (a6bcb35). It does NOT mean
           // "this conversation is waiting for the restart", and the two are not
           // interchangeable:
@@ -15575,6 +15907,13 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
             pendingRestart,
             phase: live.phase,
             generation: live.generation,
+            // NO reloadToken HERE ON PURPOSE: nobody reads it on this route.
+            // The client polls this body for `pendingRestart` and friends,
+            // never for the token; and this body carries no `bootId`, so a
+            // reader could not even tell WHICH page a token belongs to. The
+            // reload signal travels on the SHORT route (no query), which
+            // carries BOTH `bootId` and `reloadToken` — the one the page
+            // heartbeat polls.
             // WHAT HAPPENED TO THE REQUEST: queued / deferred / cancelled, with
             // the reason, who ended it and when. Without this a vanished restart
             // request is a fact nobody can look up.
@@ -15806,6 +16145,10 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
         // old one is still in memory".
         version: runtime.pluginVersion ?? PLUGIN_VERSION_FALLBACK,
         bootId: runtime.bootId,
+        // THE RELOAD TOKEN: the page compares it and reloads itself when it
+        // changes. It is NOT the boot token: the boot token says "the host
+        // restarted", this one says "the page has to be refreshed".
+        reloadToken: runtime.reloadToken,
         pid: process.pid,
         phase: state.phase,
         generation: state.generation,
@@ -15861,6 +16204,7 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
               '<html><head></head><body>probe</body></html>',
               runtime.bootId,
               routePath,
+              runtime.reloadToken,
             ),
           }
           : {}),
@@ -15974,7 +16318,7 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
         target.effect(
           () => webServer.tapIndex((html) => {
             runtime.indexTaps = (runtime.indexTaps ?? 0) + 1
-            return injectPageHeartbeat(html, runtime.bootId, routePath)
+            return injectPageHeartbeat(html, runtime.bootId, routePath, runtime.reloadToken)
           }),
           'dsh-autorestart: page heartbeat',
         )

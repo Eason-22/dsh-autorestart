@@ -10290,6 +10290,173 @@
         })
       }
 
+      // -------------------------------------------------------------------------
+      // THE SESSION THAT COMES BACK AFTER A RELOAD (2026-12-06)
+      //
+      // The Host keeps the current Session in the PAGE, not in the URL, so a
+      // refresh (F5) drops the user back to the home screen. This block
+      // remembers the Session in the browser's own storage and, after a
+      // reload, asks the Host to open that Session again.
+      //
+      // The community plugin @ray1270/dsh-restart works the same way. The only
+      // difference is the seat that knows the Session id: the session header's
+      // utility seat (`conversation.session.header.utilities`), which is the
+      // seat the Host hands the Session id to.
+      //
+      // NOTHING HERE MAY THROW. A missing storage, a missing service or a
+      // refused call must leave the page exactly as it was: the user simply
+      // stays on the home screen.
+      // -------------------------------------------------------------------------
+
+      // The marker: which Session to come back to, and when it was written.
+      const SESSION_RESTORE_KEY = 'dsh-autorestart:session-restore'
+      // Two minutes: the marker is only good for a reload that follows soon.
+      const SESSION_RESTORE_TTL_MS = 2 * 60 * 1000
+      // The Host may still be waking up when this page loads. Twenty rounds of
+      // 700ms are fourteen seconds of patience; after that the page is left
+      // alone.
+      const SESSION_RESTORE_RETRY_MS = 700
+      const SESSION_RESTORE_ROUNDS = 20
+
+      /** The browser's storage, when there is one and it works. */
+      function sessionRestoreStorage() {
+        try {
+          if (typeof window === 'undefined' || !window.localStorage) return null
+          return window.localStorage
+        } catch {
+          return null
+        }
+      }
+
+      /**
+       * Remember the Session the user is looking at, so that a reload can
+       * come back to it. The marker is written on every change of Session.
+       */
+      function rememberSession(sessionId) {
+        if (sessionId === null || sessionId === undefined || sessionId === '') return
+        const storage = sessionRestoreStorage()
+        if (!storage) return
+        try {
+          storage.setItem(SESSION_RESTORE_KEY, JSON.stringify({ sessionId: String(sessionId), at: Date.now() }))
+        } catch {
+          // A full or blocked storage is not worth an error.
+        }
+      }
+
+      /**
+       * The Session a reload should come back to, or null when there is none
+       * (no marker, a broken marker, or one that is too old).
+       */
+      function pendingSession() {
+        const storage = sessionRestoreStorage()
+        if (!storage) return null
+        let raw = null
+        try {
+          raw = storage.getItem(SESSION_RESTORE_KEY)
+        } catch {
+          return null
+        }
+        if (!raw) return null
+        let marker = null
+        try {
+          marker = JSON.parse(raw)
+        } catch {
+          marker = null
+        }
+        if (!marker || typeof marker.sessionId !== 'string' || marker.sessionId === '') return null
+        const at = typeof marker.at === 'number' ? marker.at : 0
+        if (!at || Date.now() - at > SESSION_RESTORE_TTL_MS) return null
+        return marker.sessionId
+      }
+
+      /** Forget the marker: the Session is open, or the attempt is over. */
+      function forgetSession() {
+        const storage = sessionRestoreStorage()
+        if (!storage) return
+        try {
+          storage.removeItem(SESSION_RESTORE_KEY)
+        } catch {
+          // The marker expires by itself anyway.
+        }
+      }
+
+      /**
+       * The Host's Workspace UI service, when it is there.
+       *
+       * `ctx.get('uiWorkspace')` reads a service WITHOUT waiting for it, so a
+       * service that is not up yet is simply `undefined` — that is what the
+       * retry below is for. The service carries `openSession(target)`, the
+       * Host's own "show this Session" action (the client API catalogue of
+       * the Host lists it under the key `uiWorkspace`; the shipped plugin
+       * dsh-better-sidebar calls it the same way).
+       */
+      function workspaceService(ctx) {
+        try {
+          if (ctx && typeof ctx.get === 'function') {
+            const service = ctx.get('uiWorkspace')
+            if (service) return service
+          }
+          if (ctx && ctx.uiWorkspace) return ctx.uiWorkspace
+        } catch {
+          return null
+        }
+        return null
+      }
+
+      /**
+       * Open the Session the marker names, right after a reload.
+       *
+       * The Host may refuse (the service is not up yet, the Session is gone),
+       * so the call is repeated: twenty rounds, 700ms apart. When the rounds
+       * are used up the page is left alone — silently, the way a page that
+       * cannot restore anything should be left alone.
+       */
+      function restoreSession(ctx) {
+        const sessionId = pendingSession()
+        if (sessionId === null) return
+        let round = 0
+        const attempt = () => {
+          round += 1
+          const service = workspaceService(ctx)
+          if (service && typeof service.openSession === 'function') {
+            try {
+              service.openSession(sessionId)
+              forgetSession()
+              return
+            } catch {
+              // The Host refused this round; the next one tries again.
+            }
+          }
+          if (round >= SESSION_RESTORE_ROUNDS) {
+            // Fourteen seconds of patience are enough. Give up quietly.
+            forgetSession()
+            return
+          }
+          setTimeout(attempt, SESSION_RESTORE_RETRY_MS)
+        }
+        attempt()
+      }
+
+      /**
+       * The marker itself: it renders NOTHING and only remembers which
+       * Session the user is looking at.
+       *
+       * The Session id does NOT come from the owner props of this seat (they
+       * are empty), it comes from the INJECT face the registration hands to
+       * the Host: for a session-scoped entry the Host calls the inject with
+       * the scope's Session id and puts what it returns into the entry's
+       * props. So the id is read from `props.sessionId`.
+       */
+      function SessionRestoreMarker(props) {
+        const sessionId = props && props.sessionId !== undefined && props.sessionId !== null
+          ? props.sessionId
+          : null
+        useEffect(() => {
+          rememberSession(sessionId)
+        }, [sessionId])
+        return null
+      }
+
       return {
         inject: ['slots', 'locale'],
         apply(ctx) {
@@ -10376,6 +10543,32 @@
       // THE SETTINGS PAGE lives on its OWN slot, keyed to this package.
       // Name + key + locale is exactly how dsh-mnemon registers there.
       ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({ name: 'plugins.bundle.config', key: 'dsh-autorestart', locale: NS }, SettingsPanel))
+          // THE SESSION THAT COMES BACK AFTER A RELOAD (2026-12-06). Two
+          // halves of one thing: the marker writes itself from the session
+          // header's utility seat (the seat that knows the Session id), and
+          // the restore runs here, right after the page loaded.
+          try {
+            ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+              name: 'conversation.session.header.utilities',
+              id: 'autorestart-session-restore',
+              order: 100,
+              // THE SESSION ID COMES FROM HERE. This seat has no owner props of
+              // its own, so the only way to learn the Session is the inject
+              // face: the Host calls the inject of a session-scoped entry
+              // with the scope's Session id, and what the inject returns
+              // becomes the entry's props (the renderer passes it to the
+              // component). The shipped plugin dsh-better-sidebar does the
+              // same for its own header entry.
+              inject: (sessionId) => ({ sessionId }),
+            }, SessionRestoreMarker))
+          } catch {
+            // A Host without that seat simply does not get a marker.
+          }
+          try {
+            restoreSession(ctx)
+          } catch {
+            // A reload that cannot restore anything must stay silent.
+          }
           // NOTE: the receipt of a settings change is NOT registered here. It
           // is a `sticky` strip INSIDE the settings panel (see
           // `saveNoticeBar`), because a window overlay put it on top of the

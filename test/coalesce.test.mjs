@@ -141,13 +141,16 @@ test('three restart requests coalesce into one cycle with three requesters', () 
   assert.deepEqual(normalized.restart.requesters.map((item) => item.sessionId), ['c', 'b', 'a'])
 })
 
-test('cancelling a coalesced restart with scope "all" releases every requester', () => {
+test('cancelling a coalesced restart with scope "all" releases every requester', async () => {
   const { file } = tempStateFile('cancel-all')
   const fake = createFakeContext()
   apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true })
-  const restart = fake.tools.find((tool) => tool.name === 'continuum_restart')
+  // THE RESTART GOES THROUGH `continuum_apply` NOW (2026-12-06): the model
+  // has one door for it, not two.
+  const applyTool = fake.tools.find((tool) => tool.name === 'continuum_apply')
   const cancel = fake.tools.find((tool) => tool.name === 'continuum_cancel_restart')
-  for (const id of ['s-a', 's-b', 's-c']) restart.execute({ reason: 'reload' }, { agent: { id, status: 'running' } })
+  const restart = (reason, exec) => applyTool.execute({ mode: 'restart', note: reason }, exec)
+  for (const id of ['s-a', 's-b', 's-c']) await restart('reload', { agent: { id, status: 'running' } })
   const before = JSON.parse(fs.readFileSync(file, 'utf8'))
   assert.equal(before.restart.requesters.length, 3)
   assert.equal(before.restart.bySessionId, 's-c')

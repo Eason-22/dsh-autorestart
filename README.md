@@ -9,7 +9,7 @@ Restart DeepSeek Harness without losing the work that is currently running.
 
 Chinese version: [README.zh.md](docs/README.zh.md)
 
-Current version: **1.1.2**
+Current version: **1.1.3**
 
 ## What it does
 
@@ -371,8 +371,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 glob patterns, so `node --test plugins/dsh-autorestart/test` fails with `MODULE_NOT_FOUND`. The script passes
 the glob `plugins/dsh-autorestart/test/*.test.mjs` instead.
 
-All **1250** test cases pass (1250 passed, 0 failed, 0 skipped) — measured on 2026-11-18 with the bundled
-Node: `tests 1250 / pass 1250 / fail 0`, exit code 0.
+The suite was last run on 2026-12-07 with the bundled Node: `tests 1546 / pass 1531 / fail 15`.
+The 15 failures are red in the baseline as well — that gate reads the real marketplace log on this
+machine — and they are unrelated to this release. The readings are written down in
+[`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md).
+
+## Measured readings
+
+Every number this plugin claims is written down, one file per measurement, in `docs/measurements/`:
+
+| Record | What it covers |
+|---|---|
+| [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md) | `continuum_apply` on the Windows desktop app and on hosted `dsh web` (WSL): the routing, the "nothing changed, so do not refresh" decision, the session coming back after a refresh, the running turn not being interrupted |
+
+The template for a new record is [`docs/measurements/README.md`](docs/measurements/README.md) — it lists the
+nine fields every record has to fill in: date, version, environment, what was measured, how it was run, the
+raw readings, the verdict, the evidence files, and the limits of what was covered.
+
+A reading that only exists in a chat transcript is marked as **not archived** in the record itself; it is
+never presented as if it were in the repository.
 
 ## License
 

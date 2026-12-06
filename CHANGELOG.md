@@ -1,5 +1,103 @@
 中文 / English
 
+## 1.1.3 — 2026-12-07
+
+这一版给「让改动生效」这件事装了一个总入口：模型只要说一句「让改动生效」，插件自己判断该重载、该刷新页面，还是该排队重启。
+
+### 一、新增 `continuum_apply`：一句话，插件自己判断该走哪一档
+
+以前要让改动生效，模型得自己分清三种情况：重载一下、刷新一下页面、还是干脆重启。现在多了一个工具 `continuum_apply`——模型只说「让改动生效」，**走哪一档由插件判断**。
+
+- 页面不用人按 F5：插件可以让页面自己刷新；
+- 刷新完回到**原来那个会话**，不用自己再点回来。
+
+### 二、「我要重启」也走同一个入口
+
+以前模型要重启，调的是 `continuum_restart`。现在这个入口不再单独给模型用了，改成 `continuum_apply` 带 `mode: "restart"`。
+
+**内部实现一个字都没改**：`reason` / `resume` / `defer_seconds` / `parkGoals` 四个参数都还在，行为与原来逐字节一致。变的只是「模型从哪个名字调它」。
+
+### 三、多了一个 `mode` 参数，不填就是自动路由
+
+四档：`auto`（默认）/ `reload` / `refresh` / `restart`。不填 `mode` 就是 `auto`，也就是「插件自己判断」。
+
+### 四、路由多了三条判断条件
+
+- `package.json` 改了 → **必须换进程**（加载器只在启动时读一次清单，热重载读不到新的那份）；
+- 安装副本与源目录内容不一致 → **先重装，不排队重启**（重启起来的还是旧副本）；
+- 硬链接还是拷贝 → 作为**证据**写进返回里，模型看得见，不用猜。
+
+### 五、重载之后自己验一次：文件变了但实例没换，就升级成排队重启
+
+有些改动热重载**根本换不掉**。插件在重载后自验证一次，发现「文件确实变了、但当前实例没换」，就自动升级为排队重启。**只升级一次，不会来回循环。**
+
+### 六、界面产物一个字节都没变，就不刷新
+
+刷新会闪屏，也会把输入框里没发出去的草稿弄丢。现在插件会比对界面产物：**一个字节都没变就不刷新**，草稿留着。
+
+### 七、每回合都给模型一份「什么时候该用哪个工具」的判据
+
+每回合注入触发判据（394 码点），模型不用凭印象猜该调哪个工具。
+
+### 实测记录
+
+本版所有读数都记在 [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md)：
+
+- **Windows 桌面端**（`restartMode: app`）：重启成功（`result: "ok"`、`mode: "app"`、耗时 **58,797 ms**），四项启动检查全过（`listener` / `routes`（**16** 条）/ `plugin` / `recovery`，`failedChecks: []`），重启前备份 **96,413,492 bytes / 16 files**，会话恢复；`continuum_apply` 真跑通。
+- **托管 web（WSL）**（`restartMode: command`）：`continuum_apply` 真跑通、路由判定正确、刷新后停在同一会话、正在跑的回合没被打断。
+- **测试**：`tests 1546 / pass 1531 / fail 15`（那 15 条基线就红，与本版改动无关）。
+- **盲测**：A 组 **6** 个场景全选 `continuum_apply`，偷懒 **0** 例（两个模型都测过）。
+- **变异验证**：心跳脚本 **4/4**、刷新判定 **4/4**、`continuum_apply` **9/9**、参数自检 **4/4**。
+
+---
+
+This release gives "make the change take effect" a single entry point: the model says "make it take effect" and the plugin decides whether to reload, to refresh the page, or to queue a graceful restart.
+
+### 1. A new `continuum_apply` tool: one sentence, and the plugin picks the path
+
+To make a change take effect, the model used to have to tell three cases apart by itself: reload the plugin, refresh the page, or restart everything. There is now a tool called `continuum_apply` — the model only says "make it take effect", and **the plugin decides which path to take**.
+
+- Nobody has to press F5: the plugin can refresh the page by itself;
+- after the refresh the page is back **on the same session**, so nobody has to click their way back to it.
+
+### 2. "I want a restart" goes through the same entry point
+
+The model used to ask for a restart with `continuum_restart`. That entry point is no longer registered for the model on its own; it is now `continuum_apply` with `mode: "restart"`.
+
+**The implementation did not change by one byte**: the four parameters `reason` / `resume` / `defer_seconds` / `parkGoals` are all still there, and the behaviour is byte-for-byte the same. What changed is only the name the model calls it by.
+
+### 3. A new `mode` parameter — leave it out and the routing is automatic
+
+Four values: `auto` (the default) / `reload` / `refresh` / `restart`. Leaving `mode` out means `auto`, which means "the plugin decides".
+
+### 4. Three more conditions the routing looks at
+
+- `package.json` changed → **the process has to be replaced** (the loader reads the manifest once, at startup, so a hot reload cannot pick up the new one);
+- the installed copy and the source directory do not match → **reinstall first, do not queue a restart** (a restart would bring the old copy back up);
+- hard link or copy → written into the answer as **evidence**, so the model can see it instead of guessing.
+
+### 5. After a reload the plugin checks itself: the file changed but the instance did not, so it becomes a queued restart
+
+Some changes a hot reload simply cannot pick up. The plugin verifies once after the reload and, when it finds "the file really did change, but the running instance did not", it upgrades the request to a queued restart. **It upgrades once — it never loops.**
+
+### 6. If not one byte of the interface changed, the page is not refreshed
+
+A refresh flickers and it throws away the draft you typed but did not send. The plugin now compares the interface artifacts: **if not one byte changed, it does not refresh**, and the draft stays where it is.
+
+### 7. The model gets the "which tool for what" rules every turn
+
+The trigger criteria are injected every turn (**394 code points**), so the model does not have to guess which tool to call.
+
+### Measured readings
+
+Every reading of this release is written down in [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md):
+
+- **Windows desktop** (`restartMode: app`): the restart succeeded (`result: "ok"`, `mode: "app"`, **58,797 ms**), all four boot checks passed (`listener` / `routes` (**16** routes) / `plugin` / `recovery`, `failedChecks: []`), the pre-restart backup was **96,413,492 bytes / 16 files**, the session came back, and `continuum_apply` really ran.
+- **Hosted web (WSL)** (`restartMode: command`): `continuum_apply` really ran, the routing decision was right, the refresh left the page on the same session, and the round that was running was not interrupted.
+- **Tests**: `tests 1546 / pass 1531 / fail 15` (those 15 are red in the baseline and unrelated to this release).
+- **Blind test**: in group A all **6** scenarios chose `continuum_apply`, with **0** lazy answers (two models were tested).
+- **Mutation checks**: heartbeat script **4/4**, refresh decision **4/4**, `continuum_apply` **9/9**, parameter self-check **4/4**.
+
 ## 1.1.2 — 2026-12-03
 
 这一版只修重启流程里的三个问题，没有新功能。

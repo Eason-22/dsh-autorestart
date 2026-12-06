@@ -4,7 +4,7 @@
 
 ![dsh-autorestart 图标](../assets/icon-180.png)
 
-当前版本：**1.1.2**
+当前版本：**1.1.3**
 
 ## 它做什么
 
@@ -332,8 +332,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 `node --test plugins/dsh-autorestart/test` 会以 `MODULE_NOT_FOUND` 失败；脚本传的是 glob
 `plugins/dsh-autorestart/test/*.test.mjs`。
 
-**1250** 个用例全绿（1250 通过 / 0 失败 / 0 跳过）——2026-11-18 本机用随附的 Node 实测：
-`tests 1250 / pass 1250 / fail 0`，退出码 0。
+**1546** 个用例，**1531 通过 / 15 失败**——2026-12-07 本机用随附的 Node 实测。那 15 条**基线就红**
+（闸门读了本机真实市场日志），与本版改动无关。读数记在
+[`docs/measurements/2026-12-07-continuum-apply.md`](measurements/2026-12-07-continuum-apply.md)。
+
+## 实测记录
+
+这个插件对外说过的每一个数字，都写在 `docs/measurements/` 里，一次实测一个文件：
+
+| 记录 | 覆盖什么 |
+|---|---|
+| [`docs/measurements/2026-12-07-continuum-apply.md`](measurements/2026-12-07-continuum-apply.md) | `continuum_apply` 在 Windows 桌面端与托管 web（WSL）上的实测：路由判定、「界面没变就不刷新」的判定、刷新后会话回来、正在跑的回合没被打断 |
+
+新记录的模板是 [`docs/measurements/README.md`](measurements/README.md)：九个字段一个都不能少——
+日期、版本、环境、测什么、怎么跑的、原始读数、结论、证据文件、这次没覆盖什么。
+
+只存在于会话里的证据，在记录里会如实标成「**未入库**」，不会冒充成仓库里已有的东西。
 
 ## 许可
 

@@ -66,13 +66,33 @@
 
 **一条限制，明说：**「副本漂移」这条判定**只对本机 `link:` / `file:` 安装的插件有效**（你自己写的、或本机 link 的）。**从市场装的第三方插件（版本号规格）进不了这条判定** —— 它没有源目录，宿主跑的就是它自己装的那份。实测：托管 web profile 的 7 个插件里，5 个是 `link:`、1 个是版本号规格、1 个是 https 安装包。
 
+### 九、修了两处「认不出插件」导致判定静默失效的问题
+
+这一版同时修掉了两处**同一种毛病**：插件认不出来，于是依赖「认得出插件」的判定**静默失效** —— 不报错、不提示，判定等于没做。
+
+- **bug ①（已修）**：宿主把 bundle 加载的插件命名成 `include:<配置行 id>`，插件只认裸名 → **带前缀的全认不出**。
+- **bug ②（已修）**：前缀后面那段是**配置行 id**，不保证等于包名 → `dsh-agent-teams`（配置行 id `agent-teams`）与 `dsh-better-sidebar`（配置行 id `better-sidebar`）**仍然认不出**。
+
+**大白话后果**：改了这类插件的 `package.json`，插件**不会提示你换进程**；重载之后实例真的没换，插件**也不会把它升级成排队重启**。用户被告知「已生效」，其实并没有生效。
+
+**怎么修的**：不再靠 label 字符串猜，改成读**磁盘事实** ——
+
+1. 包自己 `package.json` 里的 `name`（按宿主加载的模块名定位已安装的那个包）；
+2. 退而求其次：宿主加载的模块名（`@scope/pkg/tools` → `@scope/pkg`）；
+3. 最后才回退到 label 字符串。
+
+**所以**：**配置里的 `id` 写什么都不影响认插件**，id 跟包名不一致也不会漏判。
+
+**真机读数**：**217 条 label 判定** —— 修前 **0 个**本地插件被认出，修后 **5 个**（含 `dsh-agent-teams` 与 `dsh-better-sidebar`）。
+
 ### 实测记录
 
 本版所有读数都记在 [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md)：
 
 - **Windows 桌面端**（`restartMode: app`）：重启成功（`result: "ok"`、`mode: "app"`、耗时 **58,797 ms**），四项启动检查全过（`listener` / `routes`（**16** 条）/ `plugin` / `recovery`，`failedChecks: []`），重启前备份 **96,413,492 bytes / 16 files**，会话恢复；`continuum_apply` 真跑通。
 - **托管 web（WSL）**（`restartMode: command`）：`continuum_apply` 真跑通、路由判定正确、刷新后停在同一会话、正在跑的回合没被打断。
-- **测试**：`tests 1546 / pass 1531 / fail 15`（那 15 条基线就红，与本版改动无关）。
+- **测试**：`tests 1573 / pass 1558 / fail 15`（那 15 条基线就红，失败数没多，与本版改动无关）。
+- **认插件的真机读数**：**217 条 label 判定** —— 修前 **0 个**本地插件被认出，修后 **5 个**（含 `dsh-agent-teams` 与 `dsh-better-sidebar`）。
 - **盲测**：A 组 **6** 个场景全选 `continuum_apply`，偷懒 **0** 例（两个模型都测过）。
 - **变异验证**：心跳脚本 **4/4**、刷新判定 **4/4**、`continuum_apply` **9/9**、参数自检 **4/4**。
 
@@ -142,13 +162,33 @@ Three rules sit behind the table:
 
 **One limitation, said out loud:** the "the installed copy drifted from the source directory" check only works for plugins installed from a directory on this machine — a `link:` or a `file:` spec (the ones you wrote yourself, or that are linked locally). A third-party plugin installed from the market (a version spec) cannot be checked this way: it has no source directory, and the host is running exactly the copy it installed. Measured on the hosted web profile: of its 7 plugins, 5 are `link:`, 1 is a version spec and 1 is an https tarball.
 
+### 9. Two bugs where a plugin could not be recognized, so the checks silently did nothing
+
+This release also fixes two problems of the same kind: the plugin could not be recognized, and every check that depends on recognizing it **silently did nothing** — no error, no hint, the check was simply skipped.
+
+- **The old bug ① (fixed)**: the host names a plugin it loaded from a bundle `include:<configuration line id>`, and the plugin only knew the bare name → **everything with the prefix went unrecognized**.
+- **The old bug ② (fixed)**: the part behind the prefix is the **configuration line id**, which is not required to be the package name → `dsh-agent-teams` (line id `agent-teams`) and `dsh-better-sidebar` (line id `better-sidebar`) **were still unrecognized**.
+
+**In plain words, what it cost you**: change the `package.json` of such a plugin and the plugin **did not tell you that the process has to be replaced**; and when the reload really did not swap the instance, the plugin **did not upgrade it to a queued restart**. You were told "it has taken effect" while it had not.
+
+**How it is fixed**: no more guessing from the label string — the plugin reads the **fact on disk** instead:
+
+1. the `name` in the package's own `package.json` (the installed copy is located through the module the host loaded);
+2. failing that, the module the host loaded (`@scope/pkg/tools` → `@scope/pkg`);
+3. and only as the last resort the label string.
+
+**So**: **whatever you write as the `id` in the configuration, the plugin is still recognized** — an id that does not match the package name no longer makes a check miss.
+
+**Measured on the real host**: **217 label judgments** — before the fix **0** local plugins were recognized, after it **5** (including `dsh-agent-teams` and `dsh-better-sidebar`).
+
 ### Measured readings
 
 Every reading of this release is written down in [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md):
 
 - **Windows desktop** (`restartMode: app`): the restart succeeded (`result: "ok"`, `mode: "app"`, **58,797 ms**), all four boot checks passed (`listener` / `routes` (**16** routes) / `plugin` / `recovery`, `failedChecks: []`), the pre-restart backup was **96,413,492 bytes / 16 files**, the session came back, and `continuum_apply` really ran.
 - **Hosted web (WSL)** (`restartMode: command`): `continuum_apply` really ran, the routing decision was right, the refresh left the page on the same session, and the round that was running was not interrupted.
-- **Tests**: `tests 1546 / pass 1531 / fail 15` (those 15 are red in the baseline and unrelated to this release).
+- **Tests**: `tests 1573 / pass 1558 / fail 15` (those 15 are red in the baseline, the failure count did not grow, and they are unrelated to this release).
+- **Real-host reading of plugin recognition**: **217 label judgments** — before the fix **0** local plugins were recognized, after it **5** (including `dsh-agent-teams` and `dsh-better-sidebar`).
 - **Blind test**: in group A all **6** scenarios chose `continuum_apply`, with **0** lazy answers (two models were tested).
 - **Mutation checks**: heartbeat script **4/4**, refresh decision **4/4**, `continuum_apply` **9/9**, parameter self-check **4/4**.
 

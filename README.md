@@ -41,6 +41,7 @@ There is also a **countdown shutdown**: a moon button at the bottom of the sideb
 | `continuum_park_goal` | Disarm a goal so a queued restart can proceed |
 | `continuum_recover_now` | Retry post-restart recovery immediately |
 | `continuum_handoff` | Hand an over-limit session off to a fresh one |
+| `continuum_abort_agent` | Abort the turn a session is running right now, through the host's own cancel API. The queued work of that session survives by default |
 | `continuum_supervisor` | Inspect or install the self-starting supervisor |
 
 ## What gets routed where
@@ -69,6 +70,14 @@ Three rules sit behind the table:
 3. **You can ask for one gear by name.** `mode: "reload"` / `"refresh"` / `"restart"`; leave it out and the routing is automatic.
 
 > **One limitation, said out loud:** the "the installed copy drifted from the source directory" check only works for plugins installed from a directory on this machine — a `link:` or a `file:` spec (the ones you wrote yourself, or that are linked locally). A third-party plugin installed from the market (a version spec) cannot be checked this way: it has no source directory, and the host is running exactly the copy it installed. Measured on the hosted web profile: of its 7 plugins, 5 are `link:`, 1 is a version spec and 1 is an https tarball.
+
+### How a plugin is recognized
+
+Two of the rows above need to know **which** plugin they are talking about — "is the `package.json` that changed this plugin's?" and "did the reload really swap the instance?". The host does not always call a plugin by its package name, so the plugin is recognized like this:
+
+- **By the real package name on disk**: the `name` field of the plugin's own `package.json`, read from the directory the host loaded it from.
+- The name the host uses (`include:<configuration line id>`) is only the **last fallback**. The line id is written by hand in the configuration, and it is not required to be the same as the package name.
+- So **whatever you write as the `id` in the configuration, the plugin is still recognized** — an id that does not match the package name no longer makes a check quietly do nothing.
 
 ## Configuration
 
@@ -241,6 +250,15 @@ contribute a name and a version to the manifest, so they cost nothing on disk.
 
 Measured on this machine (2026-11-11, desktop client; read from the manifest and the disk):
 
+> **Where these numbers come from.** The readings in this subsection were measured in the **0.9.6 session of
+> 2026-11-11** — they are **not** from this release. Their raw output was **never filed** under
+> [`docs/measurements/`](docs/measurements/), so it **cannot be back-filled**: that run did not happen in this
+> round and its output is not in this repository. They are kept here to record the judgement made back then —
+> **they are not readings this release re-verified.**
+>
+> The readings of the other older rounds in these files (0.9.6 / 0.9.7 / 0.9.9 / 0.9.14 / 1.0.1) are the same:
+> none of them has a record in `docs/measurements/`.
+
 | Backup | Size | Files | `links` | `localized` | `thirdParty` |
 |---|---|---|---|---|---|
 | `2026-11-11T06-36-48-336Z` | **132.1 MB** | **820** | 7 | 0 | 145 (name + version only) |
@@ -277,6 +295,12 @@ remote, so none of them belongs in every pre-restart copy.
 a choice rather than a surprise: restoring a linked plugin needs one `pnpm install` before it runs again, and a
 plugin that keeps state in `data/` starts that state from empty. The plugin's own code, its manifest and the
 profile configuration come back complete either way.
+
+> **Where this number comes from.** The **1,151 MB → 58 MB** figure above, and the sizes in the "Left out" table
+> above it, were measured in the **0.9.14 round of 2026-11-23** — they are **not** from this release. Their raw
+> output was **never filed** under [`docs/measurements/`](docs/measurements/), so it **cannot be back-filled**:
+> that run did not happen in this round and its output is not in this repository. The figure is kept here to record
+> the judgement made back then — **it is not a reading this release re-verified.**
 
 **The comparison that decides "did anything change?" uses the same list.** The two used to disagree — "nothing
 changed" was decided on a smaller tree than the one the copy then walked — which is how a restart could skip the
@@ -398,10 +422,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 glob patterns, so `node --test plugins/dsh-autorestart/test` fails with `MODULE_NOT_FOUND`. The script passes
 the glob `plugins/dsh-autorestart/test/*.test.mjs` instead.
 
-The suite was last run on 2026-12-07 with the bundled Node: `tests 1546 / pass 1531 / fail 15`.
+The suite was last run on 2026-12-07 with the bundled Node: `tests 1573 / pass 1558 / fail 15`.
 The 15 failures are red in the baseline as well — that gate reads the real marketplace log on this
-machine — and they are unrelated to this release. The readings are written down in
-[`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md).
+machine — the failure count did not grow, and they are unrelated to this release. The readings are
+written down in
+[`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md),
+including the **217 label judgments** that measure how a plugin is recognized (0 local plugins
+recognized before the fix, 5 after it — section 10 of that record).
 
 ## Measured readings
 
@@ -409,7 +436,12 @@ Every number this plugin claims is written down, one file per measurement, in `d
 
 | Record | What it covers |
 |---|---|
-| [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md) | `continuum_apply` on the Windows desktop app and on hosted `dsh web` (WSL): the routing, the "nothing changed, so do not refresh" decision, the session coming back after a refresh, the running turn not being interrupted |
+| [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md) | `continuum_apply` on the Windows desktop app and on hosted `dsh web` (WSL): the routing, the "nothing changed, so do not refresh" decision, the session coming back after a refresh, the running turn not being interrupted; and how a plugin is recognized — 217 label judgments, 0 local plugins recognized before the fix and 5 after it |
+
+**Exception — the older rounds.** The readings of 0.9.6 / 0.9.7 / 0.9.9 / 0.9.14 / 1.0.1 are **not** in that
+directory: their raw output was never filed and cannot be back-filled, because those runs did not happen in this
+round. Each of them is marked where it appears — the rule is written down in
+[`docs/measurements/README.md`](docs/measurements/README.md).
 
 The template for a new record is [`docs/measurements/README.md`](docs/measurements/README.md) — it lists the
 nine fields every record has to fill in: date, version, environment, what was measured, how it was run, the

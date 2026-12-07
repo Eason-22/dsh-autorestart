@@ -43,6 +43,7 @@
   （217 条 label 判定、`tests 1573 / pass 1558 / fail 15` 这些读数都在里面 —— 那 15 条红已在本版内修掉）；
 - [`2026-12-07-repo-write-guard.md`](2026-12-07-repo-write-guard.md) 覆盖 1.2.0 收尾的两处修改
   （`tests 1576 / pass 1576 / fail 0`、守卫先红后绿、打包清单 69 → 68）。
+- [`2026-12-07-release-blocked.md`](2026-12-07-release-blocked.md)：发版流程走到推远端时被两道关卡挡住（实测证据闸缺「真触发一次」、闸与重启工具在本会话不可见、命令行推远端连不上 GitHub）。**远端从未被改动**，代码/文档/标签/读数全在本地；「工具为什么不可见」未查实。
 - [`2026-12-07-web-verify-after-linux-fix.md`](2026-12-07-web-verify-after-linux-fix.md)：Linux 修复之后在托管 web 实例上补的一轮实测 —— 插件自己的 `continuum_apply` 工具在文件真变之后认出被改的是 `dsh-autorestart` 自己（5 条判据全过；未执行重启）。
 
 **更早的轮次没有记录。** README、README.zh、平台矩阵里那些 **0.9.6 / 0.9.7 / 0.9.9 / 0.9.14 / 1.0.1**

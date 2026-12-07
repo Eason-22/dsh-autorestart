@@ -2,11 +2,11 @@
 
 ## 1.2.0 — 2026-12-07
 
-这一版给「让改动生效」这件事装了一个总入口：模型只要说一句「让改动生效」，插件自己判断该重载、该刷新页面，还是该排队重启。
+这一版给「让 DSH 插件或 DSH 配置的改动生效」这件事装了一个总入口：模型只要说一句「让改动生效」，插件自己判断该重载、该刷新页面，还是该排队重启。
 
 ### 一、新增 `continuum_apply`：一句话，插件自己判断该走哪一档
 
-以前要让改动生效，模型得自己分清三种情况：重载一下、刷新一下页面、还是干脆重启。现在多了一个工具 `continuum_apply`——模型只说「让改动生效」，**走哪一档由插件判断**。
+以前要让 DSH 插件或 DSH 配置的改动生效，模型得自己分清三种情况：重载一下、刷新一下页面、还是干脆重启。现在多了一个工具 `continuum_apply`——模型只说「让改动生效」，**走哪一档由插件判断**。
 
 - 页面不用人按 F5：插件可以让页面自己刷新；
 - 刷新完回到**原来那个会话**，不用自己再点回来。
@@ -43,7 +43,7 @@
 
 以前只说「插件自己判断走哪一档」，没写清**什么情况走哪一档**。这一版把整张路由规则表写进两份 README，这里也记一份：
 
-| 你改了什么 | 路由到 | 为什么 |
+| 你改了 DSH 的什么 | 路由到 | 为什么 |
 |---|---|---|
 | 插件的宿主代码（`index.js` / `lib/*.js`） | **重载**（界面产物没变就**不刷新**） | 宿主热重载能换掉；界面产物一个字节没变就不必刷 |
 | 插件的界面代码（`client.js`、样式） | **重载 + 刷新页面** | 界面产物变了，页面要重新加载才能拿到新的 |
@@ -170,11 +170,11 @@
 
 ---
 
-This release gives "make the change take effect" a single entry point: the model says "make it take effect" and the plugin decides whether to reload, to refresh the page, or to queue a graceful restart.
+This release gives "make a change to a DSH plugin or to the DSH configuration take effect" a single entry point: the model says "make it take effect" and the plugin decides whether to reload, to refresh the page, or to queue a graceful restart.
 
 ### 1. A new `continuum_apply` tool: one sentence, and the plugin picks the path
 
-To make a change take effect, the model used to have to tell three cases apart by itself: reload the plugin, refresh the page, or restart everything. There is now a tool called `continuum_apply` — the model only says "make it take effect", and **the plugin decides which path to take**.
+To make a change to a DSH plugin or to the DSH configuration take effect, the model used to have to tell three cases apart by itself: reload the plugin, refresh the page, or restart everything. There is now a tool called `continuum_apply` — the model only says "make it take effect", and **the plugin decides which path to take**.
 
 - Nobody has to press F5: the plugin can refresh the page by itself;
 - after the refresh the page is back **on the same session**, so nobody has to click their way back to it.

@@ -13,11 +13,11 @@ Current version: **1.2.0**
 
 ## What it does
 
-**One sentence: you change something, and this plugin makes it actually take effect — telling you honestly which gear it used.**
+**One sentence: after you change a DSH plugin or the DSH configuration, this plugin makes that change actually take effect — telling you honestly which gear it used.**
 
 Restarting is no longer the main job: **it is the heaviest of three paths.** A light change only needs a hot reload; when the interface changed, the page refreshes itself; only when the process really has to be replaced does a restart get queued.
 
-**1. One call makes a change take effect (`continuum_apply`).** You just say "make it take effect" and the plugin decides which gear applies:
+**1. One call makes a change to a DSH plugin or to the DSH configuration take effect (`continuum_apply`).** You just say "make it take effect" and the plugin decides which gear applies:
 
 | Gear | When it is used | What you see |
 |---|---|---|
@@ -51,7 +51,7 @@ There is also a **countdown shutdown**: a moon button at the bottom of the sideb
 
 | Tool | What it does |
 |---|---|
-| `continuum_apply` | Make a change on disk take effect: the host reloads the changed plugins, and queues a graceful restart (waits for every conversation to be idle) when one is really needed. Ask for a restart on its own with `mode: "restart"`. The answer carries a **`did`** key saying which gear was really used — `reload` / `reload+refresh` / `restart-queued` / `nothing`. **`restart-queued` means it was queued, not that it happened** |
+| `continuum_apply` | Make a change to a DSH plugin or to the DSH configuration take effect: the host reloads the changed plugins, and queues a graceful restart (waits for every conversation to be idle) when one is really needed. Ask for a restart on its own with `mode: "restart"`. The answer carries a **`did`** key saying which gear was really used — `reload` / `reload+refresh` / `restart-queued` / `nothing`. **`restart-queued` means it was queued, not that it happened** |
 | `continuum_status` | Phase, generation, queued requests, which sessions are blocking |
 | `continuum_cancel_restart` | Withdraw a queued request (`scope: "mine"` or `"all"`) |
 | `continuum_park_goal` | Disarm a goal so a queued restart can proceed |

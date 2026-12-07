@@ -2,11 +2,11 @@
 
 ## 1.2.0 — 2026-12-07
 
-这一版给「让 DSH 的改动生效」（装插件、卸插件、改插件、改配置都算）这件事装了一个总入口：模型只要说一句「让改动生效」，插件自己判断该重载、该刷新页面，还是该排队重启。
+这一版给「让 DSH 本体配置或插件的改动生效」这件事装了一个总入口：装插件、卸插件、改插件、改配置都算：模型只要说一句「让改动生效」，插件自己判断该重载、该刷新页面，还是该排队重启。
 
 ### 一、新增 `continuum_apply`：一句话，插件自己判断该走哪一档
 
-以前要让 DSH 的改动生效，模型得自己分清三种情况：重载一下、刷新一下页面、还是干脆重启。现在多了一个工具 `continuum_apply`——模型只说「让改动生效」，**走哪一档由插件判断**。
+以前要让 DSH 本体配置或插件的改动生效，模型得自己分清三种情况：重载一下、刷新一下页面、还是干脆重启。现在多了一个工具 `continuum_apply`——模型只说「让改动生效」，**走哪一档由插件判断**。
 
 - 页面不用人按 F5：插件可以让页面自己刷新；
 - 刷新完回到**原来那个会话**，不用自己再点回来。
@@ -170,11 +170,11 @@
 
 ---
 
-This release gives "make a change to DSH take effect" (installing, removing or changing a plugin, or changing the configuration) a single entry point: the model says "make it take effect" and the plugin decides whether to reload, to refresh the page, or to queue a graceful restart.
+This release gives "make a change to the DSH configuration or to a plugin take effect" a single entry point: installing, removing or changing a plugin, and changing the configuration: the model says "make it take effect" and the plugin decides whether to reload, to refresh the page, or to queue a graceful restart.
 
 ### 1. A new `continuum_apply` tool: one sentence, and the plugin picks the path
 
-To make a change to DSH take effect, the model used to have to tell three cases apart by itself: reload the plugin, refresh the page, or restart everything. There is now a tool called `continuum_apply` — the model only says "make it take effect", and **the plugin decides which path to take**.
+To make a change to the DSH configuration or to a plugin take effect, the model used to have to tell three cases apart by itself: reload the plugin, refresh the page, or restart everything. There is now a tool called `continuum_apply` — the model only says "make it take effect", and **the plugin decides which path to take**.
 
 - Nobody has to press F5: the plugin can refresh the page by itself;
 - after the refresh the page is back **on the same session**, so nobody has to click their way back to it.

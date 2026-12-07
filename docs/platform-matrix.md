@@ -86,7 +86,7 @@
 - 这一轮修的是两处**「认不出插件 → 判定静默失效」**的 bug：宿主把 bundle 加载的插件命名成
   `include:<配置行 id>`，而配置行 id **不保证等于包名**。修完按**磁盘上的真实包名**认插件，
   所以配置里的 `id` 写什么都不影响。
-- **测试**：`tests 1575 / pass 1575 / fail 0`（收尾这一轮的读数；更早一轮的 `1573 / 1558 / 15` 已在本版内修掉）。
+- **测试**：`tests 1576 / pass 1576 / fail 0`（收尾这一轮的读数；更早一轮的 `1573 / 1558 / 15` 已在本版内修掉）。
 - 本版的完整读数记在
   [`docs/measurements/2026-12-07-continuum-apply.md`](measurements/2026-12-07-continuum-apply.md) 的第 10 节，
   以及收尾这一轮的 [`docs/measurements/2026-12-07-repo-write-guard.md`](measurements/2026-12-07-repo-write-guard.md)。

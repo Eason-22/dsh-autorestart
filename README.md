@@ -422,7 +422,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 glob patterns, so `node --test plugins/dsh-autorestart/test` fails with `MODULE_NOT_FOUND`. The script passes
 the glob `plugins/dsh-autorestart/test/*.test.mjs` instead.
 
-The suite was last run on 2026-12-07 with the bundled Node: `tests 1575 / pass 1575 / fail 0`.
+The suite was last run on 2026-12-07 with the bundled Node: `tests 1576 / pass 1576 / fail 0`.
 That reading is written down in
 [`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md).
 An earlier round of the same day read `tests 1573 / pass 1558 / fail 15` — those 15 were red in the
@@ -439,7 +439,7 @@ Every number this plugin claims is written down, one file per measurement, in `d
 | Record | What it covers |
 |---|---|
 | [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md) | `continuum_apply` on the Windows desktop app and on hosted `dsh web` (WSL): the routing, the "nothing changed, so do not refresh" decision, the session coming back after a refresh, the running turn not being interrupted; and how a plugin is recognized — 217 label judgments, 0 local plugins recognized before the fix and 5 after it |
-| [`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md) | The two closing changes of 1.2.0: the tests no longer write a wrapper script into the repository, this machine's path is no longer tracked and no longer packed into the tarball, and the guard turning red and then green — `tests 1575 / pass 1575 / fail 0` |
+| [`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md) | The two closing changes of 1.2.0: the tests no longer write a wrapper script into the repository, this machine's path is no longer tracked and no longer packed into the tarball, and the guard turning red and then green — `tests 1576 / pass 1576 / fail 0` |
 
 **Exception — the older rounds.** The readings of 0.9.6 / 0.9.7 / 0.9.9 / 0.9.14 / 1.0.1 are **not** in that
 directory: their raw output was never filed and cannot be back-filled, because those runs did not happen in this

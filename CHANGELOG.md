@@ -93,6 +93,16 @@
 - **本机真实路径不再外泄。** 1.1.1 那次提交把一个写着本机 profile 路径的包装脚本带进了版本库。现在它不再被版本库跟踪（磁盘上那份原样留着，本机照常能用）、不再被提交、**也不再被打进发布包**。
 - **多了一道守卫。** 以后仓库里只要再出现指向临时目录的那类文件，测试立刻变红并点名是哪个文件、哪一行 —— 它自带一条自我检验，不是永远绿的摆设。
 
+### 十一、修了一处「在 Linux 上会把插件认错」的问题
+
+这一版里「按磁盘真实包名认插件」的实现，在 Linux 上有一个缺陷：从宿主给的文件路径往上找 `package.json` 时**没有边界**。Windows 风格的路径（例如 `C:/plugins/dsh-alpha/index.js`）在 Linux 上不是绝对路径，往上找会一路走到**当前目录**，把「正在运行的那个目录里的包」认成这个插件 —— 结果是「哪些插件被替换了」这个判定在 Linux 上会报出错误的插件名。
+
+- **修法**：路径不是本系统的绝对路径 → 不读磁盘，退回用宿主给的模块名。
+- **影响**：Windows 上的行为不变（那条路径本来就是绝对路径）；Linux 上不再认错。
+- **补了一条跨平台回归用例**：不碰真实磁盘，钉住「非本系统绝对路径不许读盘」。
+
+> 这一处是在**发版前的 Linux 预演**里抓到的：本机（Windows）全绿，Linux 上 5 条红。真实 Linux 宿主会不会触发同样的路径形状，**没有验证过** —— 只确认了机制上这条路存在、现已堵上。
+
 ### 实测记录
 
 本版所有读数都记在两份记录里：
@@ -101,7 +111,7 @@
 
 - **Windows 桌面端**（`restartMode: app`）：重启成功（`result: "ok"`、`mode: "app"`、耗时 **58,797 ms**），四项启动检查全过（`listener` / `routes`（**16** 条）/ `plugin` / `recovery`，`failedChecks: []`），重启前备份 **96,413,492 bytes / 16 files**，会话恢复；`continuum_apply` 真跑通。
 - **托管 web（WSL）**（`restartMode: command`）：`continuum_apply` 真跑通、路由判定正确、刷新后停在同一会话、正在跑的回合没被打断。
-- **测试**：`tests 1575 / pass 1575 / fail 0`（本版收尾时的读数，见 `2026-12-07-repo-write-guard.md`；更早一轮的 `1573 / 1558 / 15` 记在 `2026-12-07-continuum-apply.md`，那 15 条红已在本版内修掉）。
+- **测试**：`tests 1576 / pass 1576 / fail 0`（本版收尾时的读数，见 `2026-12-07-repo-write-guard.md`；更早一轮的 `1573 / 1558 / 15` 记在 `2026-12-07-continuum-apply.md`，那 15 条红已在本版内修掉）。
 - **认插件的真机读数**：**217 条 label 判定** —— 修前 **0 个**本地插件被认出，修后 **5 个**（含 `dsh-agent-teams` 与 `dsh-better-sidebar`）。
 - **盲测**：A 组 **6** 个场景全选 `continuum_apply`，偷懒 **0** 例（两个模型都测过）。
 - **变异验证**：心跳脚本 **4/4**、刷新判定 **4/4**、`continuum_apply` **9/9**、参数自检 **4/4**。
@@ -199,6 +209,25 @@ Two problems where "running the tests dirties the repository" were fixed while c
 - **This machine's real path no longer leaks.** Release 1.1.1 committed a wrapper script that contained this machine's profile path. It is no longer tracked by the repository (the copy on disk stays exactly as it is, so this machine keeps working), it can no longer be committed, and it is **no longer packed into the published tarball** either.
 - **A guard was added.** From now on, as soon as such a file pointing at a temporary directory shows up in the repository again, the tests turn red and name the file and the line — and the guard carries its own self-check, so it is not a decoration that is always green.
 
+### 11. Fixed a problem where a plugin could be misidentified on Linux
+
+The "recognize a plugin by the real package name on disk" part of this release had a defect on
+Linux: walking up from the file path the host gave to find `package.json` had **no boundary**. A
+Windows-shaped path (say `C:/plugins/dsh-alpha/index.js`) is not absolute on Linux, so the walk
+ended in the **current directory** and named whatever package lives there as the plugin — which made
+"which plugins were replaced" report the wrong plugin name on Linux.
+
+- **The fix**: a path that is not absolute on this platform reads nothing from the disk; the host's
+  own word is the answer.
+- **Impact**: behaviour on Windows is unchanged (that path was absolute there all along); Linux no
+  longer misidentifies the package.
+- **A cross-platform regression test was added**: it touches no real disk and pins "a path that is
+  not absolute on this platform must not read the disk".
+
+> This was caught by a **pre-release rehearsal on Linux**: green on this machine (Windows), five red
+> on Linux. Whether a real Linux host ever hands over a path of that shape has **not been verified** —
+> only that the route existed in the mechanism and is now closed.
+
 ### Measured readings
 
 Every reading of this release is written down in two records:
@@ -207,7 +236,7 @@ Every reading of this release is written down in two records:
 
 - **Windows desktop** (`restartMode: app`): the restart succeeded (`result: "ok"`, `mode: "app"`, **58,797 ms**), all four boot checks passed (`listener` / `routes` (**16** routes) / `plugin` / `recovery`, `failedChecks: []`), the pre-restart backup was **96,413,492 bytes / 16 files**, the session came back, and `continuum_apply` really ran.
 - **Hosted web (WSL)** (`restartMode: command`): `continuum_apply` really ran, the routing decision was right, the refresh left the page on the same session, and the round that was running was not interrupted.
-- **Tests**: `tests 1575 / pass 1575 / fail 0` (the reading taken while closing this release, see `2026-12-07-repo-write-guard.md`; the earlier `1573 / 1558 / 15` is filed in `2026-12-07-continuum-apply.md` — those 15 red tests were fixed inside this release).
+- **Tests**: `tests 1576 / pass 1576 / fail 0` (the reading taken while closing this release, see `2026-12-07-repo-write-guard.md`; the earlier `1573 / 1558 / 15` is filed in `2026-12-07-continuum-apply.md` — those 15 red tests were fixed inside this release).
 - **Real-host reading of plugin recognition**: **217 label judgments** — before the fix **0** local plugins were recognized, after it **5** (including `dsh-agent-teams` and `dsh-better-sidebar`).
 - **Blind test**: in group A all **6** scenarios chose `continuum_apply`, with **0** lazy answers (two models were tested).
 - **Mutation checks**: heartbeat script **4/4**, refresh decision **4/4**, `continuum_apply` **9/9**, parameter self-check **4/4**.

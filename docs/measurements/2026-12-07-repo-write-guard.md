@@ -53,8 +53,8 @@ git check-ignore -v --no-index tools/rescue/launch-rescue.bat
 **1. 全量测试**
 
 ```
-ℹ tests 1575
-ℹ pass 1575
+ℹ tests 1576
+ℹ pass 1576
 ℹ fail 0
 ℹ skipped 0
 ```
@@ -156,3 +156,105 @@ verdict: ok    unexpected_count: 0    changes_total: 156    freshness: fresh
   安装器只给「桌面图标文件」加可执行位，没有给脚本本身加。
   **因此 Linux 用户双击救援按钮可能没有反应 —— 这一条没有在真实 Linux 上验证过。**
   macOS 不受此影响（它把脚本复制一份到桌面再赋权）。
+
+---
+
+## 补记：Linux 上 5 条红的修复（2026-12-07，commit `7a600c5`）
+
+### 日期
+
+2026-12-07
+
+### 版本
+
+1.2.0（**未发布**）。源码 commit：`7a600c5`。
+
+### 环境
+
+- Windows 桌面版 DSH（`link:` 装），Node v24.22.1。
+- **Linux：WSL Ubuntu-22.04，Node v24.15.0**，在**全新的 `git clone` 检出**上跑（不是 `/mnt/c` 挂载）。
+- CI 侧的环境是 GitHub Actions 的 `ubuntu-latest` + Node 24；本轮用 WSL 预演同一条命令 `node --test test/`。
+
+### 测什么
+
+| # | 判据 | 怎么算对 |
+|---|---|---|
+| 1 | 回归点定位 | 二分到具体 commit：上一个 commit 在 Linux 上全绿、下一个 commit 变红 |
+| 2 | 修复后 Linux 全绿 | Linux 真检出 `fail 0` |
+| 3 | Windows 不退步 | 本机 `fail 0`，且绝对路径那一路仍读盘 |
+| 4 | 新用例真能拦住 | 拿掉守卫（变异）→ 新用例变红 |
+
+### 怎么跑的
+
+```bash
+# Linux 侧：全新克隆后跑全量
+node --test test/
+
+# 二分：逐个 commit 检出后单跑受影响的两个文件
+git checkout <commit>
+node --test test/apply.test.mjs
+
+# 变异验证：在 Linux 侧的临时克隆里删掉守卫那一行，单跑
+node --test test/package-name-match.test.mjs
+```
+
+### 原始读数
+
+**二分（Linux，`test/apply.test.mjs`）**
+
+```
+87fb04f  tests 17 / pass 17 / fail 0     # 合并自动路由
+a67f972  tests 17 / pass 14 / fail 3     # 按磁盘包名认插件  ← 回归点
+d3e9adf  tests 17 / pass 14 / fail 3     # 之后没有再加重
+```
+
+**Linux 全量**
+
+```
+修前（d3e9adf）: tests 1571 / pass 1557 / fail 5 / skipped 9
+修后（7a600c5）: tests 1572 / pass 1563 / fail 0 / skipped 9
+```
+
+（1571 → 1572 是新增的那 1 条；1557 → 1563 是 5 条转绿 + 1 条新用例。）
+
+**Windows 本机全量**
+
+```
+tests 1576 / pass 1576 / fail 0 / skipped 0
+```
+
+**变异验证（Linux 临时克隆，删掉守卫那一行）**
+
+```
+tests 14 / pass 13 / fail 1
+✖ a file path that is not absolute on this platform never names the package that runs the suite
+  AssertionError: the host word is the answer
+  + actual   'the-suite-itself'
+  - expected 'dsh-alpha'
+```
+
+**根因（实测）**：Windows 风格的 `C:/plugins/dsh-alpha/index.js`，按两种路径规则往上找的落点不同：
+
+```
+Windows 规则: C:/plugins/dsh-alpha → C:/plugins → C:/   最后读 C:\package.json（不存在）
+Linux 规则  : C:/plugins/dsh-alpha → C:/plugins → C: → .  最后读 package.json（当前目录）
+```
+
+`path.isAbsolute()` 对这条路径：Linux = `false`，Windows = `true`。
+
+### 结论
+
+**过了。** 四条判据全部满足；独立只读验收员 8 条逐条核对全部通过，
+并额外做了基线对照（独立复现「Linux 上 5 条红」）。
+
+### 证据文件
+
+- 守卫在版本库里：`lib/apply.js` 的 `packageNameOfFile` 开头 `if (!path.isAbsolute(file)) return ''`。
+- 回归用例在版本库里：`test/package-name-match.test.mjs`。
+- 本记录里的命令输出**未入库**（会话内产生）；重跑上面「怎么跑的」几条即可复现。
+
+### 限制
+
+- **没有在真实 Linux 宿主上验证过**「宿主会不会给出那种非本系统绝对路径的形状」—— 只验证了机制上这条路存在、现已堵上。
+- Linux 侧是在 WSL（Ubuntu-22.04）里跑的；CI 的 `ubuntu-latest` 镜像与 WSL 不完全相同，**CI 本身要等推远端之后才算真正验过**。
+- 变异验证是在**临时克隆**里做的，真实仓库没有被改动。

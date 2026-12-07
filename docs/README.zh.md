@@ -381,7 +381,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 `node --test plugins/dsh-autorestart/test` 会以 `MODULE_NOT_FOUND` 失败；脚本传的是 glob
 `plugins/dsh-autorestart/test/*.test.mjs`。
 
-**1575** 个用例，**1575 通过 / 0 失败**——2026-12-07 本机用随附的 Node 实测（收尾这一轮的读数），记在
+**1576** 个用例，**1576 通过 / 0 失败**——2026-12-07 本机用随附的 Node 实测（收尾这一轮的读数），记在
 [`docs/measurements/2026-12-07-repo-write-guard.md`](measurements/2026-12-07-repo-write-guard.md)。
 同一天更早一轮是 **1573 个用例、1558 通过 / 15 失败**：那 15 条**基线就红**（闸门读了本机真实市场日志），
 已在本版内修掉，读数记在
@@ -395,7 +395,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 | 记录 | 覆盖什么 |
 |---|---|
 | [`docs/measurements/2026-12-07-continuum-apply.md`](measurements/2026-12-07-continuum-apply.md) | `continuum_apply` 在 Windows 桌面端与托管 web（WSL）上的实测：路由判定、「界面没变就不刷新」的判定、刷新后会话回来、正在跑的回合没被打断；以及「插件是怎么被认出来的」——217 条 label 判定，修前 0 个本地插件被认出、修后 5 个 |
-| [`docs/measurements/2026-12-07-repo-write-guard.md`](measurements/2026-12-07-repo-write-guard.md) | 1.2.0 收尾的两处修改：测试不再往仓库写包装脚本、本机路径不再进版本库也不再进发布包、守卫先红后绿 —— `tests 1575 / pass 1575 / fail 0` |
+| [`docs/measurements/2026-12-07-repo-write-guard.md`](measurements/2026-12-07-repo-write-guard.md) | 1.2.0 收尾的两处修改：测试不再往仓库写包装脚本、本机路径不再进版本库也不再进发布包、守卫先红后绿 —— `tests 1576 / pass 1576 / fail 0` |
 
 **例外：更早的轮次。** 0.9.6 / 0.9.7 / 0.9.9 / 0.9.14 / 1.0.1 那些读数**不在这个目录里** —— 它们的原始输出
 没有入库、无法补录（那些实测没有在本轮发生）。它们出现的地方都已如实标注，规矩写在

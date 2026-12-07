@@ -42,6 +42,7 @@
     "lib/**/*.js",
     "supervisor/supervisor.js",
     "tools/**",
+    "!tools/rescue/launch-rescue-*.bat",
     "scripts/build-icon.mjs",
     "scripts/clear-dsh-auth-cookies.mjs",
     "scripts/cleanup-shell-backups.mjs",

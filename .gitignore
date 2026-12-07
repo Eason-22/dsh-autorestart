@@ -4,3 +4,7 @@ test/*dsh-shortcut-icon-*
 test/*AppData*
 *dsh-shortcut-icon-[0-9A-Za-z]*/
 home*AppData*Local*
+# 救援台的快捷方式包装脚本是按机器生成的（`launch-rescue-<profile 名>.bat`），
+# 里面写死本机的 profile 路径：对别人是错的，还暴露机器信息。
+# 真正的启动器 `launch-rescue.bat` 不带那个短横线，所以这条规则不会误伤它。
+tools/rescue/launch-rescue-*.bat

@@ -75,11 +75,31 @@ function makeRuntime(stateDir) {
 }
 
 /**
- * The runtime AS THE ROUTE SEES IT, with the desktop and the icon copy
- * pointed at temporary places. Everything else is the real runtime.
+ * A LAUNCHER IN A TEMPORARY PLACE, with a stub .bat next to it.
+ *
+ * WHY THIS EXISTS (2026-12-07): the installer writes the profile wrapper NEXT
+ * TO THE LAUNCHER IT IS GIVEN - `tools/rescue/install-shortcut.mjs` puts it in
+ * the launcher's own directory. A test that does not say where the launcher is
+ * therefore writes that wrapper into the REPOSITORY, and the wrapper points at
+ * a sandbox that is gone the next minute: litter nobody asked for. So the test
+ * says where the launcher is, and the repository stays clean.
+ *
+ * @param {string} tag what this sandbox is for; it shows up in the directory name
+ * @returns {string} the launcher the desktop icon should point at
+ */
+function temporaryLauncher(tag) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-rescue-icon-${tag}-`))
+  const launcher = path.join(dir, 'launch-rescue.bat')
+  fs.writeFileSync(launcher, '@echo off\r\n')
+  return launcher
+}
+
+/**
+ * The runtime AS THE ROUTE SEES IT, with the desktop, the icon copy and the
+ * launcher pointed at temporary places. Everything else is the real runtime.
  *
  * @param {object} runtime
- * @param {{ desktopDir: string, iconCopyPath: string }} places
+ * @param {{ desktopDir: string, iconCopyPath: string, target: string }} places
  * @returns {object}
  */
 function runtimeWithTemporaryPlaces(runtime, places) {
@@ -90,6 +110,7 @@ function runtimeWithTemporaryPlaces(runtime, places) {
       return runtime.installRescueIcon({
         desktopDir: places.desktopDir,
         iconCopyPath: places.iconCopyPath,
+        target: places.target,
       })
     },
     recordRescueIconChoice(choice) { return runtime.recordRescueIconChoice(choice) },
@@ -139,7 +160,12 @@ test('the answer of the rescue-icon question is remembered, and the question is 
   const iconCopyPath = path.join(desktopDir, 'icon.ico')
 
   const { runtime, config } = makeRuntime(stateDir)
-  const route = buildRescueIconRoute(emptyCtx, runtimeWithTemporaryPlaces(runtime, { desktopDir, iconCopyPath }), config)
+  const target = temporaryLauncher('remembered')
+  const route = buildRescueIconRoute(
+    emptyCtx,
+    runtimeWithTemporaryPlaces(runtime, { desktopDir, iconCopyPath, target }),
+    config,
+  )
 
   // BEFORE ANY ANSWER: the question may be asked, and nothing is recorded.
   assert.equal(runtime.rescueIconChoice, null)
@@ -232,7 +258,11 @@ test('the route refuses an answer it does not understand, and refuses an unconfi
   const { runtime, config } = makeRuntime(stateDir)
   const route = buildRescueIconRoute(
     emptyCtx,
-    runtimeWithTemporaryPlaces(runtime, { desktopDir, iconCopyPath: path.join(desktopDir, 'icon.ico') }),
+    runtimeWithTemporaryPlaces(runtime, {
+      desktopDir,
+      iconCopyPath: path.join(desktopDir, 'icon.ico'),
+      target: temporaryLauncher('refused'),
+    }),
     config,
   )
 

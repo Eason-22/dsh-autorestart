@@ -9663,9 +9663,15 @@ const titleOfSummary = (item) => {
      * icon to a short path FIRST (a shortcut whose IconLocation points straight
      * into the repository shows a blank sheet on Windows).
      *
-     * @param {{ desktopDir?: string, iconCopyPath?: string }} [options] where the
-     *   desktop and the icon copy are; the installer finds the real ones when
-     *   this is not said.
+     * @param {{ desktopDir?: string, iconCopyPath?: string, target?: string }} [options] where the
+     *   desktop, the icon copy and the launcher the icon points at are; the
+     *   installer finds the real ones when this is not said.
+     *
+     * `target` matters because THE PROFILE WRAPPER IS WRITTEN NEXT TO THE
+     * LAUNCHER (the installer puts it in the launcher's own directory). A caller
+     * that wants that wrapper somewhere else - a test, for example - says where
+     * the launcher is. Not said: the launcher of the repository, as always.
+     *
      * @returns {Promise<object>} the outcome of the installation
      */
     async installRescueIcon(options = {}) {
@@ -9682,6 +9688,9 @@ const titleOfSummary = (item) => {
             : {}),
           ...(typeof options.iconCopyPath === 'string' && options.iconCopyPath !== ''
             ? { iconCopyPath: options.iconCopyPath }
+            : {}),
+          ...(typeof options.target === 'string' && options.target !== ''
+            ? { target: options.target }
             : {}),
         })
         return result && typeof result === 'object' ? result : { ok: false, error: '安装器没有返回结果。' }

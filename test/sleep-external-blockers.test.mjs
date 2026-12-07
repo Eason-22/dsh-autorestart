@@ -14,7 +14,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { isolateMarketState } from './_market-isolation.mjs'
 import { apply, sleepGate } from '../index.js'
+
+// THE MARKET OF THIS MACHINE MUST NOT REACH THESE TESTS (2026-12-07). The gate
+// reads the plugin market's queue log and its status route, and both live on
+// the machine the suite runs on — so the colour of a test would depend on
+// whether THIS machine happened to have an update queued. See
+// test/_market-isolation.mjs.
+isolateMarketState()
 
 /** A runtime that would otherwise let the machine go. */
 function baseRuntime(overrides = {}) {

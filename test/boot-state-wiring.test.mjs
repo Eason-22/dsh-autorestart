@@ -1,4 +1,5 @@
 import './_tmp-guard.mjs'
+import { isolateMarketState } from './_market-isolation.mjs'
 /**
  * THE BOOT MARKER AND THE AUTOMATIC ROLLBACK (task T3).
  *
@@ -39,6 +40,13 @@ import {
   readBootState,
   writeBootStarting,
 } from '../lib/boot-state.js'
+
+// THE MARKET OF THIS MACHINE MUST NOT REACH THESE TESTS (2026-12-07). The gate
+// reads the plugin market's queue log and its status route, and both live on
+// the machine the suite runs on — so the colour of a test would depend on
+// whether THIS machine happened to have an update queued. See
+// test/_market-isolation.mjs.
+isolateMarketState()
 
 // THE TEST SIGNAL. Node sets it for every test file; it is set here as well so
 // the guard that keeps a test run out of the real profile is always on.

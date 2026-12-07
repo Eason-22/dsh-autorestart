@@ -22,6 +22,7 @@
 
 // Every temporary directory this file creates is removed when the run ends.
 import './_tmp-guard.mjs'
+import { isolateMarketState } from './_market-isolation.mjs';
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -34,6 +35,13 @@ import {
   createRuntime,
   normalizeConfig,
 } from '../index.js';
+
+// THE MARKET OF THIS MACHINE MUST NOT REACH THESE TESTS (2026-12-07). The gate
+// reads the plugin market's queue log and its status route, and both live on
+// the machine the suite runs on — so the colour of a test would depend on
+// whether THIS machine happened to have an update queued. See
+// test/_market-isolation.mjs.
+isolateMarketState();
 
 /** The file the answer of this question is written to. */
 const RECORD_FILE = 'rescue-icon-choice.json'

@@ -9,7 +9,7 @@ Restart DeepSeek Harness without losing the work that is currently running.
 
 Chinese version: [README.zh.md](docs/README.zh.md)
 
-Current version: **1.1.3**
+Current version: **1.2.0**
 
 ## What it does
 
@@ -42,6 +42,33 @@ There is also a **countdown shutdown**: a moon button at the bottom of the sideb
 | `continuum_recover_now` | Retry post-restart recovery immediately |
 | `continuum_handoff` | Hand an over-limit session off to a fresh one |
 | `continuum_supervisor` | Inspect or install the self-starting supervisor |
+
+## What gets routed where
+
+`continuum_apply` with no `mode` picks the gear by itself. This is what it picks, and why:
+
+| What you changed | Routed to | Why |
+|---|---|---|
+| The plugin's own host-side code (`index.js` / `lib/*.js`) | **Reload** (and **no refresh** when the interface artifacts did not change) | The host's hot reload can swap it, and if not one byte of the interface changed there is nothing to refresh |
+| The plugin's interface code (`client.js`, styles) | **Reload + refresh the page** | The interface artifacts changed, so the page has to load the new ones |
+| The plugin's `package.json` | **Queue a restart** | The loader reads the manifest once, at startup; a hot reload cannot pick up a new one |
+| Installing or removing a plugin | **Reload + refresh the page** | The client graph gained or lost an entry |
+| The host's own code | **Queue a restart** | The host says: this module is in the static dependency graph, a hot reload cannot swap it |
+| A module that is not inside the plugin tree | **Queue a restart** | The host says: it is not inside the plugin tree |
+| The host could not finish comparing the files | **Queue a restart** | The host says: it cannot tell which modules changed |
+| A plugin package that was moved to another directory | **Queue a restart** | The host says: the package was moved |
+| A host without hot reload | **Queue a restart** | No hot reload service can be found |
+| The file changed but the instance did not, after the reload | **Upgraded to a queued restart** (upgraded once only) | The hot reload did not really swap it; only a restart can |
+| The installed copy and the source directory do not match | **Reinstall first — no queued restart** | A restart would load the very same stale copy |
+| The interface-artifact graph cannot be read | **Reload + a coarse refresh decision** (refresh if any plugin was swapped); the answer says it was a coarse one | Nothing is known about whether the artifacts changed, so it plays it safe |
+
+Three rules sit behind the table:
+
+1. **The reload always comes first.** A restart is only queued when the host says in so many words that it cannot swap the change.
+2. **The page is only refreshed when the interface artifacts really changed.** That saves one flicker and one lost draft in the input box.
+3. **You can ask for one gear by name.** `mode: "reload"` / `"refresh"` / `"restart"`; leave it out and the routing is automatic.
+
+> **One limitation, said out loud:** the "the installed copy drifted from the source directory" check only works for plugins installed from a directory on this machine — a `link:` or a `file:` spec (the ones you wrote yourself, or that are linked locally). A third-party plugin installed from the market (a version spec) cannot be checked this way: it has no source directory, and the host is running exactly the copy it installed. Measured on the hosted web profile: of its 7 plugins, 5 are `link:`, 1 is a version spec and 1 is an https tarball.
 
 ## Configuration
 

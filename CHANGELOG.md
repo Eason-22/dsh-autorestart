@@ -1,6 +1,6 @@
 中文 / English
 
-## 1.1.3 — 2026-12-07
+## 1.2.0 — 2026-12-07
 
 这一版给「让改动生效」这件事装了一个总入口：模型只要说一句「让改动生效」，插件自己判断该重载、该刷新页面，还是该排队重启。
 
@@ -38,6 +38,33 @@
 ### 七、每回合都给模型一份「什么时候该用哪个工具」的判据
 
 每回合注入触发判据（394 码点），模型不用凭印象猜该调哪个工具。
+
+### 八、路由规则写清楚了：什么改动走哪一档
+
+以前只说「插件自己判断走哪一档」，没写清**什么情况走哪一档**。这一版把整张路由规则表写进两份 README，这里也记一份：
+
+| 你改了什么 | 路由到 | 为什么 |
+|---|---|---|
+| 插件的宿主代码（`index.js` / `lib/*.js`） | **重载**（界面产物没变就**不刷新**） | 宿主热重载能换掉；界面产物一个字节没变就不必刷 |
+| 插件的界面代码（`client.js`、样式） | **重载 + 刷新页面** | 界面产物变了，页面要重新加载才能拿到新的 |
+| 插件的 `package.json` | **排队重启** | 加载器只在启动时读一次清单，热重载换不掉 |
+| 装了 / 卸了插件 | **重载 + 刷新页面** | 客户端图有条目新增或消失 |
+| 宿主自己的代码 | **排队重启** | 宿主报告「这个模块在静态依赖图里，热重载换不掉」 |
+| 不在插件树里的模块 | **排队重启** | 宿主报告「不在插件树内」 |
+| 宿主比文件没比完，说不准哪些模块变了 | **排队重启** | 宿主报告「文件比较没能完成」 |
+| 插件包被挪到别的目录 | **排队重启** | 宿主报告「包被挪了」 |
+| 这台宿主没有热重载 | **排队重启** | 探测不到热重载服务 |
+| 重载后文件变了但实例没换 | **升级为排队重启**（只升级一次） | 热重载没真的换掉，重启才能换 |
+| 安装副本与源目录内容不一致 | **先重装，不排队重启** | 重启装的还是旧副本 |
+| 读不到界面产物图 | **重载 + 粗判刷新**（有插件被换就刷），返回里明说是粗判 | 不知道产物变没变，保守处理 |
+
+这张表背后有三条：
+
+1. **重载永远先做** —— 重启只在宿主明确说「换不掉」时才排上。
+2. **刷新只在界面产物真的变了才做** —— 省掉一次闪屏和输入框草稿丢失。
+3. **想要某一档可以直接指定** —— `mode: "reload"` / `"refresh"` / `"restart"`，不填就是自动路由。
+
+**一条限制，明说：**「副本漂移」这条判定**只对本机 `link:` / `file:` 安装的插件有效**（你自己写的、或本机 link 的）。**从市场装的第三方插件（版本号规格）进不了这条判定** —— 它没有源目录，宿主跑的就是它自己装的那份。实测：托管 web profile 的 7 个插件里，5 个是 `link:`、1 个是版本号规格、1 个是 https 安装包。
 
 ### 实测记录
 
@@ -87,6 +114,33 @@ A refresh flickers and it throws away the draft you typed but did not send. The 
 ### 7. The model gets the "which tool for what" rules every turn
 
 The trigger criteria are injected every turn (**394 code points**), so the model does not have to guess which tool to call.
+
+### 8. The routing rules, written down: which change goes to which gear
+
+The release notes used to say only that the plugin picks the gear by itself, without saying **which case goes to which gear**. This release puts the whole routing table into both READMEs, and records it here as well:
+
+| What you changed | Routed to | Why |
+|---|---|---|
+| The plugin's own host-side code (`index.js` / `lib/*.js`) | **Reload** (and **no refresh** when the interface artifacts did not change) | The host's hot reload can swap it, and if not one byte of the interface changed there is nothing to refresh |
+| The plugin's interface code (`client.js`, styles) | **Reload + refresh the page** | The interface artifacts changed, so the page has to load the new ones |
+| The plugin's `package.json` | **Queue a restart** | The loader reads the manifest once, at startup; a hot reload cannot pick up a new one |
+| Installing or removing a plugin | **Reload + refresh the page** | The client graph gained or lost an entry |
+| The host's own code | **Queue a restart** | The host says: this module is in the static dependency graph, a hot reload cannot swap it |
+| A module that is not inside the plugin tree | **Queue a restart** | The host says: it is not inside the plugin tree |
+| The host could not finish comparing the files | **Queue a restart** | The host says: it cannot tell which modules changed |
+| A plugin package that was moved to another directory | **Queue a restart** | The host says: the package was moved |
+| A host without hot reload | **Queue a restart** | No hot reload service can be found |
+| The file changed but the instance did not, after the reload | **Upgraded to a queued restart** (upgraded once only) | The hot reload did not really swap it; only a restart can |
+| The installed copy and the source directory do not match | **Reinstall first — no queued restart** | A restart would load the very same stale copy |
+| The interface-artifact graph cannot be read | **Reload + a coarse refresh decision** (refresh if any plugin was swapped); the answer says it was a coarse one | Nothing is known about whether the artifacts changed, so it plays it safe |
+
+Three rules sit behind the table:
+
+1. **The reload always comes first.** A restart is only queued when the host says in so many words that it cannot swap the change.
+2. **The page is only refreshed when the interface artifacts really changed.** That saves one flicker and one lost draft in the input box.
+3. **You can ask for one gear by name.** `mode: "reload"` / `"refresh"` / `"restart"`; leave it out and the routing is automatic.
+
+**One limitation, said out loud:** the "the installed copy drifted from the source directory" check only works for plugins installed from a directory on this machine — a `link:` or a `file:` spec (the ones you wrote yourself, or that are linked locally). A third-party plugin installed from the market (a version spec) cannot be checked this way: it has no source directory, and the host is running exactly the copy it installed. Measured on the hosted web profile: of its 7 plugins, 5 are `link:`, 1 is a version spec and 1 is an https tarball.
 
 ### Measured readings
 

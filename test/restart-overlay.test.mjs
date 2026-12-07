@@ -309,6 +309,8 @@ function mountClient({ health = {}, language = 'zh' } = {}) {
       register: (registration, Component) => ({ registration, Component }),
     },
   }
+  // THE FAKE HOST SAYS HOW IT WOULD BE RESTARTED: a host that cannot be
+  // restarted is never promised a restart - the plugin says so instead.
   module.apply(ctx)
 
   const componentOf = (id) => {
@@ -787,7 +789,7 @@ test('the stage carried by the routes has the number of blocking tasks on it', a
     provide: () => {},
     emit: () => {},
   }
-  apply(ctx, { stateFile: path.join(dir, 'state.json'), enabled: true, recoveryDelayMs: 0 })
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile: path.join(dir, 'state.json'), enabled: true, recoveryDelayMs: 0 })
 
   // THE RESTART DOOR (2026-12-06): `continuum_apply` with `mode: "restart"` is
   // the door the model has for a restart; `continuum_restart` is not a tool any

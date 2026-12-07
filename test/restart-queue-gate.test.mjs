@@ -168,7 +168,9 @@ async function queueRestart(tools) {
 test('① a queued restart keeps its poller after the intent is gone, and is finally allowed', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, timers, tools, log } = createContext()
-  const runtime = apply(ctx, {
+  // THE FAKE HOST SAYS HOW IT WOULD BE RESTARTED: a host that cannot be
+  // restarted is never promised a restart - the plugin says so instead.
+  const runtime = apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('poller'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -225,7 +227,7 @@ test('① a queued restart keeps its poller after the intent is gone, and is fin
 test('② agent-status heartbeats do not keep the quiet window from filling', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, timers, tools, fire } = createContext()
-  apply(ctx, { stateFile: tempStateFile('heartbeat'), recoveryDelayMs: 0, enabled: true, settleMs: 10000 })
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile: tempStateFile('heartbeat'), recoveryDelayMs: 0, enabled: true, settleMs: 10000 })
 
   await queueRestart(tools)
 
@@ -256,7 +258,7 @@ test('③ a conversation that is really running keeps the gate at wait', async (
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const running = { id: 'sess-busy', status: 'running' }
   const { ctx, routes, timers, tools } = createContext({ agents: [running] })
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('busy'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -292,7 +294,7 @@ test('④ a market install keeps the gate shut and is named as plugin-install', 
   market.setInstalling('dsh-foo', 'install')
 
   const { ctx, routes, timers, tools } = createContext()
-  const runtime = apply(ctx, {
+  const runtime = apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('market-busy'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -332,7 +334,7 @@ test('⑤ once the market is done and the cooldown passed, the restart happens',
   market.setInstalling()
 
   const { ctx, routes, timers, tools } = createContext()
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('market-done'),
     recoveryDelayMs: 0,
     enabled: true,

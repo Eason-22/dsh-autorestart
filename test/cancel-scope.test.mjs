@@ -110,7 +110,7 @@ function readState(file) {
 function mount(label) {
   const { file } = tempStateFile(label)
   const fake = createFakeContext()
-  apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true })
+  apply(fake.ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile: file, recoveryDelayMs: 0, enabled: true })
   // THE RESTART IS ASKED FOR THROUGH `continuum_apply` NOW (2026-12-06):
   // `continuum_restart` is not a model-facing tool any more - one door, not two.
   const applyTool = fake.tools.find((tool) => tool.name === 'continuum_apply')

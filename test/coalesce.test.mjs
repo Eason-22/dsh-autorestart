@@ -105,6 +105,8 @@ function createFakeContext({ services = {}, runningAgents = [] } = {}) {
 
 async function runBootRecovery(fake) {
   const pending = fake.timeouts.shift()
+  // THE FAKE HOST SAYS HOW IT WOULD BE RESTARTED: a host that cannot be
+  // restarted is never promised a restart - the plugin says so instead.
   assert.ok(pending, 'apply() must schedule a boot-recovery timer')
   pending.fn()
   await new Promise((resolve) => setTimeout(resolve, 50))
@@ -152,7 +154,7 @@ test('three restart requests coalesce into one cycle with three requesters', () 
 test('cancelling a coalesced restart with scope "all" releases every requester', async () => {
   const { file } = tempStateFile('cancel-all')
   const fake = createFakeContext()
-  apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true })
+  apply(fake.ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile: file, recoveryDelayMs: 0, enabled: true })
   // THE RESTART GOES THROUGH `continuum_apply` NOW (2026-12-06): the model
   // has one door for it, not two.
   const applyTool = fake.tools.find((tool) => tool.name === 'continuum_apply')
@@ -188,7 +190,7 @@ test('boot recovery wakes more pending sessions than one batch', async () => {
       },
     },
   })
-  apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, maxSessions: 2, recoveryBatchDelayMs: 0, enabled: true })
+  apply(fake.ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile: file, recoveryDelayMs: 0, maxSessions: 2, recoveryBatchDelayMs: 0, enabled: true })
   await runBootRecovery(fake)
   assert.equal(resolved.length, 3, 'batching wakes every pending session in this boot')
   for (const agent of followups) assert.equal(agent.followups.length, 1)

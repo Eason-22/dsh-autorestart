@@ -254,7 +254,9 @@ function requestRestart(availableTools) {
 test('routine session events every two seconds do not keep the restart waiting', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
-  apply(ctx, {
+  // THE FAKE HOST SAYS HOW IT WOULD BE RESTARTED: a host that cannot be
+  // restarted is never promised a restart - the plugin says so instead.
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('routine'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -285,7 +287,7 @@ test('routine session events every two seconds do not keep the restart waiting',
 test('the grace window of ten seconds still holds the restart back', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('grace-hold'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -314,7 +316,7 @@ test('the grace window of ten seconds still holds the restart back', async (t) =
 test('without a grace the window is the settle window alone', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('no-grace'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -339,7 +341,7 @@ test('without a grace the window is the settle window alone', async (t) => {
 test('a session event that says work happened DOES reset the window', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('work'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -365,7 +367,7 @@ test('a conversation that is really running blocks the restart for ever', async 
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const agent = runningAgent('sess-busy')
   const { ctx, routes, tools, fire } = createContext({ agents: [agent] })
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('running'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -391,7 +393,7 @@ test('a conversation that is really running blocks the restart for ever', async 
 test('the gate and the state route agree, and the reason explains an empty blocker list', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, fire } = createContext()
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('consistent'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -424,7 +426,7 @@ test('the gate and the state route agree, and the reason explains an empty block
 test('the pending restart says in the log why the gate says no', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, timers, tools, logs, fire } = createContext()
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('diagnostic'),
     recoveryDelayMs: 0,
     enabled: true,

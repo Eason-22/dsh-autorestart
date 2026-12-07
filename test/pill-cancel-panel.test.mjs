@@ -280,6 +280,8 @@ function mountClient({ health = {}, cancelAnswer = null, language = 'zh' } = {})
       register: (registration, Component) => ({ registration, Component }),
     },
   }
+  // THE FAKE HOST SAYS HOW IT WOULD BE RESTARTED: a host that cannot be
+  // restarted is never promised a restart - the plugin says so instead.
   module.apply(ctx)
 
   const componentOf = (id) => {
@@ -655,7 +657,7 @@ function mountPlugin(label) {
     }
     return undefined
   }
-  apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true })
+  apply(fake.ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile: file, recoveryDelayMs: 0, enabled: true })
   // THE RESTART IS ASKED FOR THROUGH `continuum_apply` NOW (2026-12-06).
   const applyTool = fake.tools.find((tool) => tool.name === 'continuum_apply')
   const cancelRoute = routes.find((route) => route.path === '/__dsh_autorestart/cancel')

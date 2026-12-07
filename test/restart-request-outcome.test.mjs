@@ -115,7 +115,7 @@ function createFakeContext({ runningAgents = [] } = {}) {
 function mount(label, options = {}) {
   const { dir, file } = tempStateFile(label)
   const fake = createFakeContext()
-  apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true, ...options })
+  apply(fake.ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile: file, recoveryDelayMs: 0, enabled: true, ...options })
   // THE RESTART IS ASKED FOR THROUGH `continuum_apply` NOW (2026-12-06).
   const applyTool = fake.tools.find((tool) => tool.name === 'continuum_apply')
   const cancel = fake.tools.find((tool) => tool.name === 'continuum_cancel_restart')

@@ -112,7 +112,7 @@ const agent = (sessionId, extra = {}) => ({
 async function bootPlugin(label, agents) {
   const setup = tempStateFile(label)
   const harness = createContext({ agents, stateFile: setup.file, ...setup })
-  apply(harness.ctx, {
+  apply(harness.ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: setup.file,
     backupDir: setup.backups,
     restartCommand: 'restart-the-host',

@@ -139,7 +139,7 @@ function readState(file) {
  */
 function applyPlugin(ctx, file, overrides = {}) {
   const powerOffs = []
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: file,
     recoveryDelayMs: 0,
     enabled: true,

@@ -259,6 +259,7 @@ import {
   APPLY_DIDS,
   APPLY_MODES,
   createApplyService,
+  describeRestartCapability,
 } from './lib/apply.js'
 import {
   buildCustomCommand,
@@ -5207,6 +5208,37 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
   }))
 
   /**
+   * CAN THE GOAL OF THIS SESSION STILL BE TAKEN AWAY?
+   *
+   * The question is asked of the LIVE goal and of nothing else: the very same
+   * authority (`selectGoalDisarms`) that `disarmGoal` asks decides here, so
+   * the answer here and the decision there can never disagree.
+   *
+   * WHY (bug, 2026-12-07, the 0.9.6 semantics): the queued restart used to
+   * answer "has this session been disarmed before?" — and the answer was YES
+   * for ever, because it came from a record in memory. So the SECOND request
+   * of the SAME session never disarmed the goal again, even when the goal had
+   * been armed again in between (real reading, session `e1bce9a6`: the first
+   * request at 13:05:07 wrote the record, the second at 15:19:01 wrote none,
+   * and the goal was still running).
+   *
+   * The record is REPORTING MATERIAL ONLY — the same rule `selectGoalDisarms`
+   * already follows for the checkpoint records: it says what happened, it must
+   * never decide what happens next.
+   *
+   * @param {string} sessionId
+   * @returns {boolean} true when the goal may be taken away right now
+   */
+  const goalCanBeDisarmedNow = (sessionId) => {
+    const { disarms } = selectGoalDisarms([{ sessionId }], {
+      getGoal: (id) => goalFor(id),
+      disarmedGoals: disarmedGoalRecords(),
+      parkedGoals: parkedGoalRecords(),
+    })
+    return disarms.length > 0
+  }
+
+  /**
    * DISARM THE GOAL OF THE SESSION THAT ASKED FOR THE RESTART — AT ONCE.
    *
    * Real reading (restart-gate.json, 2026-11-02): a restart asked for by a
@@ -5240,7 +5272,22 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
       if (sessionId === '') continue
       // 'settings' is the page itself, not a conversation: it has no goal.
       if (sessionId === 'settings') continue
-      if (queuedGoalDisarms.has(sessionId)) continue
+      // THE RECORD IS NOT A VETO (bug, 2026-12-07; the 0.9.6 semantics).
+      //
+      // The old line was `if (queuedGoalDisarms.has(sessionId)) continue`: the
+      // memory record answered "has this session been disarmed before?", and
+      // the answer stayed YES for ever — so the SECOND request of the SAME
+      // session never disarmed the goal again, even when the goal had been
+      // armed again in between (real reading, session `e1bce9a6`: the first
+      // request at 13:05:07 wrote the record, the second at 15:19:01 wrote
+      // none, and the goal was still running).
+      //
+      // What decides now is the LIVE goal: a goal that is still disarmed has
+      // nothing left to take away (nothing is written, nothing is reported,
+      // nothing is logged), and a goal that was armed again is taken away
+      // again — with a FRESH record (`setDisarmedGoal` overwrites), so the
+      // record says which cycle owns the goal now.
+      if (queuedGoalDisarms.has(sessionId) && !goalCanBeDisarmedNow(sessionId)) continue
       try {
         // WHY this goal is disarmed is written INTO THE RECORD, together with
         // the timestamp and the ownership of the disarm (bug, 2026-11-12): it
@@ -7857,13 +7904,22 @@ const titleOfSummary = (item) => {
     log.warn('executing graceful restart', { generation: state.generation, pid: process.pid })
     try {
       // How the host is restarted: the custom command, or the desktop app.
-      const useCustomCommand = config.restartMode === 'command' && config.restartCommand.trim() !== ''
-      const canRelaunchDesktop = Boolean(env.isDesktopApp && env.appExePath)
-      if (!useCustomCommand && !canRelaunchDesktop) {
+      //
+      // THE SAME FUNCTION THE QUEUE-TIME CHECK USES (`describeRestartCapability`
+      // in lib/apply.js). There is ONE rule for "can this host be restarted",
+      // and both places ask it: the queue-time check (which decides whether
+      // the answer may say "a restart is queued") and this execution-time
+      // check. Two copies of the rule would drift apart, and then a host could
+      // be told "queued" by one of them and refused by the other - which is
+      // exactly the promise this plugin used to make and could not keep.
+      const capability = describeRestartCapability({ config, env })
+      const useCustomCommand = capability.useCustomCommand
+      const canRelaunchDesktop = capability.canRelaunchDesktop
+      if (!capability.canRestart) {
         // No restart method at all (the host is not the desktop app and there is
         // no custom command): nothing is restarted, so nothing is snapshotted
         // either — there is no rollback point for a restart that never happens.
-        log.warn('no restart method available (not the desktop app and restartCommand is empty); leaving the checkpoint in place')
+        log.warn(`no restart method available (${capability.reason}); leaving the checkpoint in place`)
         // AN ATTEMPT THAT CANNOT RESTART STILL OWES ITS ROLLBACK POINT (task t42):
         // take it before giving up, then keep the poller alive so the request is
         // not silently abandoned (4.1 — the stopPolling above must never be final).
@@ -12540,6 +12596,12 @@ export function buildLifecycleTools(runtime, config) {
     // the PROCESS, so the bump survives this very plugin being replaced by
     // the reload - which is exactly when it matters most.
     bumpReloadToken: () => runtime.bumpReloadToken(),
+    // CAN THIS HOST BE RESTARTED AT ALL? The router asks BEFORE it promises
+    // "a restart is queued", so a host that cannot be restarted is told so
+    // right away instead of being given a promise that is never kept. The
+    // question is asked through THE SAME FUNCTION the execution-time check
+    // uses, so the two cannot disagree.
+    getRestartCapability: () => describeRestartCapability({ config, env: runtime.env }),
   })
 
   tool({
@@ -12770,13 +12832,36 @@ export function injectPageHeartbeat(html, bootId, routePath, reloadToken) {
  * (`mode: "restart"`). This is a real Host hook, so it applies without touching any
  * AGENTS.md. Only the trigger criterion is repeated every turn; the long spec lives
  * in the tool descriptions.
+ *
+ * HOW TO REPORT IS IN HERE TOO (2026-12-07). The rules against calling a queued
+ * restart "done" were ALREADY in the `continuum_apply` description — but a tool
+ * description is read while the model is ABOUT TO CALL the tool, and the wrong
+ * report is written AFTERWARDS, when that description is out of sight. So the
+ * reporting rules live in the one text that is on screen every single turn (see
+ * docs/model-guidance-first.md §3.1 and §5.1: a rule that hangs on a place that can
+ * disappear WILL disappear). It is guidance, never a gate: nothing here refuses
+ * anything (docs/model-gate-policy.md §1 — the default answer is always guidance).
+ *
+ * EXPORTED so a test can prove what the host really sends to the model, instead of
+ * reading this file and believing it.
  */
-const AUTORESTART_PROMPT = [
+export const AUTORESTART_PROMPT = [
   '## dsh-autorestart',
   'The host applies changes; by-hand restarts are blocked and interrupt other turns.',
   '- Anything that must take effect (plugin code/config, a plugin installed/removed) → `continuum_apply`; the host decides reload, refresh or restart.',
   '- A restart on its own → `continuum_apply` with `mode: "restart"` (no separate restart tool).',
   '- Only want the state → `continuum_status` (read-only).',
+  '',
+  '### Reporting what the change did',
+  'The host answers with the gear it really used (`did`). Calling a queued restart "done"',
+  'makes the user act on code that is not running, so name the gear instead of "it worked":',
+  '- `reload` / `reload+refresh` → the plugins were swapped (and the page refreshed); the PROCESS did not change, so this is NOT a restart.',
+  '- `restart-queued` → the restart is QUEUED and has NOT run yet (it runs at the next idle moment); a queued restart is NOT a finished restart.',
+  '- `nothing` → nothing changed on disk, so nothing was reloaded.',
+  'Only a host that came back as a NEW PROCESS counts as "restarted".',
+  'Good: "reloaded the plugins — the new code is live in this same process."',
+  'Bad: "restart done, the change is live." (the restart was only queued)',
+  'If the report has to be short, keep the gear name and drop the rest — a bare "done / applied / live" is not a report.',
 ].join('\n')
 
 /** Register the restart-policy section in the global system prompt. */

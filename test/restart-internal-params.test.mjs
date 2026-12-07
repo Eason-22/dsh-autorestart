@@ -122,7 +122,7 @@ function createContext({ agents, profile }) {
 async function bootPlugin(label) {
   const setup = tempStateFile(label)
   const harness = createContext({ agents: [agent('sess-caller')], profile: setup.profile })
-  const runtime = apply(harness.ctx, {
+  const runtime = apply(harness.ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: setup.file,
     backupDir: setup.backups,
     restartCommand: 'restart-the-host',

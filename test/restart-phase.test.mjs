@@ -65,6 +65,8 @@ function makeProfile(root, { count = 60, size = 4096 } = {}) {
   return profile;
 }
 
+// THE FAKE HOST SAYS HOW IT WOULD BE RESTARTED: a host that cannot be
+// restarted is never promised a restart - the plugin says so instead.
 /** The fake Cordis context: enough services for `apply()` to register routes. */
 function fakeContext({ routes = [], tools = [] } = {}) {
   const services = {
@@ -125,7 +127,7 @@ test('the click makes phase="waiting" readable at once (well under a second)', a
   const stateFile = path.join(dir, 'state.json');
   const routes = [];
   const tools = [];
-  apply(fakeContext({ routes, tools }), { stateFile, enabled: true, recoveryDelayMs: 0 });
+  apply(fakeContext({ routes, tools }), { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile, enabled: true, recoveryDelayMs: 0 });
 
   // THE RESTART DOOR (2026-12-06): `continuum_apply` with `mode: "restart"` is
   // the door the model has for a restart; `continuum_restart` is not a tool any

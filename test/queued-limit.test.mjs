@@ -276,7 +276,9 @@ function fireDeferPoll(timers) {
 test('a queued message blocks the restart inside the grace window', (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes } = createContext({ agents: [queuedAgent('sess-queued')] })
-  apply(ctx, {
+  // THE FAKE HOST SAYS HOW IT WOULD BE RESTARTED: a host that cannot be
+  // restarted is never promised a restart - the plugin says so instead.
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('inside'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -302,7 +304,7 @@ test('a queued message blocks the restart inside the grace window', (t) => {
 test('a queued message that nobody claims stops blocking the restart and is named', (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, said } = createContext({ agents: [queuedAgent('sess-stuck')] })
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('stale'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -328,7 +330,7 @@ test('a queued message that nobody claims stops blocking the restart and is name
 test('without an upper bound a queued message blocks the restart for ever', (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes } = createContext({ agents: [queuedAgent('sess-queued')] })
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('nograce'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -349,7 +351,7 @@ test('a RUNNING session always blocks the restart, under every grace setting', (
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   for (const grace of [60000, 0, 1]) {
     const { ctx, routes } = createContext({ agents: [runningAgent('sess-busy')] })
-    apply(ctx, {
+    apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
       stateFile: tempStateFile(`running-${grace}`),
       recoveryDelayMs: 0,
       enabled: true,
@@ -371,7 +373,7 @@ test('a session that starts working loses its queue timer and gets a new one', (
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const agent = queuedAgent('sess-mixed')
   const { ctx, routes } = createContext({ agents: [agent] })
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('mixed'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -412,7 +414,7 @@ test('a session that starts working loses its queue timer and gets a new one', (
 test('the state route reports the upper bound of a queued message', (t) => {
   patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes } = createContext()
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: tempStateFile('state'),
     recoveryDelayMs: 0,
     enabled: true,
@@ -425,7 +427,7 @@ test('after the hard deadline the restart waits visibly and keeps the request', 
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes, tools, timers, said } = createContext({ agents: [runningAgent('sess-hold')] })
   const file = tempStateFile('long-wait')
-  apply(ctx, {
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000,
     stateFile: file,
     recoveryDelayMs: 0,
     enabled: true,
@@ -481,7 +483,7 @@ test('after the hard deadline the restart waits visibly and keeps the request', 
 test('without a long wait the state payload carries none', (t) => {
   patchNow({ value: 1_700_000_000_000 }, t)
   const { ctx, routes } = createContext()
-  apply(ctx, { stateFile: tempStateFile('no-long-wait'), recoveryDelayMs: 0, enabled: true })
+  apply(ctx, { restartMode: 'command', restartCommand: 'echo restart', rollbackTimeoutMs: 1000, stateFile: tempStateFile('no-long-wait'), recoveryDelayMs: 0, enabled: true })
   assert.equal(stateOf(routes).longWait, null)
 })
 

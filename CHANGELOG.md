@@ -85,13 +85,23 @@
 
 **真机读数**：**217 条 label 判定** —— 修前 **0 个**本地插件被认出，修后 **5 个**（含 `dsh-agent-teams` 与 `dsh-better-sidebar`）。
 
+### 十、测试不再往仓库里写东西；本机路径不再外泄
+
+这一版收尾时修了两处「跑测试会弄脏仓库」的问题：
+
+- **跑测试不再往仓库里写文件。** 以前每跑一次全量测试，仓库里就多出一个指向临时目录的包装脚本；现在测试把它自己的输出写进系统临时目录，跑完仓库一个字节都不变。
+- **本机真实路径不再外泄。** 1.1.1 那次提交把一个写着本机 profile 路径的包装脚本带进了版本库。现在它不再被版本库跟踪（磁盘上那份原样留着，本机照常能用）、不再被提交、**也不再被打进发布包**。
+- **多了一道守卫。** 以后仓库里只要再出现指向临时目录的那类文件，测试立刻变红并点名是哪个文件、哪一行 —— 它自带一条自我检验，不是永远绿的摆设。
+
 ### 实测记录
 
-本版所有读数都记在 [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md)：
+本版所有读数都记在两份记录里：
+[`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md)（自动路由与两端实测）与
+[`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md)（本节这两处修改）：
 
 - **Windows 桌面端**（`restartMode: app`）：重启成功（`result: "ok"`、`mode: "app"`、耗时 **58,797 ms**），四项启动检查全过（`listener` / `routes`（**16** 条）/ `plugin` / `recovery`，`failedChecks: []`），重启前备份 **96,413,492 bytes / 16 files**，会话恢复；`continuum_apply` 真跑通。
 - **托管 web（WSL）**（`restartMode: command`）：`continuum_apply` 真跑通、路由判定正确、刷新后停在同一会话、正在跑的回合没被打断。
-- **测试**：`tests 1573 / pass 1558 / fail 15`（那 15 条基线就红，失败数没多，与本版改动无关）。
+- **测试**：`tests 1575 / pass 1575 / fail 0`（本版收尾时的读数，见 `2026-12-07-repo-write-guard.md`；更早一轮的 `1573 / 1558 / 15` 记在 `2026-12-07-continuum-apply.md`，那 15 条红已在本版内修掉）。
 - **认插件的真机读数**：**217 条 label 判定** —— 修前 **0 个**本地插件被认出，修后 **5 个**（含 `dsh-agent-teams` 与 `dsh-better-sidebar`）。
 - **盲测**：A 组 **6** 个场景全选 `continuum_apply`，偷懒 **0** 例（两个模型都测过）。
 - **变异验证**：心跳脚本 **4/4**、刷新判定 **4/4**、`continuum_apply` **9/9**、参数自检 **4/4**。
@@ -181,13 +191,23 @@ This release also fixes two problems of the same kind: the plugin could not be r
 
 **Measured on the real host**: **217 label judgments** — before the fix **0** local plugins were recognized, after it **5** (including `dsh-agent-teams` and `dsh-better-sidebar`).
 
+### 10. Tests no longer write into the repository; this machine's path no longer leaks
+
+Two problems where "running the tests dirties the repository" were fixed while closing this release:
+
+- **Running the tests no longer writes files into the repository.** Before, every full run left a wrapper script in the repository that pointed at a temporary directory. Now the tests write their own output into the system temporary directory, and the repository does not change by a single byte.
+- **This machine's real path no longer leaks.** Release 1.1.1 committed a wrapper script that contained this machine's profile path. It is no longer tracked by the repository (the copy on disk stays exactly as it is, so this machine keeps working), it can no longer be committed, and it is **no longer packed into the published tarball** either.
+- **A guard was added.** From now on, as soon as such a file pointing at a temporary directory shows up in the repository again, the tests turn red and name the file and the line — and the guard carries its own self-check, so it is not a decoration that is always green.
+
 ### Measured readings
 
-Every reading of this release is written down in [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md):
+Every reading of this release is written down in two records:
+[`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md) (the automatic routing and the two ends) and
+[`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md) (the two changes in this section):
 
 - **Windows desktop** (`restartMode: app`): the restart succeeded (`result: "ok"`, `mode: "app"`, **58,797 ms**), all four boot checks passed (`listener` / `routes` (**16** routes) / `plugin` / `recovery`, `failedChecks: []`), the pre-restart backup was **96,413,492 bytes / 16 files**, the session came back, and `continuum_apply` really ran.
 - **Hosted web (WSL)** (`restartMode: command`): `continuum_apply` really ran, the routing decision was right, the refresh left the page on the same session, and the round that was running was not interrupted.
-- **Tests**: `tests 1573 / pass 1558 / fail 15` (those 15 are red in the baseline, the failure count did not grow, and they are unrelated to this release).
+- **Tests**: `tests 1575 / pass 1575 / fail 0` (the reading taken while closing this release, see `2026-12-07-repo-write-guard.md`; the earlier `1573 / 1558 / 15` is filed in `2026-12-07-continuum-apply.md` — those 15 red tests were fixed inside this release).
 - **Real-host reading of plugin recognition**: **217 label judgments** — before the fix **0** local plugins were recognized, after it **5** (including `dsh-agent-teams` and `dsh-better-sidebar`).
 - **Blind test**: in group A all **6** scenarios chose `continuum_apply`, with **0** lazy answers (two models were tested).
 - **Mutation checks**: heartbeat script **4/4**, refresh decision **4/4**, `continuum_apply` **9/9**, parameter self-check **4/4**.

@@ -25,6 +25,7 @@
 
 // Every temporary directory this file creates is removed when the run ends.
 import './_tmp-guard.mjs'
+import { isolateMarketState, market } from './_market-isolation.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -32,6 +33,13 @@ import path from 'node:path'
 import test from 'node:test'
 
 import { apply } from '../index.js'
+
+// THE MARKET OF THIS MACHINE MUST NOT REACH THESE TESTS (2026-12-07). The gate
+// reads the plugin market's queue log and its status route, and both live on
+// the machine the suite runs on — so the colour of a test would depend on
+// whether THIS machine happened to have an update queued. The market a test
+// wants is scripted on `market` (see test/_market-isolation.mjs).
+isolateMarketState()
 
 const HEALTH_PATH = '/__dsh_autorestart/health'
 
@@ -278,13 +286,10 @@ test('③ a conversation that is really running keeps the gate at wait', async (
 
 test('④ a market install keeps the gate shut and is named as plugin-install', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
-  const realFetch = globalThis.fetch
-  globalThis.fetch = async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({ busy: true, active: true, currentPackage: 'dsh-foo', phase: 'install' }),
-  })
-  t.after(() => { globalThis.fetch = realFetch })
+  // THE MARKET SAYS IT IS INSTALLING (2026-12-07): the answer comes from this
+  // test's own market, never from the machine the suite runs on.
+  isolateMarketState(t)
+  market.setInstalling('dsh-foo', 'install')
 
   const { ctx, routes, timers, tools } = createContext()
   const runtime = apply(ctx, {
@@ -321,14 +326,10 @@ test('④ a market install keeps the gate shut and is named as plugin-install', 
 
 test('⑤ once the market is done and the cooldown passed, the restart happens', async (t) => {
   const clock = patchNow({ value: 1_700_000_000_000 }, t)
-  const realFetch = globalThis.fetch
-  let busy = true
-  globalThis.fetch = async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({ busy, active: busy }),
-  })
-  t.after(() => { globalThis.fetch = realFetch })
+  // THE MARKET IS BUSY AT FIRST, AND IDLE LATER (2026-12-07): the answer comes
+  // from this test's own market, never from the machine the suite runs on.
+  isolateMarketState(t)
+  market.setInstalling()
 
   const { ctx, routes, timers, tools } = createContext()
   apply(ctx, {
@@ -350,7 +351,7 @@ test('⑤ once the market is done and the cooldown passed, the restart happens',
   await flush()
 
   // The market finished; the cooldown still holds the restart.
-  busy = false
+  market.setIdle()
   clock.value += 2000
   tick(timers)
   await flush(); await flush()

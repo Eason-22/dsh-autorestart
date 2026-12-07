@@ -17,6 +17,7 @@
 
 // Every temporary directory this file creates is removed when the run ends.
 import './_tmp-guard.mjs'
+import { isolateMarketState } from './_market-isolation.mjs'
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,6 +32,13 @@ import {
   SLOW_STALL_MS,
   SLOW_TOTAL_MS,
 } from '../lib/restart-phase.js';
+
+// THE MARKET OF THIS MACHINE MUST NOT REACH THESE TESTS (2026-12-07). The gate
+// reads the plugin market's queue log and its status route, and both live on
+// the machine the suite runs on — so the colour of a test would depend on
+// whether THIS machine happened to have an update queued. See
+// test/_market-isolation.mjs.
+isolateMarketState();
 
 /** A temporary directory, removed when the test ends. */
 function tempDir(t, label) {
@@ -119,11 +127,15 @@ test('the click makes phase="waiting" readable at once (well under a second)', a
   const tools = [];
   apply(fakeContext({ routes, tools }), { stateFile, enabled: true, recoveryDelayMs: 0 });
 
-  const restartTool = tools.find((definition) => (definition.name || '').includes('restart'))
-  assert.ok(restartTool, 'the restart tool is registered')
+  // THE RESTART DOOR (2026-12-06): `continuum_apply` with `mode: "restart"` is
+  // the door the model has for a restart; `continuum_restart` is not a tool any
+  // more. A name that merely CONTAINS "restart" picks `continuum_cancel_restart`
+  // — the tool that CANCELS a restart — so the door is named exactly here.
+  const restartTool = tools.find((definition) => definition.name === 'continuum_apply')
+  assert.ok(restartTool, 'the continuum_apply tool must be registered')
 
   const started = Date.now()
-  restartTool.execute({ reason: 'the phase test', resume: true }, { agent: { id: 'sess-phase' } })
+  restartTool.execute({ mode: 'restart', note: 'the phase test' }, { agent: { id: 'sess-phase' } })
   const elapsed = Date.now() - started
 
   // The checkpoint on disk carries the stage: the interface polls the state

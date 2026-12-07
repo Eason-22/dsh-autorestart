@@ -13,15 +13,27 @@ Current version: **1.2.0**
 
 ## What it does
 
-Three small things, all around restarting.
+**One sentence: you change something, and this plugin makes it actually take effect — telling you honestly which gear it used.**
 
-**1. The restart is queued.** An agent asks for a restart; the plugin does not cut off the conversations that are still running. It waits until every one of them is idle, restarts the host, and picks the interrupted work back up — the sessions resume and a goal is re-armed. When several conversations ask at once the requests are merged into one restart, and every requester is woken afterwards. A goal-carrying session cannot block the restart forever: once every session WITHOUT a goal has stopped, its goal is disarmed (the running round still finishes, nothing is lost) and re-armed after the restart. The session that asked for the restart is always woken afterwards, even when it carries no goal.
+Restarting is no longer the main job: **it is the heaviest of three paths.** A light change only needs a hot reload; when the interface changed, the page refreshes itself; only when the process really has to be replaced does a restart get queued.
 
-**2. It backs up before each restart.** The configuration and the local `link:` plugin directories are saved under `~/.dsh/storages/dsh-autorestart/backups/`. At most `maxBackups` copies are kept (default 2, range 2–10); old and incomplete ones are pruned. A snapshot that cannot be removed (for example because a file inside it is locked) is reported in `backupHygiene.error` rather than silently kept, so the count can briefly exceed the limit.
+**1. One call makes a change take effect (`continuum_apply`).** You just say "make it take effect" and the plugin decides which gear applies:
 
-**3. It clears the login cookies.** Every launch leaves a `dsh-auth-*` entry behind; they pile up until the request header overflows (~16 KB), the server answers 431, and the client can only say `Web authentication failed`. The plugin clears those stale credentials before each restart and records the outcome in `last-cookie-clear.json`.
+| Gear | When it is used | What you see |
+|---|---|---|
+| **Reload** | Only plugin code changed, and the host can swap it in place | No restart; the change is live |
+| **Reload + refresh the page** | Plugins were swapped and the interface artifacts changed too | The page refreshes itself, **you land back in the same conversation**, and an unsent draft survives |
+| **Queued restart** | The manifest changed, the process has to be replaced, or the reload proved "the file changed but the instance did not" | It waits until every conversation is idle, then brings the sessions back |
 
-**Four: restart results are written down honestly, and a host that cannot restart says so up front.** Every restart leaves a record that includes **whether the process actually changed** — the `bootId` and pid are compared before and after, and the answer is kept in three states: changed / not changed / cannot tell. "Cannot tell" is never reported as "not changed". So a run that claimed success while nothing restarted can be found with one filter (`falseSuccess: true`).
+The answer carries a **`did`** key naming the gear that was really used. **`restart-queued` means it was queued, not that it happened.**
+
+**2. The restart is queued.** An agent asks for a restart; the plugin does not cut off the conversations that are still running. It waits until every one of them is idle, restarts the host, and picks the interrupted work back up — the sessions resume and a goal is re-armed. When several conversations ask at once the requests are merged into one restart, and every requester is woken afterwards. A goal-carrying session cannot block the restart forever: once every session WITHOUT a goal has stopped, its goal is disarmed (the running round still finishes, nothing is lost) and re-armed after the restart. The session that asked for the restart is always woken afterwards, even when it carries no goal.
+
+**3. It backs up before each restart.** The configuration and the local `link:` plugin directories are saved under `~/.dsh/storages/dsh-autorestart/backups/`. At most `maxBackups` copies are kept (default 2, range 2–10); old and incomplete ones are pruned. A snapshot that cannot be removed (for example because a file inside it is locked) is reported in `backupHygiene.error` rather than silently kept, so the count can briefly exceed the limit.
+
+**4. It clears the login cookies.** Every launch leaves a `dsh-auth-*` entry behind; they pile up until the request header overflows (~16 KB), the server answers 431, and the client can only say `Web authentication failed`. The plugin clears those stale credentials before each restart and records the outcome in `last-cookie-clear.json`.
+
+**5. Restart results are written down honestly, and a host that cannot restart says so up front.** Every restart leaves a record that includes **whether the process actually changed** — the `bootId` and pid are compared before and after, and the answer is kept in three states: changed / not changed / cannot tell. "Cannot tell" is never reported as "not changed". So a run that claimed success while nothing restarted can be found with one filter (`falseSuccess: true`).
 
 The other half of that: on a host with **no way to restart at all**, the plugin used to promise "queued", discover only at execution time that there was no method, roll back, and do nothing. That check now happens **before** queueing — no method means no queue, an honest failure, and the missing setting named (a restart command, or a desktop program path).
 

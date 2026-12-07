@@ -13,7 +13,7 @@ Current version: **1.2.0**
 
 ## What it does
 
-**One sentence: you installed, removed or changed a DSH plugin, or changed the DSH configuration — and this plugin makes that change actually take effect, telling you honestly which gear it used.**
+**One sentence: a change to the DSH configuration or to a plugin — installing, removing or editing one counts — and this plugin makes that change actually take effect, telling you honestly which gear it used.**
 
 Restarting is no longer the main job: **it is the heaviest of three paths.** A light change only needs a hot reload; when the interface changed, the page refreshes itself; only when the process really has to be replaced does a restart get queued.
 

@@ -43,8 +43,8 @@ import {
   readClientGraph,
 } from '../lib/apply.js'
 
-/** The six keys every answer carries, in the order the schema declares them. */
-const ANSWER_KEYS = ['action', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep']
+/** The seven keys every answer carries, in the order the schema declares them. */
+const ANSWER_KEYS = ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep']
 
 /**
  * The shape `readClientGraph` answers with when the graph CAN be read.
@@ -204,7 +204,7 @@ function assertAnswerShape(label, answer) {
   assert.deepEqual(
     Object.keys(answer),
     ANSWER_KEYS,
-    `${label}: exactly the six schema keys, in the schema order`,
+    `${label}: exactly the seven schema keys, in the schema order`,
   )
   assert.equal(typeof answer.reason, 'string', `${label}: the reason is a sentence`)
   assert.equal(typeof answer.nextStep, 'string', `${label}: the next step is a sentence`)
@@ -585,7 +585,7 @@ test('the verdict about the page lives in the words, never in a seventh key', as
     assert.deepEqual(
       Object.keys(answer),
       ANSWER_KEYS,
-      'exactly the six schema keys: the verdict about the page is not a key of its own',
+      'exactly the seven schema keys: the verdict about the page is not a key of its own',
     )
     assert.ok(
       !('refresh' in answer) && !('pageRefresh' in answer) && !('mode' in answer),

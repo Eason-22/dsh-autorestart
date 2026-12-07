@@ -21,7 +21,7 @@
  *   7. `failed`          - the reload threw.
  *   8. `failed`          - the restart could not be queued.
  *
- * AND THE SHAPE OF EVERY ANSWER: exactly six keys, in the order the tool's
+ * AND THE SHAPE OF EVERY ANSWER: exactly seven keys, in the order the tool's
  * output schema declares them. The schema is strict (`additionalProperties:
  * false`), so ONE key too many makes the whole answer invalid while the
  * action behind it has already happened - the host then says "tool returned
@@ -35,12 +35,13 @@ import test from 'node:test'
 
 import {
   APPLY_ACTIONS,
+  APPLY_DIDS,
   createApplyService,
   serviceOf,
 } from '../lib/apply.js'
 
-/** The six keys every answer carries, in the order the schema declares them. */
-const ANSWER_KEYS = ['action', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep']
+/** The seven keys every answer carries, in the order the schema declares them. */
+const ANSWER_KEYS = ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep']
 
 /**
  * One loader entry: the plugin, the fiber that runs it (its uid IS the
@@ -170,9 +171,10 @@ function assertAnswerShape(label, answer) {
   assert.deepEqual(
     Object.keys(answer),
     ANSWER_KEYS,
-    `${label}: exactly the six schema keys, in the schema order`,
+    `${label}: exactly the seven schema keys, in the schema order`,
   )
   assert.ok(APPLY_ACTIONS.includes(answer.action), `${label}: the action is one the schema declares`)
+  assert.ok(APPLY_DIDS.includes(answer.did), `${label}: did is one of the four gears the schema declares`)
   assert.ok(Array.isArray(answer.replaced), `${label}: replaced is a list`)
   for (const name of answer.replaced) assert.equal(typeof name, 'string', `${label}: a replaced name is a string`)
   assert.ok(Array.isArray(answer.pending), `${label}: pending is a list`)
@@ -509,7 +511,7 @@ async function collectBranchAnswers() {
   return answers
 }
 
-test('every answer carries exactly the six schema keys, in the schema order', async () => {
+test('every answer carries exactly the seven schema keys, in the schema order', async () => {
   const answers = await collectBranchAnswers()
 
   assert.equal(answers.length, 8, 'the eight branches are all here')

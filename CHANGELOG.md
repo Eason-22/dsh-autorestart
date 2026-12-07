@@ -103,6 +103,24 @@
 
 > 这一处是在**发版前的 Linux 预演**里抓到的：本机（Windows）全绿，Linux 上 5 条红。真实 Linux 宿主会不会触发同样的路径形状，**没有验证过** —— 只确认了机制上这条路存在、现已堵上。
 
+### 十二、返回值多了一个 `did`：这次到底是重载、刷新还是重启
+
+以前模型答不上来用户最关心的那个问题——「我的改动生效了没有？是靠刷新生效的，还是靠重启生效的？」——因为返回值里只有一个「动作」字段，它只说明**成没成功**，从来不说**发生了什么**：页面明明刷新了，它仍然只回「重载了」，刷新这件事只写在一段中文解释里。模型要么去啃那段话，要么只能猜。
+
+现在返回值里多一个 `did`，一句话说清这一档是哪个：
+
+| 取值 | 意思 |
+|---|---|
+| `reload` | 换了插件，页面没刷新 |
+| `reload+refresh` | 换了插件，并且页面确实被刷新了 |
+| `restart-queued` | 还没生效，要等排队的那次重启跑完 |
+| `nothing` | 这次什么都没生效（上一次还没完 / 超时 / 出错 / 磁盘没变） |
+
+`reload+refresh` 跟在宿主的**实际结果**后面：宿主没有刷新开关就回 `reload`，因为那儿确实什么都没刷新——不会为了好看说成刷新过。
+
+同一批改动里，工具描述也按「怎么用」重写了，并把一句话写了进去：**这个界面没有刷新按钮，刷新是模型的活，不要让用户去刷新。**
+
+
 ### 实测记录
 
 本版所有读数都记在两份记录里：
@@ -227,6 +245,24 @@ ended in the **current directory** and named whatever package lives there as the
 > This was caught by a **pre-release rehearsal on Linux**: green on this machine (Windows), five red
 > on Linux. Whether a real Linux host ever hands over a path of that shape has **not been verified** —
 > only that the route existed in the mechanism and is now closed.
+
+### 12. A new `did` key in the answer: reload, refresh or restart
+
+An agent could not answer the one question the user actually asks — "did my change take effect, and did it take effect after a refresh or only after a restart?" — because the answer carried a single "action" word, and that word only said whether the call SUCCEEDED, never what happened. A reload that had refreshed the page still came back as a plain `reloaded`; the refresh itself lived only inside a prose sentence. So the agent either parsed the prose or guessed.
+
+The answer now carries `did`, one word that names the gear:
+
+| Value | Meaning |
+|---|---|
+| `reload` | plugins swapped, the page was not refreshed |
+| `reload+refresh` | plugins swapped and the page really was refreshed |
+| `restart-queued` | not live yet; it takes effect after the queued restart runs |
+| `nothing` | nothing took effect (previous reload still running, timeout, failure, or no change on disk) |
+
+`reload+refresh` follows what the host ACTUALLY did: a host with no refresh switch reports `reload`, because nothing was refreshed there — it never claims a refresh it did not perform.
+
+In the same change the tool description was rewritten around "how to use it", and it now says plainly: **the page has no refresh button — refreshing is the model's job, never the user's.**
+
 
 ### Measured readings
 

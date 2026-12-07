@@ -256,6 +256,7 @@ import {
 import {
   APPLY_ACTIONS,
   APPLY_CHANGE_KINDS,
+  APPLY_DIDS,
   APPLY_MODES,
   createApplyService,
 } from './lib/apply.js'
@@ -11553,12 +11554,16 @@ export function buildLifecycleTools(runtime, config) {
       + 'process-local continuation authority, so the round that is running right now still finishes normally '
       + '(no turn is cancelled and nothing is lost), no new round starts, and after the restart the goal is '
       + 're-armed and continues. A goal whose round budget is spent cannot be continued and is reported '
-      + 'instead. The restart replaces the process, so the working state of this turn goes with it: '
-      + 'anything the next turn needs — the paths you found, the conclusions you reached, the todo '
-      + 'list, the user\'s preferences — must be written down BEFORE you restart, in the workspace '
-      + 'files, in `todo_write`, in the goal, or in your final message of this turn. What you keep '
-      + 'only in your head is not remembered after the restart — the next turn has to rediscover it from '
-      + 'what is on disk. '
+      + 'instead. '
+      // NOTHING ABOUT "WRITE IT DOWN FIRST" BELONGS HERE (2026-12-07). This
+      // definition is INTERNAL: it is never registered as a tool, so no model
+      // ever reads this string, and a restart never wipes the work anyway -
+      // the plugin resumes the session and continues it automatically. The
+      // paragraph that used to sit here told the model to dump its findings to
+      // disk before restarting; it did not affect behaviour (nothing reads it)
+      // but it is the exact text that led someone to believe a restart
+      // interrupts the work. Deleted rather than left to confuse the next
+      // reader.
       + 'Write your final message '
       + 'in this turn, then stop calling tools — the restart fires as soon as the turn goes idle. '
       + 'Use it only when a restart is genuinely required (for example to load an installed plugin update).',
@@ -12540,40 +12545,41 @@ export function buildLifecycleTools(runtime, config) {
   tool({
     name: 'continuum_apply',
     description:
-      'Make a change that is already on disk take effect. You say WHAT changed; the HOST decides HOW: '
-      + 'it reloads the changed plugins, and when the host itself (or a module outside the plugin tree) '
-      + 'is what changed, it queues a restart for you. Use it whenever the user wants a change to '
-      + '"take effect", "be applied", "be picked up", "reload it", or right after you edited a plugin, '
-      + 'a profile patch or a plugin manifest on disk. To ask for a restart on its own (the user asked '
-      + 'for one, or the host will not start), call this same tool with `mode: "restart"`. '
-      // A RESTART REPLACES THE PROCESS, SO THE RULE BELOW LIVES HERE.
-      //
-      // This rule used to sit in the description of the restart tool - and that
-      // tool became an INTERNAL one (the model never sees it), so the rule
-      // vanished together with the tool it hung on. A rule that hangs on a
-      // place that can disappear WILL disappear. This description is the only
-      // restart door the model can read, so this is where the rule goes.
-      + 'BEFORE A RESTART, WRITE IT DOWN: a restart replaces the process, so everything that only '
-      + 'exists in memory (your findings, the conclusions you reached, the todo list, what the user '
-      + 'told you) is gone afterwards. Before you ask for one - with `mode: "restart"` or through the '
-      + 'automatic routing - put down whatever the next turn needs: the file paths (and line numbers) '
-      + 'you found, the conclusions you reached, the todo list, the user\'s preferences. Write them '
-      + 'into the workspace files, into `todo_write`, into the goal state, or into your final message '
-      + 'of this turn - and say in that final message what you persisted. What you keep only in your '
-      + 'head is not remembered after the restart: the next turn has to rediscover it from what is on '
-      + 'disk, and what is nowhere on disk is simply lost. '
-      + 'To read the lifecycle state use `continuum_status`, and when nothing on disk changed do not '
-      + 'call this at all (there is nothing to apply - say so instead). '
-      + 'Leave `mode` empty unless the user asked for one gear: empty means the host routes it. '
-      + 'Judge it by the ANSWER, not by the fact that you called it: `replaced` lists the plugins that '
-      + 'now run new code, `pending` lists the modules the host could not swap, `restartReason` is the '
-      + 'host-wide reason a restart is needed, and `nextStep` is the one sentence to say to the user '
-      + 'next. `reason` also says whether the PAGE itself has to be refreshed (and whether that answer '
-      + 'is precise or a rough one) - pass that on to the user as it stands. If `action` is "timeout" '
-      + 'the reload is STILL RUNNING - never report that the change is '
-      + 'live; if it is "busy" the previous reload has not finished, so wait instead of calling it again '
-      + 'in a loop; if it is "restart-queued" the change only takes effect after that queued restart '
-      + 'runs at the next idle moment.',
+      'Make a change that is already on disk take effect. You say WHAT changed; the HOST decides HOW. '
+      // THE MODEL NEEDS THE SHORT INSTRUCTIONS, NOT THE STATE MACHINE (2026-12-07). How to call it,
+      // what to do with the answer, and the two facts learned the hard way - that is the whole job
+      // of this text. Everything else is the ANSWER's job now: `did` says which gear ran, `action`
+      // says whether it worked, `nextStep` is the sentence to repeat. A tool description is re-sent
+      // on EVERY turn, so length here is a permanent tax paid to restate what the answer already
+      // knows.
+      + 'HOW TO USE IT: call it with the arguments left empty (or with just `changes`, describing what '
+      + 'you edited). The host decides BY ITSELF whether the change needs a reload, a page refresh or a '
+      + 'restart, and the answer says which one actually happened. Do not pick a gear yourself unless '
+      + 'the user explicitly asked for one - leave `mode` empty and let the host route it. '
+      + 'TELL THE USER WHICH ONE: `did` is one of `reload` (plugins swapped), `reload+refresh` (swapped '
+      + 'and the page was refreshed), `restart-queued` (only takes effect after the queued restart '
+      + 'runs) or `nothing` (no change on disk). Read it and tell the user whether this change has '
+      + 'taken effect, and whether it took effect after refreshing the page or only after a restart. '
+      + 'Never report a queued restart as done. '
+      + 'The page has NO refresh button: never ask the user to refresh - the host reloads the plugins '
+      + 'and refreshes the page itself. '
+      // A RESTART IS GRACEFUL AND IT COMES BACK. Both halves have to be here: an agent that thinks a
+      // restart throws the work away invents reasons to avoid one and stalls the user, and an agent
+      // that does not know when it fires keeps calling tools, so the turn never goes idle and the
+      // restart waits for it forever.
+      + 'A restart is graceful: it waits until EVERY conversation is idle (other sessions, subagents '
+      + 'and teammates included), never kills a turn mid-flight, and after it this plugin resumes this '
+      + 'session and continues the work automatically. Write your final message, then stop calling '
+      + 'tools - the restart fires as soon as the turn goes idle. Ask for one only when it is genuinely '
+      + 'required (for example to load an installed plugin update). '
+      + 'To read the lifecycle state use `continuum_status`, and do not call this when nothing on disk '
+      + 'changed (there is nothing to apply - say so instead). Judge the result by the ANSWER: '
+      + '`replaced` = the plugins that now run new code, `pending` = what the host could not swap, '
+      + '`reason` = why, `nextStep` = the sentence to say to the user next. If `action` is "timeout" the '
+      + 'reload is STILL RUNNING - never report that the change is live; if it is "busy" the previous '
+      + 'reload has not finished, so wait instead of calling it again in a loop; if it is '
+      + '"restart-queued" the change only takes effect after that queued restart runs at the next idle '
+      + 'moment.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -12610,9 +12616,10 @@ export function buildLifecycleTools(runtime, config) {
         // key the schema does not name makes the WHOLE answer invalid, and
         // the host then tells the model "tool returned invalid output" while
         // the action itself already happened.
-        required: ['action', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep'],
+        required: ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep'],
         properties: {
           action: { type: 'string', enum: [...APPLY_ACTIONS] },
+          did: { type: 'string', enum: [...APPLY_DIDS] },
           replaced: { type: 'array', items: { type: 'string' } },
           pending: { type: 'array', items: { type: 'object' } },
           restartReason: { oneOf: [{ type: 'string' }, { type: 'null' }] },

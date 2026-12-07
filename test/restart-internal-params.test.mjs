@@ -242,10 +242,10 @@ test('the model-facing door is continuum_apply, and it takes the default path', 
     assert.ok(!properties.includes(forbidden), `continuum_apply does not expose ${forbidden}`)
   }
 
-  // THE ANSWER STILL HAS EXACTLY SIX KEYS (the schema is strict).
+  // THE ANSWER STILL HAS EXACTLY SEVEN KEYS (the schema is strict).
   assert.deepEqual(
     Object.keys(applyTool.output.schema.properties).sort(),
-    ['action', 'nextStep', 'pending', 'reason', 'replaced', 'restartReason'],
+    ['action', 'did', 'nextStep', 'pending', 'reason', 'replaced', 'restartReason'],
   )
 
   const before = Date.now()

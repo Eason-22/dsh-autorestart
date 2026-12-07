@@ -29,7 +29,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Ask for a restart (continuum_restart, or the agent does it itself)
+        1. Ask for a restart (continuum_apply, or the agent does it itself)
         2. Wait for the host to come back
         3. ...
     validations:

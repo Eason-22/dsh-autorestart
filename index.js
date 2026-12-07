@@ -12199,7 +12199,7 @@ export function buildLifecycleTools(runtime, config) {
   tool({
     name: 'continuum_cancel_restart',
     description:
-      'Cancel a restart requested through continuum_restart. By default ONLY the calling session\'s own request is '
+      'Cancel a restart requested through continuum_apply. By default ONLY the calling session\'s own request is '
       + 'withdrawn (scope "mine"): the other sessions that asked for the same restart keep it. Use scope "all" to '
       + 'cancel the request for EVERYONE ("nobody restarts any more"). Does nothing when no restart is pending.',
     parameters: {

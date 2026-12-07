@@ -202,3 +202,57 @@ test('stalePlugins: a bundle label does not queue another package', () => {
   })
   assert.deepEqual(stale, [])
 })
+
+/**
+ * A fake file system whose ONLY manifest is the one in the directory the
+ * process runs in (`package.json` with nothing in front of it) - the package
+ * that runs the suite. Walking up from a path that is not absolute on this
+ * platform used to end exactly here, and named THAT package.
+ */
+function fakeFsWithOnlyTheSuiteItself() {
+  const files = new Map([['package.json', JSON.stringify({ name: 'the-suite-itself' })]])
+  const fsLike = {
+    reads: 0,
+    readFileSync(file) {
+      fsLike.reads += 1
+      const text = files.get(file)
+      if (text === undefined) throw new Error('ENOENT: ' + file)
+      return text
+    },
+    statSync() {
+      throw new Error('ENOENT')
+    },
+    readdirSync() {
+      throw new Error('ENOENT')
+    },
+    realpathSync(target) {
+      return target
+    },
+  }
+  return fsLike
+}
+
+/**
+ * THE BOUNDARY (2026-12-07). `C:/plugins/dsh-alpha/index.js` is absolute on
+ * Windows and NOT absolute on POSIX. On POSIX the walk used to go
+ * `C:/plugins/dsh-alpha` -> `C:/plugins` -> `C:` -> `.` and read the manifest
+ * of whatever directory the process runs in: the suite named ITSELF as the
+ * plugin that was swapped. Five tests were red on Linux and green on Windows
+ * because of it. A path that is not absolute on this platform reads nothing
+ * from the disk; the host's own word is the answer.
+ */
+test('a file path that is not absolute on this platform never names the package that runs the suite', () => {
+  const fsLike = fakeFsWithOnlyTheSuiteItself()
+  const entry = { label: 'include:alpha', spec: 'dsh-alpha', file: 'C:/plugins/dsh-alpha/index.js' }
+
+  assert.equal(packageNameOfEntry(entry, { fsLike }), 'dsh-alpha', 'the host word is the answer')
+  assert.equal(entryMatchesName(entry, 'dsh-alpha', { fsLike }), true)
+  assert.equal(
+    entryMatchesName(entry, 'the-suite-itself', { fsLike }),
+    false,
+    'the package that runs the suite is never named by another plugin',
+  )
+  if (!path.isAbsolute(entry.file)) {
+    assert.equal(fsLike.reads, 0, 'a path that is not absolute must not read the disk at all')
+  }
+})

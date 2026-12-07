@@ -60,6 +60,19 @@
 - **托管端的重启路径也真跑过**：该实例自己的 agent 调用了插件自己的重启工具，插件做了 16 MB 备份并真把实例重启了一次，重启后按 `resume=true` 恢复了发起会话（会话正文原话记录了 `accepted, generation 61, queued` 与随后的重启）。
 - **托管端未验的一格（如实写）**：插件的**设置表单页**没能打开（当时侧边栏拿不到「设置」入口），所以判据 3「没坏」是按详情页取的证（标题 + `v1.0.1` + 详细介绍 region + 已知控件 + 6 项报错扫描全过），**不是**按设置表单页。这一格本版没有验证。
 
+**1.2.0 最后四处改动的读数**（2026-12-07，托管 web 端四类场景，记在
+[`2026-12-07-web-verify-did-history.md`](measurements/2026-12-07-web-verify-did-history.md)）：
+
+- **托管 web（WSL，端口 5601）**（`restartMode: command`、`restartCommand: /home/fg/restart-web.sh`）：
+  - 正常路径：`continuum_apply` 返回里出现新的 **`did`** 键，值 `reload`（四种合法值之一）；
+  - 回归：`continuum_status` 报的重启入口是 `continuum_apply`，旧名 `continuum_restart` 已不存在；
+  - 非法输入：传 `mode: "not-a-real-mode"`，插件**如实说明**「档位不是已知的档位，按 auto 处理」，没有假装成功、没有崩；
+  - **真重启**：进程 `pid 3383 → 11357`、`bootId beca5fd2 → a93f954b`；历史账写出**两行、同一请求键**
+    （`g70@1796657071875`），排队那行 `processChanged=null`（判不出来，不冒充「没换」），结算那行
+    `processChanged=true`、`falseSuccess=false`；重启后页面用新 token 打开无错误文案、能新建会话。
+  - **未验的一格**：这台实例配了可执行的重启命令，属于「有能力」的宿主，所以「没能力就当场拒绝」
+    （`action: failed` / `did: nothing`）在 web 端**造不出来**——桌面端与单测覆盖过，web 端未验。
+
 **1.1.3 的真机读数**（2026-12-07，只写真的跑过的）：
 
 - **Windows 桌面**（`restartMode: app`）：重启真的成功——`lastRestart.result: "ok"`、`mode: "app"`、耗时 **58,797 ms**；

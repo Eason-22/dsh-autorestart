@@ -422,9 +422,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 glob patterns, so `node --test plugins/dsh-autorestart/test` fails with `MODULE_NOT_FOUND`. The script passes
 the glob `plugins/dsh-autorestart/test/*.test.mjs` instead.
 
-The suite was last run on 2026-12-07 with the bundled Node: `tests 1576 / pass 1576 / fail 0`.
+The suite was last run on 2026-12-07 with the bundled Node: `tests 1612 / pass 1612 / fail 0`.
 That reading is written down in
-[`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md).
+[`docs/measurements/2026-12-07-web-verify-did-history.md`](docs/measurements/2026-12-07-web-verify-did-history.md)
+(the closing round of this release read `tests 1576 / pass 1576 / fail 0`, filed in
+[`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md)).
 An earlier round of the same day read `tests 1573 / pass 1558 / fail 15` — those 15 were red in the
 baseline as well (that gate read the real marketplace log on this machine) and were fixed inside
 this release; that round is filed in
@@ -440,6 +442,7 @@ Every number this plugin claims is written down, one file per measurement, in `d
 |---|---|
 | [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md) | `continuum_apply` on the Windows desktop app and on hosted `dsh web` (WSL): the routing, the "nothing changed, so do not refresh" decision, the session coming back after a refresh, the running turn not being interrupted; and how a plugin is recognized — 217 label judgments, 0 local plugins recognized before the fix and 5 after it |
 | [`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md) | The two closing changes of 1.2.0: the tests no longer write a wrapper script into the repository, this machine's path is no longer tracked and no longer packed into the tarball, and the guard turning red and then green — `tests 1576 / pass 1576 / fail 0` |
+| [`docs/measurements/2026-12-07-web-verify-did-history.md`](docs/measurements/2026-12-07-web-verify-did-history.md) | Hosted `dsh web` (WSL), four scenario classes on the last four changes: the new `did` key in the answer, the old tool name being gone, an unknown gear being reported honestly instead of faked, and **a real restart of the instance** — `pid 3383 → 11357`, `bootId beca5fd2 → a93f954b`, two history lines sharing one request key with `processChanged=true`, and the page usable again afterwards; final suite reading `tests 1612 / pass 1612 / fail 0` |
 
 **Exception — the older rounds.** The readings of 0.9.6 / 0.9.7 / 0.9.9 / 0.9.14 / 1.0.1 are **not** in that
 directory: their raw output was never filed and cannot be back-filled, because those runs did not happen in this

@@ -2,7 +2,7 @@
   "name": "dsh-autorestart",
   "version": "1.2.0",
   "type": "module",
-  "description": "DSH plugin for DeepSeek Harness: one tool call makes a change on disk take effect — the plugin routes that to a hot reload, a page refresh, or a queued graceful restart, brings the session back after the refresh, and lets the page refresh itself (no F5). It waits for the conversations still running instead of cutting them off, holds while a plugin update is queued or installing from the market, snapshots the configuration and plugins before every restart, and clears the stale login cookies behind \"Web authentication failed\". It also powers the machine down after a countdown and opens a rescue page even when DSH will not start, so every snapshot can be listed and rolled back from outside DSH.",
+  "description": "DSH plugin for DeepSeek Harness: one tool call makes a change on disk take effect — the plugin routes that to a hot reload, a page refresh, or a queued graceful restart, brings the session back after the refresh, and lets the page refresh itself (no F5). It waits for the conversations still running instead of cutting them off, holds while a plugin update is queued or installing from the market, snapshots the configuration and plugins before every restart, and clears the stale login cookies behind \"Web authentication failed\". Every restart result is recorded together with whether the process actually changed, and a host with no way to restart says so up front instead of promising a queue that never runs. It also powers the machine down after a countdown and opens a rescue page even when DSH will not start, so every snapshot can be listed and rolled back from outside DSH.",
   "license": "MIT",
   "keywords": [
     "dsh",

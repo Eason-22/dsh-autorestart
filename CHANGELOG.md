@@ -121,15 +121,49 @@
 同一批改动里，工具描述也按「怎么用」重写了，并把一句话写了进去：**这个界面没有刷新按钮，刷新是模型的活，不要让用户去刷新。**
 
 
+### 十三、同一个会话第二次请求重启，目标也会被停
+
+以前有个洞：一个会话在重启已经排队之后**再请求一次重启**，插件靠内存里那张「已经停过了」的表把它跳过去——于是这个会话的目标不会被停，重启就一直等它，看起来像卡住。
+
+现在改成：不管第几次请求，**都按目标当时的真实状态重新判断一次**。目标还活着就停掉它，每次停都留一笔新记录。这是回到 0.9.6 的行为。
+
+### 十四、重启结果留了一份账，能翻出「说成功但进程没换」的那次
+
+以前盘上只留最近一次结果，而且分不出「这条是这次重启的，还是上一次的」——于是模型（和人）只能拿最近一条顶替，出现过「说重启成功、其实没重启」。
+
+现在多两份东西：
+
+- **一份历史账**（同目录的 `restart-history.jsonl`，一行一次，最多留 200 条 / 1 MB）：每条带**「进程到底换没换」**和**「结算的是哪次请求」**；
+- **一个「疑似假成功」标记**：`result` 是成功、但进程没换的那条会被标出来，**一条过滤就能全部捞出来**。
+
+三种答案分开记：换了 / **没换** / **判不出来**。「判不出来」故意不等于「没换」——把不知道说成没发生，就是造一个新的假结论。
+
+认不出来的请求**返回空**，不会退回「最新那条」。
+
+### 十五、这台机器根本没能力重启时，当场说做不到
+
+以前的做法：先答应你「已排队」，等到真要执行那一刻才发现没有重启手段，于是回滚、什么也没发生——你被告知排队了，然后永远不会有动静。
+
+现在把这道判断**提前到排队之前**：没有重启手段就不排队，直接说做不到，并**点名缺哪个设置**（该配重启命令、还是该给桌面程序路径）。有手段的宿主（桌面版、配好命令的托管版）行为不变。
+
+### 十六、每回合都告诉模型：排队的重启不算完成
+
+防误报的话原来只写在工具说明里——模型只有在**正要调这个工具**时才看得到，而谎是**做完事回头汇报**时编的。
+
+现在把它写进每回合都在场的那段提示：报哪一档要先看清、**排队的重启不算完成**、**重载不等于重启**、只有进程真的换了才能说重启成功。
+
 ### 实测记录
 
-本版所有读数都记在两份记录里：
-[`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md)（自动路由与两端实测）与
-[`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md)（本节这两处修改）：
+本版所有读数都记在三份记录里：
+[`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md)（自动路由与两端实测）、
+[`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md)（仓库写入守卫那两处修改）与
+[`docs/measurements/2026-12-07-web-verify-did-history.md`](docs/measurements/2026-12-07-web-verify-did-history.md)（第十三～十六节这四处：托管 web 端四类场景实测，含一次真重启）：
 
 - **Windows 桌面端**（`restartMode: app`）：重启成功（`result: "ok"`、`mode: "app"`、耗时 **58,797 ms**），四项启动检查全过（`listener` / `routes`（**16** 条）/ `plugin` / `recovery`，`failedChecks: []`），重启前备份 **96,413,492 bytes / 16 files**，会话恢复；`continuum_apply` 真跑通。
 - **托管 web（WSL）**（`restartMode: command`）：`continuum_apply` 真跑通、路由判定正确、刷新后停在同一会话、正在跑的回合没被打断。
-- **测试**：`tests 1576 / pass 1576 / fail 0`（本版收尾时的读数，见 `2026-12-07-repo-write-guard.md`；更早一轮的 `1573 / 1558 / 15` 记在 `2026-12-07-continuum-apply.md`，那 15 条红已在本版内修掉）。
+- **测试**：`tests 1612 / pass 1612 / fail 0`（**本版最终读数**；本版收尾那一轮是 `1576 / 1576 / 0`，见 `2026-12-07-repo-write-guard.md`。第十三～十六节新增 **36** 条用例后到 1612，读数见 `2026-12-07-web-verify-did-history.md`；更早一轮的 `1573 / 1558 / 15` 记在 `2026-12-07-continuum-apply.md`，那 15 条红已在本版内修掉）。
+- **托管 web 端四类场景**（正常 / 边界与非法输入 / 失败 / 回归）：全绿。其中失败路径是**让插件真的重启一次托管实例**——进程 `pid 3383 → 11357`、`bootId beca5fd2 → a93f954b`，重启后页面能正常新建会话；同一次重启在历史账里写出**两行、同一请求键**，结算那行 `processChanged=true`、`falseSuccess=false`。
+- **本版未验的一格（如实写）**：这台托管实例配了可执行的重启命令，属于「有能力」的宿主，所以「没能力就当场拒绝」那条路**在 web 端造不出来**——它在桌面端与本机单测里覆盖过，web 端未验。
 - **认插件的真机读数**：**217 条 label 判定** —— 修前 **0 个**本地插件被认出，修后 **5 个**（含 `dsh-agent-teams` 与 `dsh-better-sidebar`）。
 - **盲测**：A 组 **6** 个场景全选 `continuum_apply`，偷懒 **0** 例（两个模型都测过）。
 - **变异验证**：心跳脚本 **4/4**、刷新判定 **4/4**、`continuum_apply` **9/9**、参数自检 **4/4**。
@@ -264,6 +298,53 @@ The answer now carries `did`, one word that names the gear:
 In the same change the tool description was rewritten around "how to use it", and it now says plainly: **the page has no refresh button — refreshing is the model's job, never the user's.**
 
 
+### 13. When the same session asks for a restart a second time, its goals are stopped too
+
+There used to be a hole: if a session asked for a restart **again** while one was already queued, the
+plugin skipped it based on an in-memory "already stopped" table — so that session's goals were never
+stopped, the restart kept waiting for them, and it looked stuck.
+
+Now: no matter how many times it asks, the plugin **re-reads the goal's real state** and stops it if it
+is still alive, leaving a fresh record every time. This is the 0.9.6 behaviour, restored.
+
+### 14. Restart results now keep a ledger, so a "said ok but the process never changed" run can be found
+
+The disk used to keep only the most recent result, with no way to tell whether it belonged to *this*
+restart or a previous one — so a model (or a person) could only present the newest record as if it were
+this run, which is how "the restart succeeded" got said when nothing had restarted.
+
+There are now two extra things:
+
+- **a history ledger** (`restart-history.jsonl` in the same directory, one line per event, keeping at
+  most 200 entries / 1 MB): every line carries **whether the process actually changed** and **which
+  request it settles**;
+- **a "looks like a false success" flag**: a line whose `result` is a success while the process did not
+  change is marked, so **one filter finds all of them**.
+
+The three answers are kept apart: changed / **not changed** / **cannot tell**. "Cannot tell" is
+deliberately not the same as "not changed" — turning "don't know" into "didn't happen" would just
+manufacture a new false conclusion.
+
+A request the plugin cannot identify **gets an empty result** — it never falls back to "the newest line".
+
+### 15. On a host that has no way to restart, it now says so up front
+
+The old behaviour: promise you "queued", then discover at execution time that there is no restart
+method, roll back, and do nothing — you were told it was queued and then nothing ever happened.
+
+That check now happens **before queueing**: no restart method means no queue, an honest failure, and
+the missing setting named (either a restart command or a desktop program path). Hosts that *do* have a
+method (the desktop app, a hosted setup with a command) behave exactly as before.
+
+### 16. The model is told every turn: a queued restart is not a finished one
+
+The anti-misreport wording used to live only in the tool description — visible only when the model was
+**about to call that tool**, while the false claim is made **after the work, when summarising**.
+
+It now sits in the prompt that is present every turn: say which gear was really used, **a queued
+restart is not a finished restart**, **a reload is not a restart**, and only a new process counts as
+"restarted".
+
 ### Measured readings
 
 Every reading of this release is written down in two records:
@@ -272,7 +353,9 @@ Every reading of this release is written down in two records:
 
 - **Windows desktop** (`restartMode: app`): the restart succeeded (`result: "ok"`, `mode: "app"`, **58,797 ms**), all four boot checks passed (`listener` / `routes` (**16** routes) / `plugin` / `recovery`, `failedChecks: []`), the pre-restart backup was **96,413,492 bytes / 16 files**, the session came back, and `continuum_apply` really ran.
 - **Hosted web (WSL)** (`restartMode: command`): `continuum_apply` really ran, the routing decision was right, the refresh left the page on the same session, and the round that was running was not interrupted.
-- **Tests**: `tests 1576 / pass 1576 / fail 0` (the reading taken while closing this release, see `2026-12-07-repo-write-guard.md`; the earlier `1573 / 1558 / 15` is filed in `2026-12-07-continuum-apply.md` — those 15 red tests were fixed inside this release).
+- **Tests**: `tests 1612 / pass 1612 / fail 0` (**the final reading of this release**; the closing round of this release read `1576 / 1576 / 0`, see `2026-12-07-repo-write-guard.md`. Sections 13–16 added **36** cases, which brought it to 1612 — see `2026-12-07-web-verify-did-history.md`; the earlier `1573 / 1558 / 15` is filed in `2026-12-07-continuum-apply.md` — those 15 red tests were fixed inside this release).
+- **Hosted web, four scenario classes** (normal / boundary and invalid input / failure / regression): all green. The failure path is **the plugin really restarting the hosted instance**: `pid 3383 → 11357`, `bootId beca5fd2 → a93f954b`, and the page could open a new session afterwards; that same restart wrote **two lines sharing one request key** into the history ledger, with the settling line carrying `processChanged=true` and `falseSuccess=false`.
+- **One cell this release did not verify (stated plainly)**: this hosted instance has an executable restart command, i.e. it *has* a restart method, so the "refuse up front when there is no method" path **cannot be produced on web**. It is covered on the desktop side and by unit tests; on web it is unverified.
 - **Real-host reading of plugin recognition**: **217 label judgments** — before the fix **0** local plugins were recognized, after it **5** (including `dsh-agent-teams` and `dsh-better-sidebar`).
 - **Blind test**: in group A all **6** scenarios chose `continuum_apply`, with **0** lazy answers (two models were tested).
 - **Mutation checks**: heartbeat script **4/4**, refresh decision **4/4**, `continuum_apply` **9/9**, parameter self-check **4/4**.

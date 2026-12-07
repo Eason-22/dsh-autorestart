@@ -21,13 +21,17 @@ Three small things, all around restarting.
 
 **3. It clears the login cookies.** Every launch leaves a `dsh-auth-*` entry behind; they pile up until the request header overflows (~16 KB), the server answers 431, and the client can only say `Web authentication failed`. The plugin clears those stale credentials before each restart and records the outcome in `last-cookie-clear.json`.
 
+**Four: restart results are written down honestly, and a host that cannot restart says so up front.** Every restart leaves a record that includes **whether the process actually changed** — the `bootId` and pid are compared before and after, and the answer is kept in three states: changed / not changed / cannot tell. "Cannot tell" is never reported as "not changed". So a run that claimed success while nothing restarted can be found with one filter (`falseSuccess: true`).
+
+The other half of that: on a host with **no way to restart at all**, the plugin used to promise "queued", discover only at execution time that there was no method, roll back, and do nothing. That check now happens **before** queueing — no method means no queue, an honest failure, and the missing setting named (a restart command, or a desktop program path).
+
 There is also a **countdown shutdown**: a moon button at the bottom of the sidebar waits for every conversation to finish, counts down on screen, and powers the machine off.
 
 **4. It stops asking you questions once you have gone.** While that countdown shutdown is armed, the tools that ask you to decide something are held back: the model is told you are away, that the question belongs in the reply body, and that it should carry on with what you already approved. Turn the switch off and nothing is held back. Only the ask-type tools are affected — writing files, running commands and delegating work pass untouched — and it adds nothing permanent to a conversation: the only text is the one line a blocked question gets back.
 
 ## What it does not do
 
-- It does **not watch the host** and does **not decide** whether a restart came back.
+- It does **not watch the host**: it writes down one record at the moment a restart settles (whether the process changed, how long it took) and then leaves it alone. Knowing the process did not change does **not** make it restart again by itself — that still takes you or the model asking.
 - It does **not restore anything on its own**. The backup is never applied automatically; it is there for you to inspect or roll back by hand. The one exception is the start-at-login supervisor, if you installed it: that separate process rolls the last snapshot back when the host refuses to start.
 - There is **nothing left to run by hand**. If the host will not start, use its own crash dialog or reinstall the plugin.
 
@@ -35,7 +39,7 @@ There is also a **countdown shutdown**: a moon button at the bottom of the sideb
 
 | Tool | What it does |
 |---|---|
-| `continuum_apply` | Make a change on disk take effect: the host reloads the changed plugins, and queues a graceful restart (waits for every conversation to be idle) when one is really needed. Ask for a restart on its own with `mode: "restart"` |
+| `continuum_apply` | Make a change on disk take effect: the host reloads the changed plugins, and queues a graceful restart (waits for every conversation to be idle) when one is really needed. Ask for a restart on its own with `mode: "restart"`. The answer carries a **`did`** key saying which gear was really used — `reload` / `reload+refresh` / `restart-queued` / `nothing`. **`restart-queued` means it was queued, not that it happened** |
 | `continuum_status` | Phase, generation, queued requests, which sessions are blocking |
 | `continuum_cancel_restart` | Withdraw a queued request (`scope: "mine"` or `"all"`) |
 | `continuum_park_goal` | Disarm a goal so a queued restart can proceed |
@@ -238,6 +242,10 @@ Both probes are read-only: one `GET`, no body, no retry, nothing is written.
 | `~/.dsh/storages/dsh-autorestart/last-cookie-clear.json` | How many credentials the last clear removed |
 | `~/.dsh/storages/dsh-autorestart/access.json` | The loopback port and token the plugin listens on |
 | `~/.dsh/storages/dsh-autorestart/last-sleep.json` | When and why the last shutdown intent was cleared (`at` / `reason` / `armedAt` / `countdownSeconds`) |
+| `~/.dsh/storages/dsh-autorestart/last-restart-verdict.json` | The **most recent** restart verdict: whether it succeeded, how long it took, and whether the process changed (the `bootId` before and after) |
+| `~/.dsh/storages/dsh-autorestart/restart-history.jsonl` | **The restart ledger**: one line per restart event, keeping at most 200 entries / 1 MB. Each line carries whether the process actually changed and which request it settles |
+
+**How to use the ledger**: to find any run that claimed success while the process never changed, look at `falseSuccess` on each line — `true` means exactly that. The three answers are kept apart: changed (`true`) / **not changed** (`false`) / **cannot tell** (`null`, e.g. still queued, or the host reported no pid). **"Cannot tell" is deliberately not "not changed"**: turning "don't know" into "didn't happen" would just manufacture a new false conclusion.
 
 ## About that backup
 

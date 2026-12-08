@@ -29,7 +29,7 @@
 ### 真触发一次的读数（本轮真实调用，12:17）
 
 在桌面会话里真实调用了一次 `continuum_apply`（`changes: ["config"]`、
-`files` 指向本插件自己的 `package.json`），插件返回的原文：
+`files` 指向本插件自己的 `package.json`），插件返回的原文（`nextStep` 一行按下文注记转述）：
 
 ```json
 {
@@ -38,9 +38,12 @@
   "pending": [],
   "restartReason": null,
   "reason": "热重载换掉了这些插件：dsh-autorestart、dsh-goal-contract、dsh-tool-visibility。 … 这些插件的 package.json 在这个进程启动之后被改过：dsh-autorestart、dsh-goal-contract。加载器只在启动时读一次清单…必须换进程。 重启没有排上队，需要手动重启。",
-  "nextStep": "改动只做了一半：请调用 continuum_apply 并指定 mode=restart 手动重启宿主。"
+  "nextStep": "改动只做了一半：当时提示调用者再指定重启档位（转述，原话见下方注记）。"
 }
 ```
+
+> 注：上面 `nextStep` 一行是转述，不是逐字引用。当时的原话是一句让调用者「再指定重启档位」的指引；
+> 这句指引已于 2026-12-08 删除（重启档位不再由模型指定），此处只作为 2026-12-07 的事故证据保留。
 
 **判据达成**：插件认出了被改的是自己（`replaced` 与 `reason` 都点名 `dsh-autorestart`）。
 

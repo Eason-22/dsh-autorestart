@@ -260,6 +260,10 @@ import {
   APPLY_MODES,
   createApplyService,
   describeRestartCapability,
+  readLoaderSnapshot,
+  replacedPlugins,
+  RESTART_QUEUED_TEXT,
+  serviceOf,
 } from './lib/apply.js'
 import {
   buildCustomCommand,
@@ -313,6 +317,64 @@ import {
  * and nothing assumes a profile layout.
  */
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
+
+/**
+ * THE NAME OF THIS PACKAGE, read from the manifest next to this file.
+ *
+ * It is the name the loader knows this plugin by, so the question "was THIS
+ * plugin replaced by the hot reload?" can be answered by name instead of by
+ * guesswork. A bundled build without a readable manifest falls back to the
+ * name this package has always had.
+ *
+ * @type {string}
+ */
+const SELF_PACKAGE_NAME = (() => {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'package.json'), 'utf8'))
+    if (parsed && typeof parsed.name === 'string' && parsed.name.trim() !== '') return parsed.name.trim()
+  } catch {}
+  return 'dsh-autorestart'
+})()
+
+/**
+ * HOW LONG THE DYING INSTANCE WAITS FOR THE HAND-OVER (2026-12-08).
+ *
+ * The instance that was replaced writes the hand-over and then waits a
+ * little: the instance that is still alive usually takes it over within a
+ * second. The wait is SHORT on purpose - the answer to the model must not
+ * hang - and it never decides anything: whether the hand-over was taken
+ * over or not, the request is on the disk and nobody has to ask again.
+ */
+const ESCALATION_WAIT_MS = 3000
+
+/**
+ * HOW OFTEN THE LIVING INSTANCE LOOKS FOR A HAND-OVER (2026-12-08).
+ *
+ * One cheap file check per second. The living instance cannot wait for the
+ * restart gate to run - the gate only runs while a restart is pending, and
+ * the hand-over is usually the reason why none is pending yet.
+ */
+const ESCALATION_WATCH_MS = 1000
+
+/**
+ * HOW OFTEN THE DYING INSTANCE CHECKS WHETHER THE HAND-OVER IS GONE.
+ */
+const ESCALATION_POLL_MS = 50
+
+/**
+ * HOW LONG A HAND-OVER RECORD IS STILL A REQUEST (2026-12-08, review F2a).
+ *
+ * TEN MINUTES. A hand-over is written seconds after the hot reload that
+ * replaced the instance, and the instance that is still alive picks it up
+ * within a second. A record that is older than this is a LEFTOVER: the change
+ * it was about has long since been applied (or the machine restarted since),
+ * and queueing a restart for it now would restart the host for nothing.
+ *
+ * The age gate is what makes the record safe to leave on the disk: without
+ * it, a record written an hour ago (or before the last restart of the host)
+ * would be carried out by whoever comes up next.
+ */
+const ESCALATION_MAX_AGE_MS = 10 * 60 * 1000
 
 /**
  * The RESTART reserve: how long the host waits after the LAST conversation
@@ -3970,6 +4032,164 @@ export function readRestartRequestRecord(stateDir) {
 }
 
 /**
+ * THE HAND-OVER RECORD (2026-12-08).
+ *
+ * WHAT IT IS: the note one plugin instance leaves behind when the hot reload
+ * replaced it and the rest of the work - "upgrade this to a queued restart" -
+ * cannot be done by an instance that is about to disappear.
+ *
+ * WHY A FILE AND NOT A CALL: the instance that was replaced is DEAD by the
+ * time the work reaches that point. Everything it still holds in memory dies
+ * with it: the request it was building, the queue it was about to fill, the
+ * timers it had armed. The only thing that outlives an instance is a file on
+ * the disk - so the request is written down and the instance that is still
+ * alive picks it up at its next check point.
+ *
+ * WHAT IT IS NOT: it is not a restart request (that is
+ * `last-restart-request.json`), and it is not a verdict (that is
+ * `last-restart-verdict.json`). It is a HAND-OVER: "a restart is needed, and
+ * the instance that has to queue it is not me".
+ *
+ * THE FIELDS:
+ *   - `reason`    - why the restart is needed (the sentence the operator reads).
+ *   - `sessionId` - the conversation that asked for it, so the live instance
+ *                   resumes that one after the restart.
+ *   - `at`        - when it was written (epoch milliseconds).
+ *   - `writer`    - which instance wrote it, so an instance never takes over
+ *                   its OWN hand-over.
+ *   - `takenOverBy` - the instance that already carried it out. It is written
+ *                   BEFORE the record is deleted, so a record that could not
+ *                   be deleted still says "this one is done" (review F2b).
+ */
+export const APPLY_ESCALATION_FILE = 'apply-escalation.json'
+
+/**
+ * @param {string} stateDir
+ * @returns {string} where the hand-over record lives
+ */
+export function applyEscalationPath(stateDir) {
+  return path.join(String(stateDir ?? ''), APPLY_ESCALATION_FILE)
+}
+
+/**
+ * The hand-over record, normalized.
+ *
+ * Every field is flat and nullable, like every other record of this plugin:
+ * this file is read by a human with `cat` as well as by the plugin itself.
+ *
+ * @param {{
+ *   reason?: string|null,
+ *   sessionId?: string|null,
+ *   at?: number,
+ *   writer?: string|null,
+ *   extra?: object,
+ * }} [input]
+ * @returns {object}
+ */
+export function buildApplyEscalationRecord({
+  reason = null,
+  sessionId = null,
+  at = Date.now(),
+  writer = null,
+  takenOverBy = null,
+  takenOverAt = null,
+  extra = {},
+} = {}) {
+  const when = Number.isFinite(at) ? Number(at) : Date.now()
+  return {
+    version: 1,
+    reason: typeof reason === 'string' && reason !== '' ? reason : null,
+    sessionId: typeof sessionId === 'string' && sessionId !== '' ? sessionId : null,
+    at: when,
+    atLocal: localIsoTime(when),
+    writer: typeof writer === 'string' && writer !== '' ? writer : null,
+    // WHO ALREADY CARRIED THIS ONE OUT (2026-12-08, review F2b): the marker
+    // is written before the record is deleted, so a record that could not be
+    // deleted still says that it is done.
+    takenOverBy: typeof takenOverBy === 'string' && takenOverBy !== '' ? takenOverBy : null,
+    takenOverAt: Number.isFinite(takenOverAt) ? Number(takenOverAt) : null,
+    ...extra,
+  }
+}
+
+/**
+ * Write the hand-over record (atomically: a temporary file and a rename, so a
+ * half-written record is never read).
+ *
+ * It NEVER throws: a record that cannot be written must not break the caller
+ * - the caller gets `{ ok: false, error }` and decides what to do.
+ *
+ * @param {string} stateDir
+ * @param {object} record
+ * @param {{ writeFile?: Function, rename?: Function, mkdir?: Function }} [io]
+ * @returns {{ ok: boolean, path: string, error: string|null }}
+ */
+export function writeApplyEscalationRecord(stateDir, record, {
+  writeFile = (target, content) => fs.writeFileSync(target, content, 'utf8'),
+  rename = (from, to) => fs.renameSync(from, to),
+  mkdir = (dir) => fs.mkdirSync(dir, { recursive: true }),
+} = {}) {
+  const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
+  if (dir === '') {
+    return { ok: false, path: '', error: 'there is no state directory to write the hand-over record into' }
+  }
+  const target = applyEscalationPath(dir)
+  const temporary = target + '.tmp-' + crypto.randomBytes(6).toString('hex')
+  try {
+    mkdir(dir)
+    writeFile(temporary, JSON.stringify(record, null, 2) + '\n')
+    rename(temporary, target)
+    return { ok: true, path: target, error: null }
+  } catch (error) {
+    return { ok: false, path: target, error: String(error && error.message ? error.message : error) }
+  }
+}
+
+/**
+ * Read the hand-over record. Never throws: a missing or corrupt file is
+ * `null` (there is nothing to hand over).
+ *
+ * @param {string} stateDir
+ * @returns {object|null}
+ */
+export function readApplyEscalationRecord(stateDir) {
+  const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
+  if (dir === '') return null
+  try {
+    let text = fs.readFileSync(applyEscalationPath(dir), 'utf8')
+    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
+    const parsed = JSON.parse(text)
+    return isPlainObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Delete the hand-over record - the living instance does this once it has
+ * taken the request over.
+ *
+ * @param {string} stateDir
+ * @param {{ unlink?: Function, exists?: Function }} [io]
+ * @returns {{ ok: boolean, removed: boolean, error: string|null }}
+ */
+export function clearApplyEscalationRecord(stateDir, {
+  unlink = (target) => fs.unlinkSync(target),
+  exists = (target) => fs.existsSync(target),
+} = {}) {
+  const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
+  if (dir === '') return { ok: false, removed: false, error: 'there is no state directory' }
+  const target = applyEscalationPath(dir)
+  try {
+    if (!exists(target)) return { ok: true, removed: false, error: null }
+    unlink(target)
+    return { ok: true, removed: true, error: null }
+  } catch (error) {
+    return { ok: false, removed: false, error: String(error && error.message ? error.message : error) }
+  }
+}
+
+/**
  * THE TRACE OF THE LAST DISARMED SHUTDOWN INTENT.
  *
  * The user armed a "shut the machine down when the work is done" intent and
@@ -4241,6 +4461,36 @@ export function createRuntime(ctx, config, options = {}) {
     : waitForHealthyInstance
   const stateFile = resolveStateFile(config)
 
+  // THE ID OF THIS INSTANCE (2026-12-08).
+  //
+  // The hand-over record says which instance wrote it, so an instance never
+  // takes over its OWN hand-over: the instance that wrote it is gone, and
+  // this one is not it.
+  const instanceId = crypto.randomBytes(6).toString('hex')
+
+  // THE LOADER AS IT LOOKED WHEN THIS INSTANCE STARTED (2026-12-08).
+  //
+  // This is the only way to tell "the hot reload replaced ME" from "the hot
+  // reload replaced somebody else": the host gives every new instance a new
+  // uid, so a changed uid for THIS plugin means this instance is the one
+  // that was replaced. The snapshot is taken here, at the last moment before
+  // anything can be edited - the same rule the apply router follows.
+  const loadSnapshot = readLoaderSnapshot(serviceOf(ctx, 'loader'))
+
+  // HOW LONG THE DYING INSTANCE WAITS FOR THE HAND-OVER (2026-12-08). A test
+  // shortens it; production waits three seconds at most.
+  const escalationWaitMs = Number.isFinite(options.escalationWaitMs) && options.escalationWaitMs >= 0
+    ? Math.trunc(options.escalationWaitMs)
+    : ESCALATION_WAIT_MS
+
+  // THE FILE OPERATIONS OF THE HAND-OVER RECORD. They are injectable so a
+  // test can make the disk misbehave - a record that CANNOT be deleted is
+  // exactly the case review F2b is about, and it cannot be produced any other
+  // way without breaking the disk of the machine the suite runs on.
+  const escalationIo = options.escalationIo !== null && typeof options.escalationIo === 'object'
+    ? options.escalationIo
+    : {}
+
   // THE LEFTOVERS OF 0.8.6 (2026-11-03): a machine that upgraded from 0.8.6
   // still carries the watchdog's one-off scheduled task (a systemd user unit
   // on Linux) and its state files. The 0.9.0 code does not know them, so it
@@ -4268,6 +4518,29 @@ export function createRuntime(ctx, config, options = {}) {
     log.warn(`checkpoint ${stateFile} needed repair; unknown or invalid fields were dropped`)
   }
   let state = loaded.state
+  // THE PID OF THE BOOT BEFORE THIS ONE (2026-12-08, review R1).
+  //
+  // It is read HERE, because `beginBoot` overwrites it with the pid of this
+  // process - and because it is the only fact that tells a real host restart
+  // from a plugin reload:
+  //
+  //   - a bootPid that is THERE and is NOT this process → the host really
+  //     restarted, and a hand-over record of that boot is a leftover.
+  //   - a bootPid that IS this process → the plugin was hot-reloaded, and a
+  //     hand-over written a moment ago is the one of the instance that was
+  //     replaced.
+  //   - NO bootPid (the checkpoint was never written, or it cannot be read)
+  //     → NOTHING IS KNOWN. That is not the same thing as "the host
+  //     restarted": a plugin that is hot-reloaded before its first write has
+  //     no checkpoint either, and throwing its hand-over away is exactly the
+  //     accident of 2026-12-08.
+  const rawBootPid = state !== null && typeof state === 'object' ? state.bootPid : null
+  const numericBootPid = typeof rawBootPid === 'number'
+    ? rawBootPid
+    : (typeof rawBootPid === 'string' && rawBootPid.trim() !== '' ? Number(rawBootPid) : Number.NaN)
+  // `null` means "the checkpoint does not say" - NOT "pid 0" (which is what
+  // `Number(null)` would say, and which would look like another process).
+  const previousBootPid = Number.isFinite(numericBootPid) ? numericBootPid : null
   const boot = beginBoot(state, { pid: process.pid, now: Date.now() })
   state = boot.state
   const bootId = state.bootId
@@ -8793,6 +9066,468 @@ const titleOfSummary = (item) => {
   }
 
   /**
+   * THE HAND-OVER (2026-12-08).
+   *
+   * THE INCIDENT: on 2026-12-08 a hot reload replaced this plugin WHILE the
+   * apply tool was still working. The old instance kept going for a moment,
+   * wrote half of its record and then threw - and the instance that was still
+   * alive never heard anything about the restart the old one had decided on.
+   * The queue stood still for thirteen minutes, and the model was told "the
+   * restart did not go through, call it again".
+   *
+   * THE RULE: an instance that is BEING REPLACED must not queue a restart on
+   * itself. It writes a HAND-OVER RECORD on the disk instead, and the
+   * instance that is still alive takes it over at its next check point.
+   *
+   * THE THREE PARTS:
+   *   1. `selfWasReplaced` - the host says this very plugin runs a different
+   *      instance now (the loader's uid changed) or this instance is already
+   *      torn down.
+   *   2. `handOverRestartToLiveInstance` - the dying instance writes the
+   *      record and waits (three seconds at most) for it to be taken over.
+   *   3. `consumeApplyEscalation` - the living instance queues the restart
+   *      with its OWN capability and its OWN queue, and deletes the record.
+   */
+  const escalationPath = () => applyEscalationPath(stateDirOf())
+
+  /**
+   * HOW OLD IS THIS HAND-OVER RECORD?
+   *
+   * @param {object|null} record the record
+   * @returns {number|null} the age in milliseconds, or `null` when the record
+   *   does not say when it was written
+   */
+  const escalationAgeOf = (record) => {
+    const at = record !== null && typeof record === 'object' && Number.isFinite(record.at)
+      ? Number(record.at)
+      : null
+    if (at === null) return null
+    // A CLOCK THAT WENT BACKWARDS IS NOT A RECORD FROM THE FUTURE: the age is
+    // zero, and the record is judged by the age gate like any other.
+    return Math.max(0, Date.now() - at)
+  }
+
+  /**
+   * THE KEY OF A HAND-OVER RECORD: the instance that wrote it and the moment
+   * it was written. Two records with the same key are the same hand-over.
+   *
+   * @param {object|null} record the record
+   * @returns {string}
+   */
+  const escalationKeyOf = (record) => {
+    const writer = record !== null && typeof record === 'object' && typeof record.writer === 'string'
+      ? record.writer
+      : ''
+    const at = record !== null && typeof record === 'object' && Number.isFinite(record.at)
+      ? Number(record.at)
+      : 0
+    return `${writer}@${at}`
+  }
+
+  /**
+   * HAS THIS HAND-OVER ALREADY BEEN CARRIED OUT?
+   *
+   * Two answers count: the record is gone, or the record says which instance
+   * took it over (the marker is written before the record is deleted, so a
+   * record that could not be deleted still says that it is done).
+   *
+   * @returns {{ gone: boolean, takenOver: boolean, record: object|null }}
+   */
+  const escalationStatus = () => {
+    try {
+      if (!fs.existsSync(escalationPath())) return { gone: true, takenOver: false, record: null }
+      const record = readApplyEscalationRecord(stateDirOf())
+      // A RECORD THAT CANNOT BE READ IS NOT A RECORD THAT IS GONE: the file is
+      // still there, and nobody has carried it out.
+      if (record === null) return { gone: false, takenOver: false, record: null }
+      const takenOver = typeof record.takenOverBy === 'string' && record.takenOverBy !== ''
+      return { gone: false, takenOver, record }
+    } catch {
+      return { gone: false, takenOver: false, record: null }
+    }
+  }
+
+  /**
+   * THE HAND-OVERS THIS INSTANCE HAS ALREADY CARRIED OUT (2026-12-08, review
+   * F2b).
+   *
+   * The marker on the disk is the durable half; this set is the half that
+   * survives a disk that cannot be written at all. Without one of the two, the
+   * one-second watcher would take the same hand-over over again and again:
+   * every round would queue another restart, overwrite the moment the restart
+   * was asked for, and push the restart further away for ever.
+   */
+  const takenOverEscalations = new Set()
+
+  /**
+   * DID THE HOT RELOAD REPLACE THIS VERY INSTANCE?
+   *
+   * @returns {boolean}
+   */
+  const selfWasReplaced = () => {
+    // A TORN-DOWN INSTANCE IS A GONE INSTANCE: it must not queue a restart on
+    // itself either - there is nobody left to carry it out.
+    if (disposed) return true
+    try {
+      const after = readLoaderSnapshot(serviceOf(ctx, 'loader'))
+      if (after.size === 0) return false
+      const replaced = replacedPlugins(loadSnapshot, after)
+      return replaced.includes(SELF_PACKAGE_NAME)
+    } catch (error) {
+      log.warn('could not tell whether this instance was replaced:', String(error))
+      return false
+    }
+  }
+
+  /**
+   * WAIT FOR THE HAND-OVER TO BE TAKEN OVER (three seconds at most).
+   *
+   * @param {number} timeoutMs
+   * @returns {Promise<boolean>} true when the record is gone (or says that it
+   *   was taken over)
+   */
+  const waitForEscalationConsumed = async (timeoutMs) => {
+    const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0
+    const deadline = Date.now() + limit
+    while (Date.now() < deadline) {
+      const status = escalationStatus()
+      if (status.gone || status.takenOver) return true
+      await recoveryDelay(ESCALATION_POLL_MS)
+    }
+    const status = escalationStatus()
+    return status.gone || status.takenOver
+  }
+
+  /**
+   * THE DYING INSTANCE: leave the restart to the instance that is still alive.
+   *
+   * @param {{ reason?: string, exec?: any }} [input]
+   * @returns {Promise<{ consumed: boolean, reason: string, sessionId: string, path: string }|null>}
+   *   `null` when this instance is NOT the one that was replaced - the caller
+   *   then does the normal thing.
+   */
+  const handOverRestartToLiveInstance = async ({ reason = '', exec = null } = {}) => {
+    if (!selfWasReplaced()) return null
+    try {
+      const sessionId = exec && exec.agent && exec.agent.id ? String(exec.agent.id) : ''
+      const record = buildApplyEscalationRecord({
+        reason: typeof reason === 'string' ? reason : '',
+        sessionId,
+        at: Date.now(),
+        writer: instanceId,
+      })
+      const written = writeApplyEscalationRecord(stateDirOf(), record, escalationIo)
+      if (written.ok !== true) {
+        // THE HAND-OVER COULD NOT BE WRITTEN: the request would be lost, so
+        // this instance queues it itself after all. It is not the best answer,
+        // but it is an answer - and it is logged, because it is a repair.
+        log.warn('the hand-over record could not be written; this instance queues the restart itself:', written.error)
+        return null
+      }
+      log.warn(
+        'this instance was replaced by the hot reload: the restart is handed over to the instance that is still running',
+        { reason: record.reason, sessionId, path: written.path },
+      )
+      const consumed = await waitForEscalationConsumed(escalationWaitMs)
+      return { consumed, reason: record.reason ?? '', sessionId, path: written.path }
+    } catch (error) {
+      // NEVER THROW OUT OF HERE: the caller is the apply router, and a throw
+      // there is the answer "the restart did not get in".
+      log.warn('the hand-over could not be prepared:', String(error))
+      return null
+    }
+  }
+
+  /**
+   * THE CONVERSATIONS THAT ARE RUNNING RIGHT NOW WILL BE INTERRUPTED BY THE
+   * RESTART (2026-12-08, review F4).
+   *
+   * THE NORMAL RESTART PATH RECORDS THEM (see the restart handler): a
+   * bystander is written down as interrupted, so `continuum_status` can say
+   * which conversations the restart cut off. The hand-over path queues the
+   * very same restart - so it has to record them too, or the history of a
+   * hand-over restart is a lie: the sessions it interrupted were never
+   * written down anywhere.
+   *
+   * ONE IMPLEMENTATION FOR BOTH PATHS: the behaviour cannot drift apart, and
+   * a test can pin one thing instead of two.
+   *
+   * @param {string} sessionId the conversation that asked for the restart (it
+   *   keeps the resume path; the others are only recorded)
+   * @param {number} [now] the moment of the record
+   * @returns {number} how many bystanders were recorded
+   */
+  const markBystanderConversations = (sessionId, now = Date.now()) => {
+    let marked = 0
+    try {
+      const live = typeof busyAgents === 'function' ? busyAgents() : []
+      for (const blocker of Array.isArray(live) ? live : []) {
+        const otherId = blocker && typeof blocker.sessionId === 'string' ? blocker.sessionId : null
+        if (otherId === null || otherId === sessionId) continue
+        // A subagent is not a conversation: it has no inbox to continue and
+        // `sessionController.resolveAgent` refuses subagent-owned sessions.
+        if (blocker.kind === 'subagent' || blocker.isSubagent === true) continue
+        const otherEntry = sessionEntry(state, otherId)
+        if (otherEntry && otherEntry.handoff != null) continue
+        recordInterruptedByRestart(state, {
+          sessionId: otherId,
+          reason: RESTART_BYSTANDER_REASON,
+          goalId: otherEntry && otherEntry.goal ? otherEntry.goal.goalId : undefined,
+          now,
+        })
+        marked += 1
+      }
+    } catch (error) {
+      log.warn('could not mark the other running conversations for recovery:', String(error))
+    }
+    if (marked > 0) {
+      log.info(
+        `${marked} other running conversation(s) were recorded as interrupted by this restart; they are NOT resumed (only the requester continues)`,
+        { marked },
+      )
+    }
+    return marked
+  }
+
+  /**
+   * THE LIVING INSTANCE: take the hand-over over and queue the restart.
+   *
+   * @returns {{ consumed: boolean, reason?: string, sessionId?: string }|null}
+   *   what happened, or `null` when there was nothing to take over.
+   */
+  const consumeApplyEscalation = () => {
+    if (disposed) return null
+    const status = escalationStatus()
+    if (status.gone || status.record === null) return null
+    const record = status.record
+    // NEVER YOUR OWN HAND-OVER: the instance that wrote it is gone.
+    if (typeof record.writer === 'string' && record.writer === instanceId) return null
+    const reason = typeof record.reason === 'string' && record.reason !== ''
+      ? record.reason
+      : 'the change needs a restart'
+    const sessionId = typeof record.sessionId === 'string' && record.sessionId !== '' ? record.sessionId : ''
+    // ALREADY CARRIED OUT (2026-12-08, review F2b): the record is still on
+    // the disk (it could not be deleted), and the restart it asks for is
+    // already queued. Taking it over a second time would queue another
+    // restart and push the moment it was asked for further away - for ever.
+    const key = escalationKeyOf(record)
+    if (status.takenOver || takenOverEscalations.has(key)) {
+      const cleared = clearApplyEscalationRecord(stateDirOf(), escalationIo)
+      log.warn('the hand-over was already carried out; the record is only cleaned up', {
+        takenOverBy: typeof record.takenOverBy === 'string' ? record.takenOverBy : 'this instance',
+        removed: cleared.removed,
+      })
+      return { consumed: false, alreadyTakenOver: true, reason, sessionId }
+    }
+    // TOO OLD (2026-12-08, review F2a): a record that is more than ten
+    // minutes old is a LEFTOVER, not a request. The change it was about has
+    // long since been applied, and queueing a restart for it now would
+    // restart the host for nothing.
+    const age = escalationAgeOf(record)
+    if (age === null || age > ESCALATION_MAX_AGE_MS) {
+      const cleared = clearApplyEscalationRecord(stateDirOf(), escalationIo)
+      log.warn('the hand-over is too old to be carried out; it is dropped', {
+        ageMs: age,
+        removed: cleared.removed,
+      })
+      return { consumed: false, expired: true, reason, sessionId }
+    }
+    // THIS HOST'S OWN ANSWER: a host that cannot be restarted must not be
+    // told that a restart is queued - the question is asked through the SAME
+    // function the apply router uses, so the two cannot disagree.
+    const capability = describeRestartCapability({ config, env })
+    if (capability.canRestart !== true) {
+      log.warn('the hand-over cannot be carried out on this host; the record stays where it is:', capability.reason)
+      return { consumed: false, reason: capability.reason, sessionId }
+    }
+    // THE REQUEST IS QUEUED BY THE INSTANCE THAT IS STILL ALIVE - through the
+    // same checkpoint the restart path uses, so the request JOINS the cycle
+    // that is already pending instead of starting a second one.
+    const now = Date.now()
+    requestRestart(state, {
+      reason,
+      bySessionId: sessionId === '' ? null : sessionId,
+      resume: true,
+      parkGoals: true,
+      now,
+    })
+    // A GOAL-DRIVEN SESSION WOULD KEEP THE RESTART WAITING FOR EVER (bug,
+    // 2026-11-13): the requester is disarmed exactly the way the tool does
+    // it, so the queue can move on.
+    if (sessionId !== '') {
+      try {
+        const disarmed = disarmQueuedRestartGoals([sessionId], { reason: 'restart-queued' })
+        if (disarmed && Array.isArray(disarmed.disarmed) && disarmed.disarmed.length > 0) {
+          log.info(`the goal(s) of session ${sessionId} were disarmed while the handed-over restart waits`)
+        }
+      } catch (error) {
+        log.warn('the goals of the requester could not be disarmed:', String(error))
+      }
+    }
+    // THE CONVERSATIONS THAT ARE RUNNING RIGHT NOW ARE INTERRUPTED BY THIS
+    // RESTART, so they are recorded as interrupted - the very thing the
+    // normal restart path does (review F4).
+    markBystanderConversations(sessionId, now)
+    markRestartStage('waiting')
+    persist()
+    recordRestartRequestFate(RESTART_REQUEST_STATES.QUEUED, {
+      reason,
+      by: 'apply-escalation',
+      extra: { sessionId: sessionId === '' ? null : sessionId },
+    })
+    startPolling()
+    // THE MARKER IS WRITTEN BEFORE THE RECORD IS DELETED (review F2b): if the
+    // deletion fails, the marker is what tells the next round that this
+    // hand-over is done. The in-memory half covers a disk that cannot be
+    // written at all.
+    takenOverEscalations.add(key)
+    const marked = writeApplyEscalationRecord(stateDirOf(), {
+      ...record,
+      takenOverBy: instanceId,
+      takenOverAt: now,
+    }, escalationIo)
+    const cleared = clearApplyEscalationRecord(stateDirOf(), escalationIo)
+    if (cleared.ok !== true || cleared.removed !== true) {
+      log.warn('the hand-over was carried out, but its record could not be deleted; it will not be carried out twice', {
+        error: cleared.error,
+        markerWritten: marked.ok === true,
+      })
+    }
+    log.warn('the hand-over was taken over: the running instance queued the restart again', {
+      reason,
+      sessionId,
+      removed: cleared.removed,
+    })
+    return { consumed: true, reason, sessionId }
+  }
+
+  /**
+   * DID THE HOST REALLY RESTART? THREE ANSWERS, NOT TWO (2026-12-08, review
+   * R1 and N1).
+   *
+   *   - 'restarted' - the checkpoint knows a boot of ANOTHER process (its
+   *     bootPid is there and it is not this process's pid). A hand-over
+   *     record of that boot is a leftover: the restart happened, and the
+   *     change the record was about is live now.
+   *   - 'reloaded'  - the checkpoint knows THIS process (its bootPid is this
+   *     process's pid). The plugin was hot-reloaded, and a hand-over written a
+   *     moment ago is the one of the instance that was just replaced - it has
+   *     to be carried out.
+   *   - 'unknown'   - the checkpoint does not say whose boot it was (it was
+   *     never written, or it cannot be read). NOTHING IS KNOWN, and "nothing
+   *     is known" must never be read as "the host restarted": a fresh
+   *     hand-over would be thrown away, and that is exactly the accident of
+   *     2026-12-08 (the queue stood still for thirteen minutes).
+   *
+   * THERE IS NO SECOND WITNESS, AND THAT IS HONEST (2026-12-08, review N1).
+   * The instance record (`access.json`) LOOKS like one - it carries a pid -
+   * but it is written by every instance, so by the time this instance reads
+   * it, it already says "this process". A witness that can only ever say one
+   * thing is not a witness: it would turn 'unknown' into 'reloaded' and the
+   * name would lie. So the checkpoint's own bootPid is the ONLY fact here,
+   * and without it the answer stays 'unknown'.
+   *
+   * @returns {'restarted'|'reloaded'|'unknown'}
+   */
+  const hostRestartState = () => {
+    if (previousBootPid === null) return 'unknown'
+    return previousBootPid === process.pid ? 'reloaded' : 'restarted'
+  }
+
+  /**
+   * THE LEFTOVER OF AN EARLIER BOOT (2026-12-08, review F2a and R1).
+   *
+   * A hand-over record that is still on the disk when this instance starts is
+   * a leftover, and it must not queue a restart:
+   *
+   *   - THE HOST REALLY RESTARTED: the restart the record was about has
+   *     happened - it IS the restart of the host - and the change it was
+   *     about is live now.
+   *   - THE RECORD IS TOO OLD: the change it was about has long since been
+   *     applied, or the machine has been restarted since.
+   *
+   * A FRESH record of a plugin RELOAD is not a leftover: that is the record
+   * the instance that was just replaced has written, and the instance that is
+   * still alive has to carry it out. AND SO IS A FRESH RECORD WHOSE HISTORY
+   * IS NOT KNOWN (review R1): "we do not know" is not "the host restarted".
+   *
+   * @returns {{ dropped: boolean, ageMs: number|null, reason: string }}
+   */
+  const cleanupStaleEscalation = () => {
+    const status = escalationStatus()
+    if (status.gone || status.record === null) {
+      return { dropped: false, ageMs: null, reason: 'no-record' }
+    }
+    const age = escalationAgeOf(status.record)
+    const tooOld = age === null || age > ESCALATION_MAX_AGE_MS
+    const restartState = hostRestartState()
+    if (!tooOld && restartState !== 'restarted') {
+      return {
+        dropped: false,
+        ageMs: age,
+        reason: restartState === 'reloaded' ? 'a-live-hand-over' : 'unknown-keep',
+      }
+    }
+    const cleared = clearApplyEscalationRecord(stateDirOf(), escalationIo)
+    log.warn('the leftover hand-over is dropped', {
+      ageMs: age,
+      restartState,
+      removed: cleared.removed,
+    })
+    return {
+      dropped: true,
+      ageMs: age,
+      reason: restartState === 'restarted' ? 'the-host-restarted' : 'too-old',
+    }
+  }
+
+  // THE HAND-OVER WATCHER (2026-12-08).
+  //
+  // The instance that is still alive has to NOTICE the hand-over, and it
+  // cannot wait for the restart gate to run: the gate only runs while a
+  // restart is pending, and the hand-over is usually the reason why none is
+  // pending yet. So the record is looked for on its own timer - one cheap
+  // file check per second - and the gate's own tick does the same thing.
+  //
+  // IT IS NOT A `ctx.interval` ON PURPOSE: the plugin's own timers are the
+  // host's business, and a timer that runs for the whole life of the plugin
+  // would show up in every count of "the timers this plugin has armed". This
+  // one belongs to the hand-over alone, it is released with the plugin
+  // (`markDisposed`), and it does not hold the process open.
+  let escalationTimer = null
+  const stopEscalationWatch = () => {
+    if (escalationTimer === null) return
+    try {
+      clearInterval(escalationTimer)
+    } catch {}
+    escalationTimer = null
+  }
+  const startEscalationWatch = () => {
+    if (escalationTimer !== null) return
+    escalationTimer = setInterval(() => {
+      try {
+        consumeApplyEscalation()
+      } catch (error) {
+        log.warn('the hand-over could not be checked:', String(error))
+      }
+    }, ESCALATION_WATCH_MS)
+    // THE HOST MUST BE ABLE TO GO: a timer that is not referenced does not
+    // keep the process alive.
+    if (escalationTimer && typeof escalationTimer.unref === 'function') escalationTimer.unref()
+  }
+  startEscalationWatch()
+
+  // THE LEFTOVER IS DROPPED BEFORE THE WATCHER STARTS (2026-12-08, review
+  // F2a): a record of an earlier boot must not be carried out by this
+  // instance, or the host would restart for a change that is long since
+  // applied.
+  try {
+    cleanupStaleEscalation()
+  } catch (error) {
+    log.warn('the leftover hand-over could not be cleaned up:', String(error))
+  }
+
+  /**
    * THE DISARM LIST IS NOT ONLY THE RUNNING SESSIONS (bug, 2026-12-03).
    *
    * A goal-driven session is IDLE between two rounds — and that is exactly
@@ -8842,6 +9577,10 @@ const titleOfSummary = (item) => {
   /** One decision tick while a restart is pending. */
   const tick = () => {
     if (disposed) return
+    // THE HAND-OVER (2026-12-08): the record an instance left behind when the
+    // hot reload replaced it is taken over HERE - the tick is the check point
+    // of the running instance.
+    consumeApplyEscalation()
     if (!state.restart) {
       // THE QUEUE OUTLIVES THE IN-MEMORY INTENT (bug, 2026-11-02).
       //
@@ -8858,6 +9597,9 @@ const titleOfSummary = (item) => {
       // intent is rebuilt from it so the gate has something to decide about.
       const queued = queuedRestartRecord()
       if (queued === null) {
+        // A HAND-OVER IS STILL WAITING (2026-12-08): the timer stays alive, or
+        // the record would never be taken over and the restart would be lost.
+        if (fs.existsSync(escalationPath())) return
         stopPolling()
         return
       }
@@ -9942,10 +10684,57 @@ const titleOfSummary = (item) => {
     effectiveSettleMs,
     executeRestart,
     rearmPendingRestart,
+    /**
+     * THE HAND-OVER (2026-12-08): an instance that the hot reload replaced
+     * leaves the "this needs a restart" request on the disk instead of
+     * queueing it on itself. `null` comes back when this instance is NOT the
+     * one that was replaced - the caller then does the normal thing.
+     *
+     * @param {{ reason?: string, exec?: any }} [input]
+     * @returns {Promise<{ consumed: boolean, reason: string, sessionId: string, path: string }|null>}
+     */
+    handOverRestartToLiveInstance,
+    /**
+     * THE OTHER HALF OF THE HAND-OVER (2026-12-08): the running instance
+     * takes the request over, queues the restart with its own capability and
+     * deletes the record.
+     *
+     * @returns {{ consumed: boolean, reason?: string, sessionId?: string }|null}
+     */
+    consumeApplyEscalation,
+    /**
+     * THE CONVERSATIONS THAT ARE RUNNING RIGHT NOW ARE INTERRUPTED BY THE
+     * RESTART, so they are recorded as interrupted - the very thing the
+     * normal restart path does (2026-12-08, review F4). ONE implementation
+     * for both paths, so the two cannot drift apart.
+     *
+     * @param {string} sessionId the conversation that asked for the restart
+     * @param {number} [now] the moment of the record
+     * @returns {number} how many bystanders were recorded
+     */
+    markBystanderConversations,
+    /**
+     * THE LEFTOVER OF AN EARLIER BOOT (2026-12-08, review F2a): a hand-over
+     * record that is too old - or that belongs to a host that has restarted
+     * since - is dropped instead of being carried out.
+     *
+     * @returns {{ dropped: boolean, ageMs: number|null, reason: string }}
+     */
+    cleanupStaleEscalation,
+    /**
+     * DID THE HOT RELOAD REPLACE THIS VERY INSTANCE? The question is asked
+     * SYNCHRONOUSLY, because the answer decides whether the restart is queued
+     * by this instance (which writes its stage before the call returns) or
+     * handed over to the one that is still running.
+     *
+     * @returns {boolean}
+     */
+    selfWasReplaced,
     flushSessions,
     releaseRequesters,
     markDisposed: () => {
     stopRestartBusyWatch()
+    stopEscalationWatch()
       disposed = true
     },
     noteActivity,
@@ -11564,6 +12353,116 @@ function persistSafely(runtime) {
 }
 
 /**
+ * THE CLAIMS THAT SAY "THE RESTART IS IN THE QUEUE".
+ *
+ * They are the router's words. When the request is only WRITTEN DOWN - the
+ * hand-over has not been carried out yet - they are the one thing in the
+ * answer that is not true, so they are taken out rather than contradicted.
+ *
+ * THE LONGER PHRASES COME FIRST: "直接排队重启，一次就到位" contains the
+ * shorter "直接排队重启", and the longer one is the whole sentence.
+ */
+const QUEUED_CLAIMS = Object.freeze([
+  `${RESTART_QUEUED_TEXT}。`,
+  `${RESTART_QUEUED_TEXT}；`,
+  RESTART_QUEUED_TEXT,
+  '直接排队重启，一次就到位。',
+  '直接排队重启，一次就到位',
+  '这一档就是直接排队重启。',
+  '直接排队重启',
+])
+
+/**
+ * TAKE THE "THE RESTART IS QUEUED" CLAIM OUT OF A SENTENCE.
+ *
+ * THE CLAIM LEAVES A HOLE, AND THE HOLE GETS A FULL STOP (2026-12-08, review
+ * N2): without it the two sentences around the claim end up glued together
+ * with a space ("…换不掉这份清单 你报告的改动：…"), which reads as one
+ * unfinished sentence.
+ *
+ * @param {unknown} text the sentence
+ * @returns {string} the sentence without the claim
+ */
+function stripQueuedClaim(text) {
+  if (typeof text !== 'string' || text === '') return ''
+  let out = text
+  for (const claim of QUEUED_CLAIMS) {
+    const escaped = claim.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    out = out.replace(new RegExp(`[，；、]?${escaped}[，；。、]?`, 'g'), '。')
+  }
+  return out
+    .replace(/。\s*。/g, '。')
+    .replace(/([：，、；])\s*。/g, '$1')
+    .replace(/。{2,}/g, '。')
+    .replace(/[；，、]{2,}/g, '；')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[；，、。：\s]+/, '')
+    .replace(/[；，、：\s]+$/, '')
+    .trim()
+}
+
+/**
+ * TWO SENTENCES, ONE ANSWER.
+ *
+ * @param {unknown} first the first sentence
+ * @param {unknown} second the second sentence
+ * @returns {string}
+ */
+function joinText(first, second) {
+  const a = typeof first === 'string' ? first.trim() : ''
+  const b = typeof second === 'string' ? second.trim() : ''
+  if (a === '') return b
+  if (b === '') return a
+  return `${a} ${b}`
+}
+
+/**
+ * THE ANSWER OF AN ANSWER THAT WAS HANDED OVER (2026-12-08).
+ *
+ * The apply router answers "a restart is queued" - and that is the truth
+ * either way: the request is on the disk and the running instance queues it.
+ * But the reader has to know WHO queued it: the instance that is still
+ * running took it over, or it is still waiting to be taken over.
+ *
+ * THE WORDING NEVER SAYS "FAILED" AND NEVER ASKS FOR ANOTHER CALL: the
+ * request is not lost, and asking again would only queue it twice. That is
+ * the whole point of the hand-over - the sentence "the restart did not go
+ * through, call it again" is exactly what froze the queue for thirteen
+ * minutes on 2026-12-08.
+ *
+ * ONE SENTENCE REPLACES THE OTHER, NEVER BOTH (2026-12-08, review F3b):
+ *
+ *   - "已排队重启，将在所有会话空闲时执行" says the request is IN the queue.
+ *   - "已写入待升级记录，运行中的实例会在下一个检查点接手" says the request is
+ *     only WRITTEN DOWN.
+ *
+ * An answer that says both is a contradiction, and the model repeats the
+ * answer to the user. So when the hand-over was carried out, the router's
+ * sentence stays (the restart really is queued) and the hand-over says who
+ * queued it; when it was NOT carried out, the router's sentence is REPLACED
+ * by the hand-over's, because the request is not in the queue yet.
+ *
+ * @param {object} answer the answer of the apply router
+ * @param {{ consumed?: boolean }|null} escalation the hand-over, if there was one
+ * @returns {object} the answer, with the hand-over said out loud
+ */
+export function describeEscalationAnswer(answer, escalation) {
+  if (escalation === null || escalation === undefined) return answer
+  if (answer === null || typeof answer !== 'object') return answer
+  const consumed = escalation.consumed === true
+  const note = consumed
+    ? '运行中的实例已经接手了这次排队重启。'
+    : '已写入待升级记录，运行中的实例会在下一个检查点接手，这次排队重启不会丢。'
+  const reason = consumed
+    ? joinText(answer.reason, note)
+    : joinText(stripQueuedClaim(answer.reason), note)
+  const nextStep = consumed
+    ? joinText(answer.nextStep, note)
+    : joinText(stripQueuedClaim(answer.nextStep), note)
+  return { ...answer, reason, nextStep }
+}
+
+/**
  * BUILD the model-facing lifecycle tools — the definitions themselves, without
  * registering anything.
  *
@@ -11771,31 +12670,11 @@ export function buildLifecycleTools(runtime, config) {
       // So a bystander is RECORDED as interrupted (visible in continuum_status)
       // and nothing more: `pendingResume` stays false, the boot recovery leaves
       // it quiet. The requester keeps the resume path it always had.
-      let alsoMarked = 0
-      try {
-        const live = typeof runtime.busyAgents === 'function' ? runtime.busyAgents() : []
-        for (const blocker of Array.isArray(live) ? live : []) {
-          const otherId = blocker && typeof blocker.sessionId === 'string' ? blocker.sessionId : null
-          if (otherId === null || otherId === sessionId) continue
-          // A subagent is not a conversation: it has no inbox to continue and
-          // `sessionController.resolveAgent` refuses subagent-owned sessions.
-          if (blocker.kind === 'subagent' || blocker.isSubagent === true) continue
-          const otherEntry = sessionEntry(state, otherId)
-          if (otherEntry && otherEntry.handoff != null) continue
-          recordInterruptedByRestart(state, {
-            sessionId: otherId,
-            reason: RESTART_BYSTANDER_REASON,
-            goalId: otherEntry && otherEntry.goal ? otherEntry.goal.goalId : undefined,
-            now,
-          })
-          alsoMarked += 1
-        }
-      } catch (error) {
-        log.warn('could not mark the other running conversations for recovery:', String(error))
-      }
-      if (alsoMarked > 0) {
-        log.info(`${alsoMarked} other running conversation(s) were recorded as interrupted by this restart; they are NOT resumed (only the requester continues)`, { alsoMarked })
-      }
+      //
+      // THE HAND-OVER PATH USES THE VERY SAME FUNCTION (2026-12-08, review
+      // F4): it queues the same restart, so it has to record the same
+      // bystanders - one implementation, so the two cannot drift apart.
+      runtime.markBystanderConversations(sessionId, now)
       if (typeof args.defer_seconds === 'number' && Number.isFinite(args.defer_seconds) && args.defer_seconds > 0) {
         state.restart.requestedAt = now + Math.min(args.defer_seconds, 3600) * 1000
       }
@@ -12608,6 +13487,13 @@ export function buildLifecycleTools(runtime, config) {
 
   // THE APPLY ROUTER. One instance per plugin instance, so its serial lock is
   // the lock of THIS instance: two calls of the tool never overlap.
+  //
+  // THE LAST HAND-OVER (2026-12-08): the router may have handed the restart
+  // over to the instance that is still alive (this instance was the one the
+  // hot reload replaced). The answer has to say so - "a restart is queued" is
+  // only true when somebody queued it, and the reader repeats the answer to
+  // the user.
+  let lastEscalation = null
   const applyService = createApplyService({
     // THE HOST CONTEXT. `runtime.ctx` is the live context of this plugin
     // instance, and `ctx.get('hmr')` is Cordis' official door for an OPTIONAL
@@ -12618,10 +13504,45 @@ export function buildLifecycleTools(runtime, config) {
     // THE RESTART GOES THROUGH THE RESTART HANDLER'S OWN BODY: the goal
     // disarming, the checkpoint write and the queued record all live there.
     // One restart path, not two copies of it.
-    queueRestart: async ({ reason, exec }) => restartTool.execute(
-      { reason, resume: true, parkGoals: true },
-      exec,
-    ),
+    //
+    // EXCEPT WHEN THIS INSTANCE IS THE ONE THAT WAS REPLACED (2026-12-08):
+    // then the restart is handed over to the instance that is still running,
+    // because a replaced instance keeps nothing and the request would be lost.
+    queueRestart: ({ reason, exec }) => {
+      // THE HAND-OVER IS ONLY FOR AN INSTANCE THAT IS BEING REPLACED, and the
+      // question is asked SYNCHRONOUSLY: the normal path writes the stage of
+      // the restart BEFORE this call returns (the interface reads that stage
+      // right away), so an `await` in front of it would cost a visible
+      // delay - or, worse, would put the stage into the next tick.
+      let replaced = false
+      try {
+        replaced = runtime.selfWasReplaced()
+      } catch (error) {
+        log.warn('could not tell whether this instance was replaced:', String(error))
+        replaced = false
+      }
+      if (!replaced) {
+        return restartTool.execute(
+          { reason, resume: true, parkGoals: true },
+          exec,
+        )
+      }
+      // THIS INSTANCE IS GOING AWAY: the request is left to the instance that
+      // is still running.
+      return runtime.handOverRestartToLiveInstance({ reason, exec }).then((handOver) => {
+        if (handOver === null) {
+          // THE HAND-OVER DID NOT HAPPEN AFTER ALL (the record could not be
+          // written): this instance queues the restart itself. It is not the
+          // best answer, but it is an answer.
+          return restartTool.execute(
+            { reason, resume: true, parkGoals: true },
+            exec,
+          )
+        }
+        lastEscalation = handOver
+        return { accepted: true, handedOver: true, consumed: handOver.consumed === true }
+      })
+    },
     // THE RESULT IS WRITTEN DOWN BEFORE IT IS ANSWERED: the reload may have
     // replaced this very plugin, and a replaced instance keeps nothing.
     persist: () => persistSafely(runtime),
@@ -12730,7 +13651,9 @@ export function buildLifecycleTools(runtime, config) {
       (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     ),
     async execute(args = {}, exec) {
-      return applyService.apply(args, exec)
+      lastEscalation = null
+      const answer = await applyService.apply(args, exec)
+      return describeEscalationAnswer(answer, lastEscalation)
     },
   })
 

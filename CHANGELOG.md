@@ -22,6 +22,22 @@
 
 中/英文 README 里「要重启就用 `mode: "restart"`」的写法全部改掉。
 
+### 五、路由改成「先判断、再动手」
+
+改动需要换进程（清单在本进程启动之后被改过）时，不再先热重载一遍再升级：**预检直接排队重启，一次调用就到位**，不会再出现「做了一半、请你再调一次」。
+
+安装副本与源码真不一致时（重载和重启都换不掉这份旧副本）如实报「先重装」，不再假装改动已经生效——包括只改了插件入口文件的情况。
+
+### 六、排队中的重启不再冻结
+
+插件被热重载换掉后，排队中的重启请求由**新加载的实例**接回；重载把自己换掉、还需要升级为重启时，交给活着的实例接手，不再由已被换掉的旧实例写一半就崩。
+
+「不知道宿主是不是重启过」不再被当成「确定重启过」：没有记录时保留新鲜请求，只有确定是上一轮残留才清理。
+
+### 七、不再教任何人自己指定重启档位
+
+工具返回里「请调用并指定 restart / 再调一次」的说法全部删掉，五处提示改成「请让用户手动重启宿主」，且只在真的排不上队时出现。历史事故记录里的那句原话改成转述，并注明已于 2026-12-08 删除。
+
 ---
 
 This release removes the per-turn system-prompt section and leaves the tool description as the only place these rules live.
@@ -30,6 +46,9 @@ This release removes the per-turn system-prompt section and leaves the tool desc
 2. **The description now says that applying a change needs no permission.** That sentence used to live in a memory entry, which was removed.
 3. **The manual-restart refusal no longer tells the model to name a gear.** It points at the tool with empty arguments and lets the host decide.
 4. **Both READMEs updated**: no more "restart with `mode: "restart"`".
+5. **The routing decides before it acts.** A change that needs a new process (a manifest written under this process) is queued for a restart straight away — the reload never runs first, so one call is enough and there is nothing left to "call again". A copy that really drifted from its source is reported as a reinstall, never as "the change took effect" (including when only the plugin's entry file was edited).
+6. **A queued restart no longer freezes.** When a hot reload replaces this plugin, the new instance takes the queued request over; when the reload replaces the plugin and a restart is still needed, the escalation is handed to the live instance instead of dying with the old one. "Unknown whether the host restarted" is no longer read as "it did": a fresh request is kept when there is no record.
+7. **Nothing tells anyone to name a gear any more.** Every "call it again with mode=restart" is gone from the answers; the five places now say "ask the user to restart the host", and only when the queue really could not be entered. The quoted line in a historical incident record was rewritten as a paraphrase with a note that it was removed on 2026-12-08.
 
 ## 1.2.0 — 2026-12-07
 

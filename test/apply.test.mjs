@@ -31,6 +31,9 @@
  */
 
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 
 import {
@@ -399,8 +402,8 @@ test('failed: a restart that cannot be queued is a failure, not a quiet success'
   assert.deepEqual(answer.pending, [{ url: 'file:///C:/dsh/host-core.js', reason: 'host-module' }], 'the leftover is still reported')
   assert.equal(queued.length, 1, 'the restart was asked for')
   assert.match(answer.reason, /重启没有排上队/, 'the reason says the restart did not get in')
-  assert.match(answer.nextStep, /continuum_apply/, 'the next step asks for a manual restart through continuum_apply')
-  assert.match(answer.nextStep, /mode=restart/, 'and it names the gear to use')
+  assert.match(answer.nextStep, /手动重启/, 'the next step asks the user to restart the host by hand')
+  assert.doesNotMatch(answer.nextStep, /mode=restart/, 'and it does not tell the model to pick a gear')
 })
 
 // ---------------------------------------------------------------------------
@@ -628,4 +631,250 @@ test('serviceOf never throws, not even for a context that refuses the property',
   })
 
   assert.equal(serviceOf(hostile, 'hmr'), undefined, 'a context that refuses the property answers "not there"')
+})
+
+// ---------------------------------------------------------------------------
+// ⑨ THE PRE-CHECK: THE FACTS ARE READ BEFORE THE RELOAD (2026-12-08)
+// ---------------------------------------------------------------------------
+//
+// THE INCIDENT THIS PINS. A change that needs BOTH a reload and a new
+// process was handled in the wrong order: the router reloaded first, and only
+// AFTER the reload (which had swapped this very plugin) did it notice that a
+// manifest had been written under the process. The upgrade to "queue a
+// restart" then ran on an instance that was already gone, wrote half of its
+// answer, threw, and the caller was told "the restart did not get in, call
+// it again with mode=restart".
+//
+// So the install facts are read FIRST: a manifest that was written under this
+// process means a NEW PROCESS, and the router queues the restart and never
+// runs a reload at all.
+
+/**
+ * A PROFILE ON DISK, with one plugin installed from a local directory.
+ *
+ * The install facts are read from the disk, so a test that wants the router
+ * to SEE them has to put them there: a profile whose `package.json` points at
+ * a source directory with `link:`, and the installed copy under
+ * `node_modules/`. The two hold THE SAME BYTES, so there is no drift - the
+ * only fact this fixture can produce is "the manifest was written under this
+ * process" (or not).
+ *
+ * @param {object} [options]
+ * @param {boolean} [options.manifestChanged] the installed manifest was written AFTER this process started
+ * @param {boolean} [options.staleEntry] the installed copy's ENTRY FILE holds other bytes than the source's
+ *        (the host runs the copy; the user edited the source)
+ * @returns {{ profileDir: string, sourceDir: string, installedDir: string, cleanup: () => void }}
+ */
+function fakeProfile({ manifestChanged = false, staleEntry = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-apply-profile-'))
+  const profileDir = path.join(root, 'profile')
+  const sourceDir = path.join(root, 'dsh-fake')
+  const installedDir = path.join(profileDir, 'node_modules', 'dsh-fake')
+  fs.mkdirSync(installedDir, { recursive: true })
+  fs.mkdirSync(path.join(sourceDir, 'lib'), { recursive: true })
+  fs.mkdirSync(path.join(installedDir, 'lib'), { recursive: true })
+  fs.writeFileSync(path.join(profileDir, 'package.json'), JSON.stringify({
+    name: 'fake-profile',
+    version: '1.0.0',
+    dependencies: { 'dsh-fake': 'link:../dsh-fake' },
+  }))
+  const manifest = JSON.stringify({ name: 'dsh-fake', version: '1.0.0', main: 'index.js' })
+  for (const dir of [sourceDir, installedDir]) {
+    fs.writeFileSync(path.join(dir, 'package.json'), manifest)
+    fs.writeFileSync(path.join(dir, 'index.js'), 'export default {}\n')
+    fs.writeFileSync(path.join(dir, 'lib', 'helper.js'), 'export const helper = 1\n')
+  }
+  // THE INSTALLED COPY IS STALE: it is the copy the host runs, and the user
+  // edited the source's entry file. Nothing else differs, so the drift the
+  // check has to see is EXACTLY the entry file.
+  if (staleEntry) {
+    fs.writeFileSync(path.join(installedDir, 'index.js'), 'export default { old: true }\n')
+  }
+  // THE TIMESTAMP OF THE INSTALLED MANIFEST is the whole fact: the loader
+  // read it when the process started and keeps it for the process' life.
+  const when = manifestChanged ? new Date(Date.now()) : new Date(Date.now() - 86400000)
+  fs.utimesSync(path.join(installedDir, 'package.json'), when, when)
+  return {
+    profileDir,
+    sourceDir,
+    installedDir,
+    cleanup() {
+      fs.rmSync(root, { recursive: true, force: true })
+    },
+  }
+}
+
+/**
+ * RUN SOMETHING WITH THAT PROFILE AS THE HOST'S PROFILE DIRECTORY.
+ *
+ * `DSH_PROFILE_DIR` is the door the router uses when the host does not hand
+ * out a profile directory of its own, and it is restored afterwards: the
+ * other tests in this file must not see this fixture.
+ *
+ * @param {{ profileDir: string, cleanup: () => void }} profile
+ * @param {() => Promise<unknown>} run
+ * @returns {Promise<unknown>}
+ */
+async function withProfile(profile, run) {
+  const previous = process.env.DSH_PROFILE_DIR
+  process.env.DSH_PROFILE_DIR = profile.profileDir
+  try {
+    return await run()
+  } finally {
+    if (previous === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = previous
+    profile.cleanup()
+  }
+}
+
+/**
+ * A fake `hmr` service that COUNTS the reloads.
+ *
+ * The count is the point of this file's new section: "the reload never ran"
+ * is a claim about the host, and only a counter can prove it.
+ *
+ * @returns {{ hmr: object, state: { reloads: number } }}
+ */
+function countingHmr() {
+  const state = { reloads: 0 }
+  const hmr = {
+    runExclusive(body) {
+      state.reloads += 1
+      return Promise.resolve().then(() => body())
+    },
+    reconcileProfile() {
+      return { pending: [], restartReason: null }
+    },
+  }
+  return { hmr, state }
+}
+
+test('restart-queued: a manifest written under this process needs a new process, and the reload never runs', async () => {
+  const profile = fakeProfile({ manifestChanged: true })
+  const { hmr, state } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-manifest', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router, queued } = makeRouter({ hmr, loader })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
+
+  assertAnswerShape('restart-queued (the manifest changed)', answer)
+  assert.equal(state.reloads, 0, 'the hot reload never ran: there was nothing to reload')
+  assert.equal(answer.action, 'restart-queued', 'one call, one answer: the restart is queued')
+  assert.equal(answer.did, 'restart-queued')
+  assert.deepEqual(answer.replaced, [], 'nothing was reloaded, so nothing was replaced')
+  assert.deepEqual(answer.pending, [])
+  assert.equal(queued.length, 1, 'the restart is queued exactly once')
+  assert.match(queued[0].reason, /restart/i, 'the restart carries the reason it was asked for')
+  assert.match(answer.reason, /package\.json/, 'the reason names the manifest that changed')
+  assert.match(answer.reason, /没有做热重载/, 'the reason says that no hot reload was done')
+})
+
+test('reloaded: an ordinary change still goes through the hot reload', async () => {
+  const profile = fakeProfile({ manifestChanged: false })
+  const { hmr, state } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-ordinary', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router, queued } = makeRouter({ hmr, loader })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['client-code'] }))
+
+  assert.equal(state.reloads, 1, 'the hot reload ran: nothing about this change needs a new process')
+  assert.equal(answer.action, 'reloaded')
+  assert.deepEqual(queued, [], 'an ordinary change queues no restart')
+})
+
+test('restart-queued: a restart queue that is already occupied is "already queued", not a failure', async () => {
+  const profile = fakeProfile({ manifestChanged: true })
+  const { hmr, state } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-refused', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router, queued } = makeRouter({
+    hmr,
+    loader,
+    // THE HOST SAYS WHY IT REFUSED: a restart is already pending, and this
+    // request joins it. That is the ONE refusal that may be answered as
+    // "already queued".
+    queueRestart: async () => ({ accepted: false, reason: 'already-queued' }),
+  })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
+
+  assertAnswerShape('restart-queued (the queue was occupied)', answer)
+  assert.equal(state.reloads, 0, 'the hot reload never ran')
+  assert.equal(answer.action, 'restart-queued', 'a busy queue is not a failure: a restart is pending')
+  assert.equal(answer.did, 'restart-queued')
+  assert.equal(queued.length, 1, 'the restart was asked for')
+  assert.match(answer.reason, /队列/, 'the reason says that the queue was already occupied')
+})
+
+// ---------------------------------------------------------------------------
+// ⑩ THE TWO FIXES THE REVIEW ASKED FOR (2026-12-08)
+// ---------------------------------------------------------------------------
+
+test('failed: a stale copy whose ENTRY FILE was edited must never be answered as "the change took effect"', async () => {
+  // THE HOST RUNS A COPY. The user edited the source's `index.js` - the file
+  // the plugin is LOADED THROUGH. The old drift check never compared the entry
+  // file, so it saw nothing: no touch, no drift, the change went through the
+  // hot reload, and the answer said "the change took effect" - while the host
+  // was still running the old copy. That is a lie, and it is worse than "a
+  // restart would fix it".
+  const profile = fakeProfile({ staleEntry: true })
+  const { hmr, state } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-entry', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router, queued } = makeRouter({ hmr, loader })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['host-code'] }))
+
+  assertAnswerShape('failed (the installed copy is stale)', answer)
+  assert.equal(answer.action, 'failed', 'the change cannot take effect: the host runs another copy')
+  assert.equal(answer.did, 'nothing', 'nothing was applied')
+  assert.equal(state.reloads, 0, 'the hot reload did not run: it would have loaded the stale copy')
+  assert.equal(queued.length, 0, 'a restart does not help either: it loads the same stale copy')
+  assert.match(answer.reason, /index\.js/, 'the reason names the file that differs')
+  assert.match(answer.reason, /重装/, 'the reason says that a reinstall is what is needed')
+  assert.doesNotMatch(answer.reason, /已经生效/, 'the answer never claims the change took effect')
+  assert.doesNotMatch(answer.nextStep, /已经生效/, 'the next step never claims it either')
+  assert.match(answer.nextStep, /先重装/, 'the next step says: reinstall it first')
+})
+
+test('failed: a refusal that does not say "already queued" is a failure, not a promise', async () => {
+  // "NOT ACCEPTED" IS NOT "ALREADY QUEUED". A refusal that does not say why
+  // it refused may mean cancelled, refused, or anything else - and then
+  // nothing may be promised about a pending restart.
+  const profile = fakeProfile({ manifestChanged: true })
+  const { hmr, state } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-cancelled', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router, queued } = makeRouter({
+    hmr,
+    loader,
+    queueRestart: async () => ({ accepted: false, reason: 'cancelled' }),
+  })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
+
+  assertAnswerShape('failed (the refusal was not "already queued")', answer)
+  assert.equal(answer.action, 'failed', 'a refusal we know nothing about is a failure')
+  assert.equal(answer.did, 'nothing')
+  assert.equal(state.reloads, 0, 'the hot reload never ran')
+  assert.equal(queued.length, 1, 'the restart was asked for')
+  assert.match(answer.reason, /cancelled/, 'the reason carries what the host said')
+  assert.doesNotMatch(answer.reason, /已经排着一次重启/, 'the answer does not claim a restart is pending')
+  assert.match(answer.nextStep, /请让用户手动重启宿主/, 'the next step asks for a manual restart')
+  assert.doesNotMatch(answer.nextStep, /mode=restart/, 'and it names no gear')
+})
+
+test('failed: a bare refusal (no reason at all) is a failure too', async () => {
+  const profile = fakeProfile({ manifestChanged: true })
+  const { hmr, state } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-silent', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router } = makeRouter({
+    hmr,
+    loader,
+    queueRestart: async () => ({ accepted: false }),
+  })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
+
+  assert.equal(answer.action, 'failed', 'a silent refusal is not an "already queued"')
+  assert.equal(state.reloads, 0)
+  assert.doesNotMatch(answer.reason, /已经排着一次重启/, 'no restart is claimed')
+  assert.match(answer.nextStep, /请让用户手动重启宿主/, 'the next step asks for a manual restart')
 })

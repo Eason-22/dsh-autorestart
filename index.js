@@ -8759,6 +8759,40 @@ const titleOfSummary = (item) => {
   }
 
   /**
+   * RE-ARM THE POLLER WHEN THE PLUGIN ITSELF IS RELOADED (2026-12-08).
+   *
+   * THE INCIDENT THIS FIXES: a restart was queued at 12:01, the plugin made one
+   * attempt at 12:08 (snapshot taken, then postponed because a conversation
+   * became active), and the host hot-reloaded this plugin a few minutes later.
+   * The NEW instance never started the poller, so the queued request sat for
+   * thirteen minutes with `attempts` frozen at 1 and NOTHING evaluating the
+   * idle gate: the interface showed a queued restart, the process had no timer
+   * left to carry it out.
+   *
+   * WHY THE BOOT PATH DID NOT CATCH IT: `settlePendingRestartOnBoot` runs from
+   * the boot recovery pass, which only happens for a NEW PROCESS. A reload is a
+   * new PLUGIN INSTANCE in the same process, and its `tick` never started.
+   *
+   * The request is taken from the RECORD when the in-memory intent is gone for
+   * the same reason the poller uses the record: the two come apart, and the
+   * record is the truth (see `queuedRestartRecord`).
+   *
+   * @returns {{ armed: boolean, why: string }}
+   */
+  const rearmPendingRestart = () => {
+    if (disposed) return { armed: false, why: 'disposed' }
+    if (state.restart) {
+      startPolling()
+      return { armed: true, why: 'request-pending' }
+    }
+    const queued = queuedRestartRecord()
+    if (queued === null) return { armed: false, why: 'no-request' }
+    adoptQueuedRestart(queued)
+    startPolling()
+    return { armed: true, why: 'adopted-from-record' }
+  }
+
+  /**
    * THE DISARM LIST IS NOT ONLY THE RUNNING SESSIONS (bug, 2026-12-03).
    *
    * A goal-driven session is IDLE between two rounds — and that is exactly
@@ -9907,6 +9941,7 @@ const titleOfSummary = (item) => {
      */
     effectiveSettleMs,
     executeRestart,
+    rearmPendingRestart,
     flushSessions,
     releaseRequesters,
     markDisposed: () => {
@@ -16955,6 +16990,20 @@ export function apply(ctx, rawConfig, options = {}) {
   // asking the host directly) is held back here.
   registerAskRequestGate(ctx, runtime, config, sleep)
   registerHealthRoute(ctx, runtime, config, sleep)
+
+  // A QUEUED RESTART MUST SURVIVE A PLUGIN RELOAD (2026-12-08). The poller of
+  // the previous instance dies with it; this instance has to take the queue
+  // over, or the request waits for ever with nothing evaluating the idle gate.
+  // The boot recovery only covers a NEW PROCESS, and a reload is a new plugin
+  // instance in the same process - see `rearmPendingRestart`.
+  try {
+    const rearm = runtime.rearmPendingRestart()
+    if (rearm.armed) {
+      log.info('the restart polling was re-armed by the plugin instance that just loaded:', rearm.why)
+    }
+  } catch (error) {
+    log.warn('could not re-arm the restart polling at activation:', String(error))
+  }
 
   // THE REPORTED KIND OF PLUGIN FAILURE — LOOK ONLY (user decision, 2026-11-01).
   //

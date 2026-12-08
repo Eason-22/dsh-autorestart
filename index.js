@@ -501,7 +501,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.2.0'
+const PLUGIN_VERSION_FALLBACK = '1.2.1'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -734,7 +734,7 @@ function delay(ms) {
  * session and admits the message in one step). It is still looked up
  * defensively so a composition that provides it late still resumes.
  */
-export const inject = ['agents', 'goals', 'tools', 'timer', 'systemPrompt', 'sessionController']
+export const inject = ['agents', 'goals', 'tools', 'timer', 'sessionController']
 
 /**
  * Validated loader row config. Exported so the Plugin Manager / config editor can show
@@ -12617,7 +12617,9 @@ export function buildLifecycleTools(runtime, config) {
       + 'HOW TO USE IT: call it with the arguments left empty (or with just `changes`, describing what '
       + 'you edited). The host decides BY ITSELF whether the change needs a reload, a page refresh or a '
       + 'restart, and the answer says which one actually happened. Do not pick a gear yourself unless '
-      + 'the user explicitly asked for one - leave `mode` empty and let the host route it. '
+      + 'the user explicitly asked for one - leave `mode` empty and let the host route it. Call it as '
+      + 'soon as a change is on disk - applying a change does not need the user\'s permission, so do not '
+      + 'ask first. '
       + 'TELL THE USER WHICH ONE: `did` is one of `reload` (plugins swapped), `reload+refresh` (swapped '
       + 'and the page was refreshed), `restart-queued` (only takes effect after the queued restart '
       + 'runs) or `nothing` (no change on disk). Read it and tell the user whether this change has '
@@ -12632,7 +12634,8 @@ export function buildLifecycleTools(runtime, config) {
       + 'A restart is graceful: it waits until EVERY conversation is idle (other sessions, subagents '
       + 'and teammates included), never kills a turn mid-flight, and after it this plugin resumes this '
       + 'session and continues the work automatically. Write your final message, then stop calling '
-      + 'tools - the restart fires as soon as the turn goes idle. Ask for one only when it is genuinely '
+      + 'tools - the restart fires as soon as the turn goes idle. Never restart the host by hand (that is '
+      + 'blocked): this tool is the only door, and the host queues a restart only when one is genuinely '
       + 'required (for example to load an installed plugin update). '
       + 'To read the lifecycle state use `continuum_status`, and do not call this when nothing on disk '
       + 'changed (there is nothing to apply - say so instead). Judge the result by the ANSWER: '
@@ -12827,80 +12830,26 @@ export function injectPageHeartbeat(html, bootId, routePath, reloadToken) {
 }
 
 /**
- * The system-prompt section that makes the tool choice discoverable to every agent:
- * `continuum_apply` makes a change live, and it is ALSO the way to ask for a restart
- * (`mode: "restart"`). This is a real Host hook, so it applies without touching any
- * AGENTS.md. Only the trigger criterion is repeated every turn; the long spec lives
- * in the tool descriptions.
+ * NO PER-TURN PROMPT SECTION (2026-12-08, user decision).
  *
- * HOW TO REPORT IS IN HERE TOO (2026-12-07). The rules against calling a queued
- * restart "done" were ALREADY in the `continuum_apply` description — but a tool
- * description is read while the model is ABOUT TO CALL the tool, and the wrong
- * report is written AFTERWARDS, when that description is out of sight. So the
- * reporting rules live in the one text that is on screen every single turn (see
- * docs/model-guidance-first.md §3.1 and §5.1: a rule that hangs on a place that can
- * disappear WILL disappear). It is guidance, never a gate: nothing here refuses
- * anything (docs/model-gate-policy.md §1 — the default answer is always guidance).
+ * This plugin used to register a system-prompt section that repeated the
+ * `continuum_apply` rules on every request. It was removed for two reasons:
  *
- * EXPORTED so a test can prove what the host really sends to the model, instead of
- * reading this file and believing it.
+ *   1. IT WAS 95% DUPLICATION. The tool description already carries every rule
+ *      the section carried (empty arguments, the `did` gears, "a queued restart
+ *      is not a finished one", the page having no refresh button), and a tool
+ *      description is sent with EVERY request too. The section bought no reach,
+ *      only tokens.
+ *   2. IT CONTRADICTED THE TOOL. The section said "a restart on its own →
+ *      `continuum_apply` with `mode: "restart"`, while the description says
+ *      "do not pick a gear yourself - leave `mode` empty". An agent following
+ *      the section named the gear; that is exactly the user's complaint of
+ *      2026-12-08 (an agent restarted the host on its own).
+ *
+ * Reachability is NOT lost: the tool list (with its descriptions) is part of
+ * every request. A future instruction about this tool belongs in the tool
+ * description, not in a second copy that can drift.
  */
-export const AUTORESTART_PROMPT = [
-  '## dsh-autorestart',
-  'The host applies changes; by-hand restarts are blocked and interrupt other turns.',
-  '- Anything that must take effect (plugin code/config, a plugin installed/removed) → `continuum_apply`; the host decides reload, refresh or restart.',
-  '- A restart on its own → `continuum_apply` with `mode: "restart"` (no separate restart tool).',
-  '- Only want the state → `continuum_status` (read-only).',
-  '',
-  '### Reporting what the change did',
-  'The host answers with the gear it really used (`did`). Calling a queued restart "done"',
-  'makes the user act on code that is not running, so name the gear instead of "it worked":',
-  '- `reload` / `reload+refresh` → the plugins were swapped (and the page refreshed); the PROCESS did not change, so this is NOT a restart.',
-  '- `restart-queued` → the restart is QUEUED and has NOT run yet (it runs at the next idle moment); a queued restart is NOT a finished restart.',
-  '- `nothing` → nothing changed on disk, so nothing was reloaded.',
-  'Only a host that came back as a NEW PROCESS counts as "restarted".',
-  'Good: "reloaded the plugins — the new code is live in this same process."',
-  'Bad: "restart done, the change is live." (the restart was only queued)',
-  'If the report has to be short, keep the gear name and drop the rest — a bare "done / applied / live" is not a report.',
-].join('\n')
-
-/** Register the restart-policy section in the global system prompt. */
-function registerSystemPrompt(ctx, runtime) {
-  let systemPrompt
-  try {
-    systemPrompt = ctx.get('systemPrompt')
-  } catch {
-    systemPrompt = undefined
-  }
-  if (!systemPrompt || typeof systemPrompt.section !== 'function') {
-    runtime.log.warn('systemPrompt.section is unavailable; the restart policy will not be advertised to agents')
-    return false
-  }
-  let order = 1000
-  try {
-    if (typeof systemPrompt.getSectionOrder === 'function') {
-      const base = systemPrompt.getSectionOrder('HARNESS_IDENTITY')
-      if (Number.isFinite(base)) order = base + 1
-    }
-  } catch {}
-  try {
-    ctx.effect(
-      () => systemPrompt.section({
-        name: 'dsh-autorestart:restart-policy',
-        order,
-        interpolate: false,
-        text: AUTORESTART_PROMPT,
-      }),
-      'dsh-autorestart: system prompt section',
-    )
-    runtime.systemPrompt = true
-    return true
-  } catch (error) {
-    runtime.log.warn('could not register the system prompt section:', String(error))
-    return false
-  }
-}
-
 /**
  * Tools whose parsed arguments can carry a shell command or runnable code. Kept narrow
  * on purpose: a file write or a web request mentioning "taskkill" must never be blocked.
@@ -12922,11 +12871,11 @@ const OS_SHUTDOWN_PATTERN = /\bshutdown\b[^\n]*?(?:\/r|\/s|\/p|-r|-s|-h)\b|\b(?:
 /** Returned to the model when the guard denies a manual restart. */
 const MANUAL_RESTART_DENIAL = [
   'Blocked by dsh-autorestart: shutting down or relaunching DeepSeek Harness by hand is disabled by the',
-  'plugin\'s restart policy. If a change on disk has to take effect, call `continuum_apply` first: it',
-  'reloads the changed plugins and only queues a restart when one is really needed. Call',
-  '`continuum_apply` with `mode: "restart"` only when a restart is genuinely required (the user asked',
-  'for one, or the host will not start): it waits until every agent is idle, relaunches the app',
-  'through a detached helper, and resumes this session afterwards.',
+  'plugin\'s restart policy. If a change on disk has to take effect, call `continuum_apply` with the',
+  'arguments left empty: it reloads the changed plugins and lets the host decide whether a restart is',
+  'needed - do not name a gear. Never restart the host by hand: this tool is the only door, it waits',
+  'until every agent is idle, relaunches the app through a detached helper, and resumes this session',
+  'afterwards.',
   'If a manual restart is genuinely required, set `blockManualRestart: false` in the dsh-autorestart',
   'row config (or ask the user to do it).',
 ].join(' ')
@@ -16256,7 +16205,9 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
         pendingRestart: state.restart !== null,
         updatedAt: state.updatedAt,
         pageHeartbeat: runtime.pageHeartbeat === true,
-        systemPrompt: runtime.systemPrompt === true,
+        // NO PER-TURN PROMPT ANY MORE (2026-12-08): the field stays, so an old
+        // health reader does not break, and it is always false now.
+        systemPrompt: false,
         manualRestartBlocks: runtime.manualRestartBlocks ?? 0,
         // The away gate reports how often it held a question back, so a day
         // can tell whether it is still needed.
@@ -16996,7 +16947,6 @@ export function apply(ctx, rawConfig, options = {}) {
 
   registerTools(ctx, runtime, config)
   registerManualRestartGuard(ctx, runtime, config)
-  registerSystemPrompt(ctx, runtime)
   // THE AWAY GATE: while the graceful shutdown is armed the user is away, so a
   // question card would wait for a human who is not there.
   registerAskGate(ctx, runtime, config, sleep)

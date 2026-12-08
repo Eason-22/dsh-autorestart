@@ -1,33 +1,27 @@
 /**
- * THE REPORTING RULES MUST BE IN THE PROMPT THAT IS ON SCREEN EVERY TURN.
+ * NO PER-TURN PROMPT, AND THE RULES LIVE WHERE THE TOOL IS.
  *
- * THE DEFECT THIS FIXES (2026-12-07): the sentences against calling a queued
- * restart "done" were ALREADY in the `continuum_apply` tool description. That is
- * the wrong place for them: a tool description is read while the model is about
- * to CALL the tool, and the false report is written AFTERWARDS, in the message
- * that goes back to the user — the moment the description is out of sight. So
- * the model invented "restart done, the change is live" from a rule it had
- * never been near when it wrote the sentence.
+ * WHAT CHANGED (2026-12-08, user decision): this plugin used to register a
+ * system-prompt section that repeated the `continuum_apply` rules on every
+ * request. It was removed:
  *
- * WHERE THE RULE BELONGS: the section this plugin registers with the host's
- * `systemPrompt` service. The host re-sends that section with EVERY request,
- * so the rules are in front of the model at the moment it writes the report.
- * (docs/model-guidance-first.md §3.1 and §5.1: a rule that hangs on a place
- * that can disappear WILL disappear.)
+ *   1. it was duplication — the tool description already carries every rule
+ *      (empty arguments, the `did` gears, "a queued restart is not a finished
+ *      one", the page having no refresh button), and the description is sent
+ *      with every request as well;
+ *   2. it contradicted the tool — the section said "a restart on its own →
+ *      `continuum_apply` with `mode: "restart"`" while the description says
+ *      "do not pick a gear yourself". An agent followed the section and
+ *      restarted the host on its own, which is exactly the user's complaint.
  *
- * WHAT THIS FILE PROVES: the text the host really registers — captured
- * through the real registration path, not read out of the source file —
- * says the four things a report about "did it take effect?" has to say:
+ * WHAT THIS FILE PROVES, through the real registration path (not by reading
+ * the source and believing it):
  *
- *   1. name the gear the host reported (`reload` / `reload+refresh` /
- *      `restart-queued` / `nothing`) instead of a bare "it worked";
- *   2. a QUEUED restart is not a finished restart;
- *   3. a reload is not a restart (the process did not change);
- *   4. only a host that came back as a NEW PROCESS counts as "restarted".
- *
- * The assertions ask for the MEANING of each rule (a line that says X must
- * also say Y), not for one exact sentence — a rewording that keeps the rule
- * must stay green, and a rule that is deleted must go red.
+ *   1. no system-prompt section is registered any more, so the per-turn copy
+ *      cannot drift back in unnoticed;
+ *   2. the `continuum_apply` description carries every rule the prompt used to
+ *      carry — and never tells the model to name a gear;
+ *   3. the by-hand restart denial points at the tool without naming a gear.
  */
 
 // The temp-directory guard must be in place BEFORE anything creates a sandbox.
@@ -39,30 +33,32 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { apply, AUTORESTART_PROMPT } from '../index.js'
+import { apply } from '../index.js'
 
 // THE MARKET OF THIS MACHINE MUST NOT REACH THIS TEST: the gate reads the
 // plugin market's queue log, and that log lives on the machine the suite runs
 // on. See test/_market-isolation.mjs.
 isolateMarketState()
 
-/** The name of the section this plugin registers with the host. */
+/** The section the plugin used to register with the host. */
 const SECTION_NAME = 'dsh-autorestart:restart-policy'
 
 /** Create a temporary state file for the plugin. */
 function tempStateFile() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-autorestart-report-discipline-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-autorestart-tool-text-'))
   return path.join(dir, 'state.json')
 }
 
 /**
- * A fake Cordis context that CAPTURES the system-prompt sections the plugin
- * registers — this is the text the host sends to the model with every request.
+ * A fake Cordis context that captures BOTH the system-prompt sections and the
+ * tool definitions the plugin registers.
  */
 function createContext() {
   const routes = []
   const warnings = []
   const sections = []
+  const tools = []
+  const guards = []
   const webServer = {
     register: (route) => {
       routes.push(route)
@@ -89,7 +85,16 @@ function createContext() {
     fiber: { state: 2 },
     agents: { list: () => [], roots: () => [], get: () => undefined },
     goals: { get: () => undefined, resume: () => undefined },
-    tools: { register: () => () => {}, guard: () => () => {} },
+    tools: {
+      register: (definition) => {
+        tools.push(definition)
+        return () => {}
+      },
+      guard: (callback) => {
+        guards.push(callback)
+        return () => {}
+      },
+    },
     on: () => () => {},
     effect: (fn) => {
       fn()
@@ -103,96 +108,85 @@ function createContext() {
       return undefined
     },
   }
-  return { ctx, routes, warnings, sections }
+  return { ctx, tools, guards, sections, warnings }
 }
 
-/**
- * The prompt the host injects on EVERY request, captured through the real
- * registration path.
- *
- * @returns {string}
- */
-function capturedPromptText() {
-  const { ctx, sections } = createContext()
-  apply(ctx, { stateFile: tempStateFile(), recoveryDelayMs: 0, enabled: true })
-  const section = sections.find((entry) => entry && entry.name === SECTION_NAME)
-  assert.ok(section, `the plugin must register the system-prompt section ${SECTION_NAME}`)
-  assert.equal(typeof section.text, 'string', 'the registered section must carry text')
-  return section.text
+/** Load the plugin and hand back what it registered. */
+function boot() {
+  const fake = createContext()
+  apply(fake.ctx, { stateFile: tempStateFile(), recoveryDelayMs: 0, enabled: true })
+  return fake
 }
 
-/**
- * The first line of the prompt that talks about something.
- *
- * @param {string} text
- * @param {string} needle
- * @returns {string} the line, or '' when no line mentions it
- */
-function lineWith(text, needle) {
-  return text.split('\n').find((line) => line.includes(needle)) || ''
+/** The `continuum_apply` definition the host would really register. */
+function applyTool(fake) {
+  const found = fake.tools.find((entry) => entry && entry.name === 'continuum_apply')
+  assert.ok(found, 'the plugin must register the continuum_apply tool')
+  assert.equal(typeof found.description, 'string', 'the tool must carry a description')
+  return found
 }
 
-test('the prompt the host injects every turn tells the model how to report a change', () => {
-  const text = capturedPromptText()
-
-  // The registered text IS the exported prompt: the export cannot drift away
-  // from what the host really sends.
-  assert.equal(text, AUTORESTART_PROMPT)
-
-  // The rules that were already there must still be there.
-  assert.match(text, /continuum_apply/, 'the trigger criteria must survive the new block')
-  assert.match(text, /continuum_status/, 'the trigger criteria must survive the new block')
-
-  // (1) NAME THE GEAR. All four gears the host can report must be in the text,
-  //     so the model can pick one instead of saying "it worked".
-  for (const gear of ['`reload`', '`reload+refresh`', '`restart-queued`', '`nothing`']) {
-    assert.ok(text.includes(gear), `the prompt must name the gear ${gear} the host reports`)
-  }
-
-  // (2) A QUEUED RESTART IS NOT A FINISHED RESTART. The line about
-  //     `restart-queued` must say it is queued AND that it has not run.
-  const queued = lineWith(text, '`restart-queued`')
-  assert.ok(queued, 'the prompt must say what a queued restart is')
-  assert.match(queued, /queue/i, 'a queued restart must be called queued')
-  assert.match(
-    queued,
-    /(has not|hasn't|not)\s+(run|yet|finished|done)/i,
-    'a queued restart must be told apart from a finished one',
+test('the plugin registers no per-turn system-prompt section any more', () => {
+  const fake = boot()
+  const registered = fake.sections.filter((entry) => entry && entry.name === SECTION_NAME)
+  assert.equal(
+    registered.length,
+    0,
+    'a per-turn prompt section must not come back: the tool description is the only place these rules live',
   )
-
-  // (3) A RELOAD IS NOT A RESTART. The line about `reload` must say the process
-  //     did not change and must not be reported as a restart.
-  const reload = lineWith(text, '`reload`')
-  assert.ok(reload, 'the prompt must say what a reload is')
-  assert.match(reload, /process/i, 'a reload must say what happened to the process')
-  assert.match(reload, /not a restart/i, 'a reload must not be reported as a restart')
-
-  // (4) ONLY A NEW PROCESS COUNTS AS A RESTART.
-  assert.match(
-    text,
-    /new process/i,
-    'the prompt must say that only a host that came back as a new process is a restart',
-  )
-
-  // THE FLOOR IS WRITTEN DOWN: one good report and one bad report, so the
-  // model knows what "wrong" looks like (not only what "right" looks like).
-  assert.match(text, /Good:/i, 'the prompt must show one report that is right')
-  const bad = lineWith(text, 'Bad:')
-  assert.ok(bad, 'the prompt must show one report that is wrong')
-  assert.match(bad, /restart/i, 'the wrong example must be about claiming a restart')
-  assert.match(bad, /done|live/i, 'the wrong example must be the bare "done / live" claim')
-
-  // THE PRIORITY, WHEN THE REPORT HAS TO BE SHORT: keep the gear, drop the rest.
-  assert.match(text, /keep the gear/i, 'the prompt must say which half of the report survives a short answer')
 })
 
-test('the reporting rules are guidance, not a gate', () => {
-  const text = capturedPromptText()
-  // A gate refuses the model's action; guidance only says how to speak. The
-  // prompt must not promise the host will block or refuse a report.
+test('the continuum_apply description carries every rule the prompt used to carry', () => {
+  const text = applyTool(boot()).description
+
+  // (1) THE READ-ONLY SIBLING, and the host's own answer being the authority.
+  assert.match(text, /continuum_status/, 'the description must mention the read-only way to see the state')
+
+  // (2) NAME THE GEAR. All four gears the host can report must be in the text,
+  //     so the model can pick one instead of saying "it worked".
+  for (const gear of ['`reload`', '`reload+refresh`', '`restart-queued`', '`nothing`']) {
+    assert.ok(text.includes(gear), `the description must name the gear ${gear} the host reports`)
+  }
+
+  // (3) A QUEUED RESTART IS NOT A FINISHED RESTART.
+  assert.match(text, /Never report a queued restart as done/i, 'a queued restart must not be called done')
+
+  // (4) THE MODEL MUST NOT PICK A GEAR.
+  assert.match(text, /leave `mode` empty/i, 'the description must say to leave the mode empty')
+
+  // (5) THE PERMISSION NOTE (this replaced a memory entry on 2026-12-08): the
+  //     tool is called directly, without asking the user first.
+  assert.match(
+    text,
+    /does not need the user's permission/i,
+    'the description must say that applying a change does not need the user\'s permission',
+  )
+
+  // (6) THE WRONG INSTRUCTION MUST NEVER COME BACK. The user's complaint was an
+  //     agent that set the gear by itself; a description that names it as the
+  //     way to restart would bring the same failure back.
   assert.doesNotMatch(
     text,
-    /will refuse|is refused|request denied|we will block|you are not allowed/i,
-    'the reporting rules must not be written as a refusal rule (that is the gate\'s job)',
+    /mode: "restart"/,
+    'the description must not tell the model to set the restart gear',
   )
+})
+
+test('the by-hand restart denial points at the tool without naming a gear', () => {
+  const fake = boot()
+  assert.ok(fake.guards.length > 0, 'the manual-restart guard must still be registered')
+
+  const command = 'taskkill /IM "DeepSeek Harness.exe" /F'
+  let answer = ''
+  for (const guard of fake.guards) {
+    const reply = guard({ name: 'ops_bash', arguments: { command } })
+    if (typeof reply === 'string' && reply !== '') {
+      answer = reply
+      break
+    }
+  }
+
+  assert.ok(answer, 'a by-hand restart must be refused')
+  assert.match(answer, /continuum_apply/, 'the refusal must name the tool that is the only door')
+  assert.doesNotMatch(answer, /mode: "restart"/, 'the refusal must not tell the model to name a gear')
 })

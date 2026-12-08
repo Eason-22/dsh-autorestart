@@ -1,5 +1,36 @@
 中文 / English
 
+## 1.2.1 — 2026-12-08
+
+### 一、删掉「每回合注入」的那段系统提示
+
+这段提示 95% 的内容跟工具说明重复（工具说明本来就是每轮都发给模型的），剩下那句不是重复的，恰恰是错的：「单独要重启 → 调 `continuum_apply` 并写 `mode: "restart"`」。而同一个插件的工具说明写的是「别自己选档位，`mode` 留空」。
+
+两句话打架，模型每回合看到的是错的那句 —— 这就是 2026-12-08「代理自己决定重启、自己填了 restart」的来源。
+
+现在这段提示整段删除，**工具说明是唯一出处**，不会再出现两份话互相矛盾。
+
+### 二、工具说明补一句：调用它不用先征求意见
+
+「让改动生效」不是不可逆动作，不需要先问用户能不能调。这句话原先写在记忆里，现在挪进工具说明（记忆里那条已删除）。
+
+### 三、拦住手工重启时的话术改了
+
+代理试图用命令杀掉/重启 DSH 会被拦下；以前回给它的话是「要重启就调工具并指定 restart」，现在改成「调工具、参数留空，由宿主判断要不要重启」。
+
+### 四、说明文档同步
+
+中/英文 README 里「要重启就用 `mode: "restart"`」的写法全部改掉。
+
+---
+
+This release removes the per-turn system-prompt section and leaves the tool description as the only place these rules live.
+
+1. **The per-turn prompt is gone.** 95% of it duplicated the `continuum_apply` tool description, which is sent with every request anyway. The one line that was not a duplicate was wrong — "a restart on its own → `continuum_apply` with `mode: "restart"`" — while the description says "do not pick a gear yourself, leave `mode` empty". An agent followed the wrong copy and restarted the host on its own (2026-12-08).
+2. **The description now says that applying a change needs no permission.** That sentence used to live in a memory entry, which was removed.
+3. **The manual-restart refusal no longer tells the model to name a gear.** It points at the tool with empty arguments and lets the host decide.
+4. **Both READMEs updated**: no more "restart with `mode: "restart"`".
+
 ## 1.2.0 — 2026-12-07
 
 这一版给「让 DSH 本体配置或插件的改动生效」这件事装了一个总入口：装插件、卸插件、改插件、改配置都算：模型只要说一句「让改动生效」，插件自己判断该重载、该刷新页面，还是该排队重启。

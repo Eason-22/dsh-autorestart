@@ -289,6 +289,18 @@ before. Nothing here is guessed from a port, an environment variable or a file n
 | **How the window is watched** | one Windows PowerShell helper — Windows PowerShell 5.1 ships with Windows, so nothing is installed and nothing is compiled. It finds the window of the shell that started the Host (by its process id), applies the remembered geometry before the window is shown, and writes the geometry back whenever it changes |
 | **When the helper leaves** | it watches the window of the host that started it, so it leaves when that host is gone (it is given the host's process id and asks on every round) — that is a normal end, exit code 0. When the window was missing 120 times in a row (the window is created a moment after the host starts, so a missing window is normal for a while) it gives up, and giving up exits with code 3, which the plugin reports as a warning carrying that code |
 
+**It puts the window back as early as the module loads.** The Host imports this plugin's module at the start
+of a boot — about 45 s before `apply` runs, because `apply` waits for services other plugins provide. So the
+module restores the window once itself: a single-shot helper applies the remembered rectangle and the
+maximized state, writes `window-state-restored.json` into the state directory, and exits. The long-lived
+helper started later from `apply` sees that marker and only watches and saves; it does not apply the geometry
+a second time (which would undo whatever you changed while the plugin was still loading). Two consequences
+worth knowing: the one-shot restore runs **even when the plugin is disabled** in the config (the long-lived
+helper still only starts from `apply`); and with a custom `stateFile` the one-shot restore still reads the
+**default** state directory (it cannot know the config before `apply`), so the first seconds show the default
+directory's geometry and the configured one follows when `apply` runs. Measured on a real Chromium window
+with this helper: the window appears → rectangle applied in 770 ms → maximized in 1041 ms.
+
 **The geometry of the old `dsh-window-state` plugin is taken over once.** That plugin kept the window in
 the harness home (`~/.dsh/desktop-window-state.json`). On the first start of this plugin — when it has no
 file of its own yet and the old one is there — the old file is read, written into the plugin's state

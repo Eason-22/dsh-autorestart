@@ -9,6 +9,7 @@ import {
   DEFAULT_INTERVAL_MS,
   DEFAULT_MISS_LIMIT,
   DEFAULT_TITLE_HINT,
+  EARLY_WINDOW_STATE,
   HELPER_GAVE_UP_EXIT_CODE,
   HELPER_SCRIPT,
   LEGACY_MIGRATED_SUFFIX,
@@ -17,6 +18,7 @@ import {
   MIN_WIDTH,
   WINDOW_HELPER_FILE,
   WINDOW_STATE_FILE,
+  bootstrapEarlyWindowState,
   decideWindowSearch,
   describeHelperExit,
   detectWindowStateSupport,
@@ -30,6 +32,7 @@ import {
   readWindowState,
   resolveHarnessHome,
   resolvePowerShell,
+  restoreMarkerPath,
   startWindowState,
   windowHelperPath,
   windowStatePath,
@@ -967,4 +970,265 @@ test('a remembered state is normalized, whatever the file holds', () => {
   assert.ok(state, 'the rectangle was good enough')
   assert.equal(state.maximized, false, 'only a real boolean counts')
   assert.equal(state.dpi, 96, 'an impossible dpi falls back to 96')
+})
+
+test('the early restore starts a one-shot helper in the default directory', () => {
+  // THE EARLY RESTORE runs from the module import, ~45 s before `apply`. It
+  // must start exactly one helper, in one-shot mode, and never write back.
+  const state = tempStateDir()
+  const home = tempHarnessHome()
+  try {
+    fs.writeFileSync(path.join(state.dir, WINDOW_STATE_FILE), JSON.stringify({
+      rect: { x: 120, y: 140, width: 880, height: 660 },
+      maximized: false,
+      dpi: 96,
+      savedAt: '2026-12-09T03:00:00.000Z',
+    }), 'utf8')
+    const child = fakeChild()
+    const spawnFn = fakeSpawn(child)
+    const answer = bootstrapEarlyWindowState({
+      stateDir: state.dir,
+      harnessHome: home.dir,
+      platform: 'win32',
+      hasIpcChannel: true,
+      underTest: false,
+      hostPid: process.pid,
+      parentPid: 0,
+      spawn: spawnFn,
+    })
+
+    assert.equal(answer.started, true)
+    assert.equal(answer.reason, 'early-restore')
+    assert.equal(spawnFn.calls.length, 1, 'exactly one helper is started')
+    const call = spawnFn.calls[0]
+    assert.ok(call.args.includes('-RestoreOnly'), 'it is a one-shot restore')
+    assert.ok(!call.args.includes('-SkipRestore'), 'it does not skip its own restore')
+    assert.equal(answer.helperFile, path.join(state.dir, WINDOW_HELPER_FILE), 'the helper in the state directory')
+
+    const markerFlag = call.args.indexOf('-RestoreMarker')
+    assert.ok(markerFlag > 0, 'it can leave the marker that tells `apply` not to replay')
+    assert.equal(call.args[markerFlag + 1], restoreMarkerPath(state.dir), 'the marker in the state directory')
+    const stateFlag = call.args.indexOf('-StateFile')
+    assert.equal(call.args[stateFlag + 1], path.join(state.dir, WINDOW_STATE_FILE))
+    const missFlag = call.args.indexOf('-MissLimit')
+    assert.equal(call.args[missFlag + 1], '30', 'the early restore waits a bounded time')
+    assert.ok(call.args.includes('-HostPid'), 'the host is named')
+    assert.deepEqual(call.options.stdio, ['ignore', 'ignore', 'ignore'], 'nothing holds the host open')
+
+    // The one-shot helper never writes: the state file is exactly as seeded.
+    const onDisk = JSON.parse(fs.readFileSync(path.join(state.dir, WINDOW_STATE_FILE), 'utf8'))
+    assert.deepEqual(onDisk.rect, { x: 120, y: 140, width: 880, height: 660 })
+    assert.equal(onDisk.savedAt, '2026-12-09T03:00:00.000Z')
+  } finally {
+    state.cleanup()
+    home.cleanup()
+  }
+})
+
+test('the early restore is a no-op where it must be', () => {
+  const state = tempStateDir()
+  const home = tempHarnessHome()
+  try {
+    const spawnFn = fakeSpawn(fakeChild())
+    const common = {
+      stateDir: state.dir,
+      harnessHome: home.dir,
+      spawn: spawnFn,
+    }
+
+    const notWindows = bootstrapEarlyWindowState({
+      ...common,
+      underTest: false,
+      platform: 'linux',
+      hasIpcChannel: true,
+    })
+    assert.equal(notWindows.started, false)
+    assert.equal(notWindows.reason, 'not-windows')
+
+    const notDesktop = bootstrapEarlyWindowState({
+      ...common,
+      underTest: false,
+      platform: 'win32',
+      hasIpcChannel: false,
+    })
+    assert.equal(notDesktop.reason, 'not-desktop-client')
+
+    const testRun = bootstrapEarlyWindowState({ ...common, platform: 'win32', hasIpcChannel: true })
+    assert.equal(testRun.reason, 'under-test', 'a test run never starts a helper')
+
+    const forcedTest = bootstrapEarlyWindowState({
+      ...common,
+      platform: 'win32',
+      hasIpcChannel: true,
+      underTest: true,
+    })
+    assert.equal(forcedTest.reason, 'under-test')
+
+    const nothing = bootstrapEarlyWindowState({
+      ...common,
+      platform: 'win32',
+      hasIpcChannel: true,
+      underTest: false,
+    })
+    assert.equal(nothing.reason, 'nothing-remembered', 'nothing remembered, nothing started')
+
+    const noHome = bootstrapEarlyWindowState({
+      stateDir: '',
+      env: {},
+      homedir() {
+        throw new Error('no home')
+      },
+      platform: 'win32',
+      hasIpcChannel: true,
+      underTest: false,
+      spawn: spawnFn,
+    })
+    assert.equal(noHome.reason, 'early-restore-failed', 'a home that cannot be resolved is reported, not thrown')
+
+    assert.equal(spawnFn.calls.length, 0, 'nothing was started')
+    assert.equal(fs.existsSync(path.join(state.dir, WINDOW_HELPER_FILE)), false, 'no helper file either')
+  } finally {
+    state.cleanup()
+    home.cleanup()
+  }
+})
+
+test('the early restore is not started for a host that is gone', () => {
+  const state = tempStateDir()
+  const home = tempHarnessHome()
+  try {
+    fs.writeFileSync(path.join(state.dir, WINDOW_STATE_FILE), JSON.stringify({
+      rect: { x: 10, y: 20, width: 900, height: 700 },
+      maximized: false,
+    }), 'utf8')
+    const spawnFn = fakeSpawn(fakeChild())
+    const answer = bootstrapEarlyWindowState({
+      stateDir: state.dir,
+      harnessHome: home.dir,
+      platform: 'win32',
+      hasIpcChannel: true,
+      underTest: false,
+      hostPid: 4242,
+      isAlive: () => false,
+      spawn: spawnFn,
+    })
+    assert.equal(answer.started, false)
+    assert.equal(answer.reason, 'host-gone')
+    assert.equal(spawnFn.calls.length, 0, 'nothing to restore an already-gone host')
+  } finally {
+    state.cleanup()
+    home.cleanup()
+  }
+})
+
+test('a fresh early-restore marker makes the long-lived helper skip the restore', () => {
+  const state = tempStateDir()
+  const home = tempHarnessHome()
+  try {
+    fs.writeFileSync(
+      restoreMarkerPath(state.dir),
+      JSON.stringify({ pid: process.pid, at: Date.now() }),
+      'utf8',
+    )
+    const ctx = fakeCtx()
+    const spawnFn = fakeSpawn(fakeChild())
+    const answer = startWindowState(ctx, {
+      stateDir: state.dir,
+      harnessHome: home.dir,
+      platform: 'win32',
+      hasIpcChannel: true,
+      hostPid: process.pid,
+      spawn: spawnFn,
+      log: { info() {}, warn() {} },
+    })
+
+    assert.equal(answer.started, true)
+    assert.equal(answer.restoredEarly, true, 'the early restore of this boot is recognised')
+    const args = spawnFn.calls[0].args
+    assert.ok(args.includes('-SkipRestore'), 'the long-lived helper must not apply again')
+    assert.ok(!args.includes('-RestoreOnly'), 'the long-lived helper is not a one-shot')
+  } finally {
+    state.cleanup()
+    home.cleanup()
+  }
+})
+
+test('a marker from before this boot or from another process does not skip the restore', () => {
+  // SAME PID, BUT WRITTEN BEFORE THIS PROCESS STARTED: a recycled pid must not
+  // make the helper skip the restore and leave the window at the default size.
+  const state = tempStateDir()
+  const home = tempHarnessHome()
+  const other = tempStateDir()
+  const otherHome = tempHarnessHome()
+  try {
+    const beforeBoot = Date.now() - Math.floor(process.uptime() * 1000) - 60_000
+    fs.writeFileSync(
+      restoreMarkerPath(state.dir),
+      JSON.stringify({ pid: process.pid, at: beforeBoot }),
+      'utf8',
+    )
+    const firstCtx = fakeCtx()
+    const firstSpawn = fakeSpawn(fakeChild())
+    const first = startWindowState(firstCtx, {
+      stateDir: state.dir,
+      harnessHome: home.dir,
+      platform: 'win32',
+      hasIpcChannel: true,
+      hostPid: process.pid,
+      spawn: firstSpawn,
+      log: { info() {}, warn() {} },
+    })
+    assert.equal(first.restoredEarly, false, 'a marker from before this boot is stale')
+    assert.ok(!firstSpawn.calls[0].args.includes('-SkipRestore'))
+
+    // ANOTHER PROCESS'S MARKER is not this boot's restore either.
+    fs.writeFileSync(
+      restoreMarkerPath(other.dir),
+      JSON.stringify({ pid: 999999, at: Date.now() }),
+      'utf8',
+    )
+    const secondCtx = fakeCtx()
+    const secondSpawn = fakeSpawn(fakeChild())
+    const second = startWindowState(secondCtx, {
+      stateDir: other.dir,
+      harnessHome: otherHome.dir,
+      platform: 'win32',
+      hasIpcChannel: true,
+      hostPid: process.pid,
+      spawn: secondSpawn,
+      log: { info() {}, warn() {} },
+    })
+    assert.equal(second.restoredEarly, false, 'another process did not restore for this host')
+    assert.ok(!secondSpawn.calls[0].args.includes('-SkipRestore'))
+  } finally {
+    state.cleanup()
+    home.cleanup()
+    other.cleanup()
+    otherHome.cleanup()
+  }
+})
+
+test('the early restore only leaves the marker once the maximized state could be applied', () => {
+  // A marker left after a TIMEOUT would tell the long-lived helper "already
+  // restored" and the window would stay in the default size for the run.
+  const timeoutExit = HELPER_SCRIPT.indexOf('exit 0')
+  const markerWrite = HELPER_SCRIPT.indexOf('$RestoreMarker -ne')
+  assert.ok(timeoutExit > 0 && markerWrite > 0, 'both branches are in the script')
+  assert.ok(timeoutExit < markerWrite, 'the bounded wait exits WITHOUT the marker')
+  assert.ok(HELPER_SCRIPT.includes('$restoreWaits -lt 20'), 'the wait is bounded')
+  assert.ok(
+    HELPER_SCRIPT.includes('Do NOT write the marker'),
+    'the reason is written down where the branch is',
+  )
+})
+
+test('the module import itself never restores during a test run', () => {
+  // The side effect at import time must be a no-op here. (When this file is
+  // run through `node --test` the guard answers `under-test`; a bare Node
+  // process has no IPC channel and answers `not-desktop-client`.)
+  assert.equal(EARLY_WINDOW_STATE.started, false)
+  assert.ok(
+    ['under-test', 'not-desktop-client'].includes(EARLY_WINDOW_STATE.reason),
+    'the import-time restore is guarded: ' + EARLY_WINDOW_STATE.reason,
+  )
 })

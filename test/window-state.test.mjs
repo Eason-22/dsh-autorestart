@@ -16,6 +16,7 @@ import {
   LEGACY_STATE_FILE,
   MIN_HEIGHT,
   MIN_WIDTH,
+  RESTORE_PENDING_MAX_AGE_MS,
   WINDOW_HELPER_FILE,
   WINDOW_STATE_FILE,
   bootstrapEarlyWindowState,
@@ -24,11 +25,13 @@ import {
   detectWindowStateSupport,
   hostIsGone,
   isProcessAlive,
+  markerAnnouncesRestore,
   materializeHelper,
   migrateLegacyWindowState,
   normalizeRect,
   normalizeWindowState,
   parseWindowState,
+  readRestoreMarker,
   readWindowState,
   resolveHarnessHome,
   resolvePowerShell,
@@ -985,7 +988,15 @@ test('the early restore starts a one-shot helper in the default directory', () =
       savedAt: '2026-12-09T03:00:00.000Z',
     }), 'utf8')
     const child = fakeChild()
-    const spawnFn = fakeSpawn(child)
+    const calls = []
+    let markerAtSpawn = null
+    const spawnFn = (file, args, options) => {
+      calls.push({ file, args, options })
+      // THE PENDING MARKER MUST ALREADY BE THERE WHEN THE HELPER STARTS.
+      markerAtSpawn = readRestoreMarker(state.dir)
+      return child
+    }
+    spawnFn.calls = calls
     const answer = bootstrapEarlyWindowState({
       stateDir: state.dir,
       harnessHome: home.dir,
@@ -1014,6 +1025,13 @@ test('the early restore starts a one-shot helper in the default directory', () =
     assert.equal(call.args[missFlag + 1], '30', 'the early restore waits a bounded time')
     assert.ok(call.args.includes('-HostPid'), 'the host is named')
     assert.deepEqual(call.options.stdio, ['ignore', 'ignore', 'ignore'], 'nothing holds the host open')
+
+    // THE PENDING MARKER GOES OUT BEFORE THE HELPER STARTS: a hot reload's
+    // `apply` runs in the gap, and it has to see that the restore was started.
+    assert.ok(markerAtSpawn, 'the marker exists before the helper is started')
+    assert.equal(markerAtSpawn.state, 'pending', 'it says the restore was STARTED')
+    assert.equal(markerAtSpawn.pid, process.pid, 'it carries the host pid')
+    assert.equal(typeof markerAtSpawn.at, 'number', 'and the moment it was started')
 
     // The one-shot helper never writes: the state file is exactly as seeded.
     const onDisk = JSON.parse(fs.readFileSync(path.join(state.dir, WINDOW_STATE_FILE), 'utf8'))
@@ -1208,18 +1226,152 @@ test('a marker from before this boot or from another process does not skip the r
   }
 })
 
-test('the early restore only leaves the marker once the maximized state could be applied', () => {
-  // A marker left after a TIMEOUT would tell the long-lived helper "already
-  // restored" and the window would stay in the default size for the run.
+test('a one-shot that gives up takes its pending marker back', () => {
+  // A pending marker left after a TIMEOUT would tell `apply` "the restore was
+  // started" and the window would stay at its default size for the run.
   const timeoutExit = HELPER_SCRIPT.indexOf('exit 0')
   const markerWrite = HELPER_SCRIPT.indexOf('$RestoreMarker -ne')
   assert.ok(timeoutExit > 0 && markerWrite > 0, 'both branches are in the script')
-  assert.ok(timeoutExit < markerWrite, 'the bounded wait exits WITHOUT the marker')
+  assert.ok(timeoutExit < markerWrite, 'the bounded wait exits before the done marker')
   assert.ok(HELPER_SCRIPT.includes('$restoreWaits -lt 20'), 'the wait is bounded')
   assert.ok(
-    HELPER_SCRIPT.includes('Do NOT write the marker'),
-    'the reason is written down where the branch is',
+    HELPER_SCRIPT.includes('Remove-RestoreMarker\n      exit 0'),
+    'the timeout takes the pending marker back before it exits',
   )
+  assert.ok(
+    HELPER_SCRIPT.includes('if ($RestoreOnly) { Remove-RestoreMarker }'),
+    'leaving the loop without a done marker (host gone / window never found) does too',
+  )
+  assert.ok(
+    HELPER_SCRIPT.includes("state = 'done'"),
+    'the successful marker says the restore FINISHED',
+  )
+})
+
+test('a hot reload cannot apply the geometry twice: the pending marker is enough', () => {
+  // THE REAL RACE (2026-12-09 13:57): the long-lived helper started WITHOUT
+  // `-SkipRestore` while the one-shot helper was still compiling, so the
+  // geometry was applied twice. The import must make "the restore was
+  // STARTED" visible before that gap.
+  const state = tempStateDir()
+  const home = tempHarnessHome()
+  try {
+    fs.writeFileSync(path.join(state.dir, WINDOW_STATE_FILE), JSON.stringify({
+      rect: { x: 60, y: 70, width: 900, height: 700 },
+      maximized: false,
+      dpi: 96,
+      savedAt: '2026-12-09T03:00:00.000Z',
+    }), 'utf8')
+
+    const earlySpawn = fakeSpawn(fakeChild())
+    const early = bootstrapEarlyWindowState({
+      stateDir: state.dir,
+      harnessHome: home.dir,
+      platform: 'win32',
+      hasIpcChannel: true,
+      underTest: false,
+      hostPid: process.pid,
+      parentPid: 0,
+      spawn: earlySpawn,
+    })
+    assert.equal(early.started, true)
+
+    // HOT RELOAD: `apply` runs milliseconds later, before the one-shot helper
+    // could have written its `done` marker.
+    const applySpawn = fakeSpawn(fakeChild())
+    const applied = startWindowState(fakeCtx(), {
+      stateDir: state.dir,
+      harnessHome: home.dir,
+      platform: 'win32',
+      hasIpcChannel: true,
+      hostPid: process.pid,
+      spawn: applySpawn,
+      log: { info() {}, warn() {} },
+    })
+
+    assert.equal(applied.restoredEarly, true, 'a STARTED restore is enough for `apply`')
+    assert.ok(
+      applySpawn.calls[0].args.includes('-SkipRestore'),
+      'the long-lived helper must not apply the geometry a second time',
+    )
+    const marker = readRestoreMarker(state.dir)
+    assert.equal(marker.state, 'pending', 'the one-shot has not finished yet')
+  } finally {
+    state.cleanup()
+    home.cleanup()
+  }
+})
+
+test('a pending marker counts only while the one-shot can still be working', () => {
+  const now = Date.now()
+  const hostStart = now - 60_000
+  const options = { hostPid: process.pid, now, hostStart }
+
+  assert.equal(
+    markerAnnouncesRestore({ pid: process.pid, at: now - 5_000, state: 'pending' }, options),
+    true,
+    'a fresh pending marker is a restore that was started',
+  )
+  assert.equal(
+    markerAnnouncesRestore(
+      { pid: process.pid, at: now - RESTORE_PENDING_MAX_AGE_MS - 1_000, state: 'pending' },
+      options,
+    ),
+    false,
+    'a pending marker that died is not trusted -- `apply` replays the geometry',
+  )
+  assert.equal(
+    markerAnnouncesRestore(
+      { pid: process.pid, at: now - RESTORE_PENDING_MAX_AGE_MS - 1_000, state: 'done' },
+      options,
+    ),
+    true,
+    'a finished restore stays valid for the whole boot',
+  )
+  assert.equal(
+    markerAnnouncesRestore({ pid: 999999, at: now - 5_000, state: 'done' }, options),
+    false,
+    'another process did not restore for this host',
+  )
+  assert.equal(
+    markerAnnouncesRestore({ pid: process.pid, at: hostStart - 6_000, state: 'done' }, options),
+    false,
+    'a marker cannot predate the boot (a recycled pid must not suppress it)',
+  )
+  assert.equal(markerAnnouncesRestore(null, options), false)
+})
+
+test('a one-shot that cannot start takes its pending marker back', () => {
+  const state = tempStateDir()
+  const home = tempHarnessHome()
+  try {
+    fs.writeFileSync(path.join(state.dir, WINDOW_STATE_FILE), JSON.stringify({
+      rect: { x: 10, y: 20, width: 900, height: 700 },
+      maximized: false,
+    }), 'utf8')
+    const answer = bootstrapEarlyWindowState({
+      stateDir: state.dir,
+      harnessHome: home.dir,
+      platform: 'win32',
+      hasIpcChannel: true,
+      underTest: false,
+      hostPid: process.pid,
+      spawn() {
+        throw new Error('powershell is not here')
+      },
+    })
+
+    assert.equal(answer.started, false)
+    assert.equal(answer.reason, 'helper-not-started')
+    assert.equal(
+      fs.existsSync(restoreMarkerPath(state.dir)),
+      false,
+      'the pending marker is taken back so `apply` replays the geometry',
+    )
+  } finally {
+    state.cleanup()
+    home.cleanup()
+  }
 })
 
 test('the module import itself never restores during a test run', () => {

@@ -4,7 +4,7 @@
 
 ![dsh-autorestart 图标](../assets/icon-180.png)
 
-当前版本：**1.2.0**
+当前版本：**1.2.2**
 
 ## 它做什么
 
@@ -35,6 +35,8 @@
 另外还有**收工关机**：左侧栏底部的月亮按钮，等所有会话收工后在屏幕上倒数，然后关掉整台电脑。
 
 **4. 你走了以后，它不再弹卡问你。** 收工关机的倒数期间，那些「要你拍板」的工具会被拦下来：模型会被告知你已经离开、问题该写进回复正文、继续做你已点头的事。把设置页里的开关关掉就一切照旧。它只影响「提问」这一类工具——写文件、跑命令、派活都不受任何影响——也不会往对话里加任何常驻内容：唯一的文字就是一张被拦下的卡换回来的那一句。
+
+**而且它记住了桌面客户端的窗口。** 客户端每次都按写死的 1280x820 打开主窗口，从不把你选好的尺寸写回去。这个插件把窗口**位置、尺寸和最大化状态**记下来，下次启动时照旧放回去——**默认开启，不用配置**。它**只在 Windows 桌面客户端里生效**：平台是 Windows，且宿主是桌面壳拉起来的那个（IPC 通道 `process.send`）。托管的 `dsh web` 没有这条通道，macOS 和 Linux 的桌面客户端平台就不是 Windows——**这两种情况下它不注册、不写文件、也不报错**。[细节](#窗口记忆桌面客户端的窗口位置尺寸与最大化状态)。
 
 ## 它不做什么
 
@@ -224,8 +226,49 @@
 | `~/.dsh/storages/dsh-autorestart/last-sleep.json` | 上一次关机意图是什么时候、被什么清掉的（`at` / `reason` / `armedAt` / `countdownSeconds`） |
 | `~/.dsh/storages/dsh-autorestart/last-restart-verdict.json` | **最近一次**重启的结论：成没成、耗了多久、进程换没换（`bootId` 前后对照） |
 | `~/.dsh/storages/dsh-autorestart/restart-history.jsonl` | **重启账本**：一次重启一行，最多留 200 条 / 1 MB。每行带「进程到底换没换」和「结算的是哪次请求」 |
+| `~/.dsh/storages/dsh-autorestart/desktop-window-state.json` | **桌面窗口的几何**（窗口记忆）：位置、尺寸和最大化状态（仅桌面客户端） |
 
 **账本怎么用**：想知道有没有哪次「说成功、其实进程没换」，看每行的 `falseSuccess` 字段——`true` 就是。三种答案分开记：换了（`true`）/ **没换**（`false`）/ **判不出来**（`null`，例如还在排队、或宿主没报 pid）。**判不出来故意不等于没换**：把不知道说成没发生，等于又造一个假结论。
+
+### 窗口记忆：桌面客户端的窗口位置、尺寸与最大化状态
+
+桌面客户端每次都按写死的 1280x820 打开主窗口，从不把你选好的尺寸写回去。这个插件替你记住：
+**窗口位置、尺寸和最大化状态，下次启动时照旧回来。** 没有什么要配的——它**默认开启**，也没有任何
+设置能把它关掉或打开。
+
+**它只在 Windows 桌面客户端里生效。** 要同时满足两件事：平台是 Windows，且宿主是桌面壳拉起来的那个
+——信号是那个壳交给它启动的 Host 的 IPC 通道（`process.send`）。托管的 `dsh web` 没有这条通道：
+桌面 app 自己的 CLI 和 `dsh web` 都是在**同一个进程**里把宿主启动起来的，没有通道可以交给它，
+所以答案就是 false。而 macOS 和 Linux 的桌面客户端，平台就不是 Windows。所以网页版实例、
+以及不在 Windows 上的桌面客户端，
+**既不注册、也不写 helper、也不启动它**，加载行为和以前一模一样。这里没有任何东西是拿端口、环境变量
+或文件名猜出来的。
+
+| | |
+|---|---|
+| **文件** | 插件 state 目录里的 `desktop-window-state.json`（默认 `~/.dsh/storages/dsh-autorestart/`；自定义 `stateFile` 会带着整个目录一起走） |
+| **格式** | `{ "rect": { "x": 120, "y": 80, "width": 1600, "height": 1000 }, "maximized": false, "dpi": 96, "savedAt": "2026-12-09T02:58:10.732Z" }` |
+| `rect` | 屏幕像素下的矩形；只见过最大化状态时为 `null` |
+| `maximized` | 窗口当时被最大化就是 `true`。它**单独**恢复——即使没有 `rect` 也照样恢复：一个你一直保持最大化的窗口没有「普通尺寸」可恢复，但下次它仍然是最大化着回来 |
+| `dpi` | 测这个矩形时的缩放（96 = 100%） |
+| `savedAt` | 几何是什么时候写下的（UTC） |
+| **helper** | 同一目录下的 `window-state-helper.ps1`。缺了就写、变了就重写；state 目录没了，它也跟着没 |
+| **怎么盯窗口** | 一个 Windows PowerShell helper——Windows 自带 PowerShell 5.1，所以不用装任何东西、不用编译任何东西。它按进程号找到启动 Host 的那个壳的窗口，在窗口显示之前把记住的几何套上去，窗口一变就把几何写回去 |
+| **helper 什么时候退** | 它盯着启动它那个宿主的窗口，宿主没了它就退（它拿到宿主的进程号，每一轮都问一次）——窗口连续 120 次没找到也退（窗口比宿主晚一点出现，一开始找不到是正常的） |
+
+**老 `dsh-window-state` 插件的几何，被接管一次。** 那个插件把窗口记在 harness home
+（`~/.dsh/desktop-window-state.json`）。本插件第一次启动——自己还没有文件、而老文件在的时候——读它、
+写进插件自己的 state 目录，然后把老文件**改名**成 `desktop-window-state.json.migrated`。老文件
+**不删**（你可能还想要回来）；改名是为了第二次启动不再重复接管。已经叫 `.migrated` 的那份也会被读进来
+——不管是哪一步把它挪走的，里面的几何都照样过来。
+
+**哪份是准的：插件 state 目录里的那一份**
+（`~/.dsh/storages/dsh-autorestart/desktop-window-state.json`）。从那以后本插件只读写这一份；harness home
+里那份成了备份，不再被读。最大化状态也一起过来：老文件可能是 `rect: null` 配 `maximized: true`，
+那个状态下次启动照样把窗口恢复成最大化。
+
+**做不成的时候，它会说一声并让开。** 没有 state 目录、没有 PowerShell、helper 写不出来或起不来——
+每一种都记进日志，插件照常加载。窗口还没出现也不算错：helper 会一直找，直到它出现。
 
 ## 关于那份备份
 
@@ -401,9 +444,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 `node --test plugins/dsh-autorestart/test` 会以 `MODULE_NOT_FOUND` 失败；脚本传的是 glob
 `plugins/dsh-autorestart/test/*.test.mjs`。
 
-**1612** 个用例，**1612 通过 / 0 失败**——2026-12-07 本机用随附的 Node 实测（**本版最终读数**），记在
+**1672** 个用例，**1672 通过 / 0 失败**——2026-12-09 本机用随附的 Node 实测（**本版最终读数**；这一轮新增了
+`test/window-state.test.mjs`，原始输出**没有入库**到 `docs/measurements/`，本段就是它的出处）。
+2026-12-07 那一轮是 **1612 个用例、1612 通过 / 0 失败**，记在
 [`docs/measurements/2026-12-07-web-verify-did-history.md`](measurements/2026-12-07-web-verify-did-history.md)
-（本版收尾那一轮是 **1576 通过 / 0 失败**，记在
+（1.2.0 收尾那一轮是 **1576 通过 / 0 失败**，记在
 [`docs/measurements/2026-12-07-repo-write-guard.md`](measurements/2026-12-07-repo-write-guard.md)）。
 同一天更早一轮是 **1573 个用例、1558 通过 / 15 失败**：那 15 条**基线就红**（闸门读了本机真实市场日志），
 已在本版内修掉，读数记在
@@ -418,7 +463,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 |---|---|
 | [`docs/measurements/2026-12-07-continuum-apply.md`](measurements/2026-12-07-continuum-apply.md) | `continuum_apply` 在 Windows 桌面端与托管 web（WSL）上的实测：路由判定、「界面没变就不刷新」的判定、刷新后会话回来、正在跑的回合没被打断；以及「插件是怎么被认出来的」——217 条 label 判定，修前 0 个本地插件被认出、修后 5 个 |
 | [`docs/measurements/2026-12-07-repo-write-guard.md`](measurements/2026-12-07-repo-write-guard.md) | 1.2.0 收尾的两处修改：测试不再往仓库写包装脚本、本机路径不再进版本库也不再进发布包、守卫先红后绿 —— `tests 1576 / pass 1576 / fail 0` |
-| [`docs/measurements/2026-12-07-web-verify-did-history.md`](measurements/2026-12-07-web-verify-did-history.md) | 托管 web（WSL）四类场景实测（覆盖最后四处改动）：返回里新的 `did` 键、旧工具名已不存在、不认识的档位如实说明而不是假装成功、以及**让插件真的重启一次实例** —— `pid 3383 → 11357`、`bootId beca5fd2 → a93f954b`、历史账两行同属一个请求键且 `processChanged=true`、重启后页面可正常使用；本版最终测试读数 `tests 1612 / pass 1612 / fail 0` |
+| [`docs/measurements/2026-12-07-web-verify-did-history.md`](measurements/2026-12-07-web-verify-did-history.md) | 托管 web（WSL）四类场景实测（覆盖最后四处改动）：返回里新的 `did` 键、旧工具名已不存在、不认识的档位如实说明而不是假装成功、以及**让插件真的重启一次实例** —— `pid 3383 → 11357`、`bootId beca5fd2 → a93f954b`、历史账两行同属一个请求键且 `processChanged=true`、重启后页面可正常使用；该轮测试读数 `tests 1612 / pass 1612 / fail 0` |
 
 **例外：更早的轮次。** 0.9.6 / 0.9.7 / 0.9.9 / 0.9.14 / 1.0.1 那些读数**不在这个目录里** —— 它们的原始输出
 没有入库、无法补录（那些实测没有在本轮发生）。它们出现的地方都已如实标注，规矩写在

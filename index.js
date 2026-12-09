@@ -293,6 +293,7 @@ import { compareSemver } from './lib/semver.js'
 import { buildCookieClearCommand, readCookieClearReport, summarizeCookieClear } from './lib/cookie-clear.js'
 import { cleanupLegacyWatchdogArtifacts } from './lib/legacy-cleanup.js'
 import { isWorkSessionEvent } from './lib/activity.js'
+import { startWindowState } from './lib/window-state.js'
 import {
   createQueuedTracker,
   DEFAULT_QUEUED_GRACE_MS,
@@ -17519,6 +17520,33 @@ function trackAgents(ctx, runtime, config) {
 }
 
 /**
+ * THE WINDOW OF THE DESKTOP CLIENT — the registration itself.
+ *
+ * It is a function of its own so that a test can drive it with a fake host
+ * (a fake `spawn`, a fake state directory) and SEE whether the plugin
+ * registered the window memory: in the desktop client it does, in a hosted
+ * web instance it does not, and in both cases the plugin still loads.
+ *
+ * @param {object} ctx - the plugin's Cordis context.
+ * @param {object} runtime - the plugin's runtime (state directory, environment, log).
+ * @param {object} [options] - overrides for the window module (a test injects a fake `spawn`).
+ * @returns {object} what was registered.
+ */
+export function registerWindowState(ctx, runtime, options = {}) {
+  return startWindowState(ctx, {
+    stateDir: runtime?.stateDir,
+    platform: runtime?.env?.platform,
+    // The shell that owns the window is the parent of this host; the helper
+    // uses its process id to pick the right window out of the desktop.
+    parentPid: runtime?.env?.ppid,
+    // The host itself: the helper leaves when it is gone.
+    hostPid: runtime?.env?.pid ?? process.pid,
+    log: runtime?.log,
+    ...options,
+  })
+}
+
+/**
  * Plugin entry point.
  * @param ctx - Cordis plugin context.
  * @param rawConfig - the loader row config (merged over the built-in defaults).
@@ -17609,6 +17637,28 @@ export function apply(ctx, rawConfig, options = {}) {
 
   // Record this boot in the checkpoint even when there is nothing to recover.
   persistSafely(runtime)
+
+  // THE WINDOW OF THE DESKTOP CLIENT (2026-12-09).
+  //
+  // The desktop shell opens its main window at a hard-coded 1280x820 and never
+  // writes the size the user chose back. This plugin remembers it — but ONLY
+  // in the desktop client: the helper that watches the window is started only
+  // when this host was started BY the desktop shell (the shell gives the Host
+  // it spawns an IPC channel, and a hosted `dsh web` gets none). So a web
+  // instance neither writes the helper nor starts it, and loads exactly as
+  // before.
+  //
+  // The geometry lives in the plugin's own state directory, next to the
+  // checkpoint: `desktop-window-state.json`.
+  //
+  // NOTHING HERE MAY THROW: a machine that cannot watch the window is a
+  // normal machine, and the plugin still has to load.
+  try {
+    runtime.windowState = registerWindowState(ctx, runtime)
+  } catch (error) {
+    runtime.windowState = { started: false, reason: 'failed', error: String(error) }
+    log.warn('the window geometry could not be watched:', String(error))
+  }
 
   // THE BOOT MARKER (task T3). The plugin writes 'starting' and, thirty
   // seconds later, 'ok' — so the next boot can tell whether the previous one

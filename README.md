@@ -271,11 +271,11 @@ off or on.
 
 **It runs in the Windows desktop client only.** Two things have to hold: the platform must be Windows, and
 the host must be the one the desktop shell started — the signal is the IPC channel that shell gives the
-Host it starts (`stdio: […, 'ipc']`). A hosted `dsh web` has no such channel — not even when the very same
-Electron binary starts it, because that path spawns the Host as a plain child process — and the macOS and
-Linux desktop clients are not Windows to begin with. So a web instance, and a desktop client that is not on
-Windows, neither register, nor write the helper, nor start it, and load exactly as before. Nothing here is
-guessed from a port, an environment variable or a file name.
+Host it starts (`stdio: […, 'ipc']`). A hosted `dsh web` has no such channel: the desktop app's own CLI and
+`dsh web` both start the Host in the same process, so there is no channel to give it and the answer is
+false. The macOS and Linux desktop clients are not Windows to begin with. So a web instance, and a desktop
+client that is not on Windows, neither register, nor write the helper, nor start it, and load exactly as
+before. Nothing here is guessed from a port, an environment variable or a file name.
 
 | | |
 |---|---|
@@ -287,7 +287,7 @@ guessed from a port, an environment variable or a file name.
 | `savedAt` | when the geometry was written (UTC) |
 | **The helper** | `window-state-helper.ps1` in the same directory. It is written when it is missing, rewritten when it changes, and it goes away with the state directory |
 | **How the window is watched** | one Windows PowerShell helper — Windows PowerShell 5.1 ships with Windows, so nothing is installed and nothing is compiled. It finds the window of the shell that started the Host (by its process id), applies the remembered geometry before the window is shown, and writes the geometry back whenever it changes |
-| **When the helper leaves** | it watches the window of the host that started it, so it leaves when that host is gone (it is given the host's process id and asks on every round) — and when the window was missing 120 times in a row (the window is created a moment after the host starts, so a missing window is normal for a while) |
+| **When the helper leaves** | it watches the window of the host that started it, so it leaves when that host is gone (it is given the host's process id and asks on every round) — that is a normal end, exit code 0. When the window was missing 120 times in a row (the window is created a moment after the host starts, so a missing window is normal for a while) it gives up, and giving up exits with code 3, which the plugin reports as a warning carrying that code |
 
 **The geometry of the old `dsh-window-state` plugin is taken over once.** That plugin kept the window in
 the harness home (`~/.dsh/desktop-window-state.json`). On the first start of this plugin — when it has no
@@ -505,10 +505,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 glob patterns, so `node --test plugins/dsh-autorestart/test` fails with `MODULE_NOT_FOUND`. The script passes
 the glob `plugins/dsh-autorestart/test/*.test.mjs` instead.
 
-The suite was last run on 2026-12-07 with the bundled Node: `tests 1612 / pass 1612 / fail 0`.
-That reading is written down in
+The suite was last run on 2026-12-09 with the bundled Node: `tests 1672 / pass 1672 / fail 0` — this round
+adds `test/window-state.test.mjs`, and its raw output is **not filed** in `docs/measurements/`, so this
+paragraph is where that reading comes from.
+The round before it (2026-12-07) read `tests 1612 / pass 1612 / fail 0`, written down in
 [`docs/measurements/2026-12-07-web-verify-did-history.md`](docs/measurements/2026-12-07-web-verify-did-history.md)
-(the closing round of this release read `tests 1576 / pass 1576 / fail 0`, filed in
+(the 1.2.0 closing round read `tests 1576 / pass 1576 / fail 0`, filed in
 [`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md)).
 An earlier round of the same day read `tests 1573 / pass 1558 / fail 15` — those 15 were red in the
 baseline as well (that gate read the real marketplace log on this machine) and were fixed inside
@@ -525,7 +527,7 @@ Every number this plugin claims is written down, one file per measurement, in `d
 |---|---|
 | [`docs/measurements/2026-12-07-continuum-apply.md`](docs/measurements/2026-12-07-continuum-apply.md) | `continuum_apply` on the Windows desktop app and on hosted `dsh web` (WSL): the routing, the "nothing changed, so do not refresh" decision, the session coming back after a refresh, the running turn not being interrupted; and how a plugin is recognized — 217 label judgments, 0 local plugins recognized before the fix and 5 after it |
 | [`docs/measurements/2026-12-07-repo-write-guard.md`](docs/measurements/2026-12-07-repo-write-guard.md) | The two closing changes of 1.2.0: the tests no longer write a wrapper script into the repository, this machine's path is no longer tracked and no longer packed into the tarball, and the guard turning red and then green — `tests 1576 / pass 1576 / fail 0` |
-| [`docs/measurements/2026-12-07-web-verify-did-history.md`](docs/measurements/2026-12-07-web-verify-did-history.md) | Hosted `dsh web` (WSL), four scenario classes on the last four changes: the new `did` key in the answer, the old tool name being gone, an unknown gear being reported honestly instead of faked, and **a real restart of the instance** — `pid 3383 → 11357`, `bootId beca5fd2 → a93f954b`, two history lines sharing one request key with `processChanged=true`, and the page usable again afterwards; final suite reading `tests 1612 / pass 1612 / fail 0` |
+| [`docs/measurements/2026-12-07-web-verify-did-history.md`](docs/measurements/2026-12-07-web-verify-did-history.md) | Hosted `dsh web` (WSL), four scenario classes on the last four changes: the new `did` key in the answer, the old tool name being gone, an unknown gear being reported honestly instead of faked, and **a real restart of the instance** — `pid 3383 → 11357`, `bootId beca5fd2 → a93f954b`, two history lines sharing one request key with `processChanged=true`, and the page usable again afterwards; that round's suite reading `tests 1612 / pass 1612 / fail 0` |
 
 **Exception — the older rounds.** The readings of 0.9.6 / 0.9.7 / 0.9.9 / 0.9.14 / 1.0.1 are **not** in that
 directory: their raw output was never filed and cannot be back-filled, because those runs did not happen in this

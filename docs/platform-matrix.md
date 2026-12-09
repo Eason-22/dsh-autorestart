@@ -5,11 +5,12 @@
 插件装在哪台机器上，就只有那台机器的答案 —— 所以每一行能力都按环境分开写，
 每一格要么能在代码里找到对应实现（带文件名），要么明确写「不支持 / 查不到」。
 
-**本表只写 0.9.7 真正有的能力**：排队重启、重启前快照、清登录 cookie、会话续接、关机倒计时。
+**本表只写插件真正有的能力**（每一行都标着它是哪一版加上的）：排队重启、重启前快照、清登录 cookie、
+会话续接、关机倒计时、窗口记忆（1.2.2 起，仅 Windows 桌面客户端）。
 0.9.0 **删掉**了自动救场与手工救场那一整条线，所以表里没有那一类格子 —— 「插件不做什么」
 写在第六节。
 
-> ⚠️ **先读这一条：本表里 1.2.0 之外的读数，出自旧轮次的会话，原始输出没有入库。**
+> ⚠️ **先读这一条：本表里没有入库记录的读数，出自当时的会话，原始输出没有入库。**
 >
 > - 本表**有入库记录**的只有 2026-12-07 那一轮（1.1.3 与 1.2.0），记在
 >   [`docs/measurements/2026-12-07-continuum-apply.md`](measurements/2026-12-07-continuum-apply.md)。
@@ -19,7 +20,7 @@
 >   原始输出不在本仓里；事后照着文档里的数字补一份「记录」，那是伪造证据，不是留档。
 > - 写这些数字，是为了**说明当时的历史判断**。标着「沿用 0.9.6 / 0.9.7 的读数，本版没有重跑」的格子，
 >   **本版没有重跑，不代表本版验过**。
-> - **本版（1.2.0）真机验过的只有 1.2.0 那一块。**
+> - **有真机读数入库的只有 1.2.0 那一块。**
 
 **0.9.7 的真机读数**（2026-11-13 / 2026-11-14，只写真的跑过的）：
 
@@ -144,6 +145,7 @@
 | **备份目录清扫**（启动时） | ⚠️ 只清插件自己留下的 | ⚠️ 同左 | ⚠️ 同左 | ⚠️ 同左 | ⚠️ 同左 | ⚠️ 同左 | 启动时有一次备份目录清扫 `removeIncompleteBackups`（`index.js` 调用、`lib/backup.js` 实现），扫掉「既无 manifest 又无配置文件」的空壳目录；但它**按设计跳过所有 `.` 开头的目录**，所以真正的「半份快照」`*.staging-*` 残留**不会被启动清掉** —— `cleanupStaleStaging` 已经写好，但**没有任何生产代码调用它**（只有测试调用）。手动删掉这类残留是安全的。测试：`backup-hygiene.test.mjs`、`backup-staging.test.mjs` |
 | **登录 cookie 清理**（重启前清掉过期凭证） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | `lib/cookie-clear.js` + `scripts/clear-dsh-auth-cookies.mjs`；结果写进 `<stateDir>/last-cookie-clear.json`（清掉几枚、成功与否）。清不掉**不阻拦**重启，但会如实报出来。测试：`cookie-clear.test.mjs` |
 | **关机倒数**（收工关机） | ✅ 真关过电 | ✅ 真关过电 | ⚠️ `systemctl poweroff`（退 `shutdown -h now`）：**POSIX 没真关过电**（用户决定不真关） | ⚠️ `systemctl` 通常不存在 → 只剩 `shutdown -h now`，**两条都可能失败**，而界面仍说「关闭这台 Linux 主机」 | ⚠️ 走 `/mnt/c/Windows/System32/shutdown.exe`，**关的是整台 Windows**（Windows 侧真关电已验，WSL 分支只到计划层） | ⚠️ 同左 | `lib/sleep.js`（`detectShutdownPlan`、WSL / Linux 分支）、`lib/host-kind.js`；`index.js` 的 `buildSleepRoute`（`/sleep` 路由）与 `sleepMutationAdmission`（改动状态的准入）、`writeSleepTraceRecord`（关机意图留下的痕迹）。**`POST /sleep`（`arm` 与 `cancel`）只接受宿主连接服务认可的请求**：连接服务在、但不认这个请求 → 拒绝，**403**，body 是 `{"ok":false,"error":"not-admitted"}`；**没有连接服务的部署降级为「回环放行 + 一条 warn」**（日志里明说这是降级、不是一次真正的鉴权）；**`GET /sleep` 行为不变**（回环或连接服务认可即可读状态）。**关机意图被清掉时**（`onDisarm`）写一份痕迹到宿主状态目录 `~/.dsh/storages/dsh-autorestart/last-sleep.json`（默认 `DSH_HOME` 下的 `storages/dsh-autorestart/`），含 `at` / `reason` / `armedAt` / `countdownSeconds` 四个字段，`reason` 取 `cancelled` / `dry-run` / `shutdown-completed` / `shutdown-failed`；**写失败只 warn，不影响主流程**。测试：`sleep-plan-posix.test.mjs`、`sleep.test.mjs`、`sleep-choice.test.mjs`、`sleep-intent.test.mjs`、`sleep-external-blockers.test.mjs`、`sleep-disarm-trace.test.mjs`、`sleep-route-auth.test.mjs` |
+| **窗口记忆**（桌面窗口的位置、尺寸、最大化状态） | ✅ **1.2.2 起**：宿主由桌面壳拉起（IPC 通道 `process.send`）时记下几何，下次启动照旧恢复；默认开启、零配置 | ❌ 网页实例没有桌面壳拉起的 IPC 通道：**不注册、不写文件、不报错**，加载和以前一样 | ❌ 平台不是 Windows，**不注册、不写文件、不报错** | ❌ 同左 | ❌ 同左 | ❌ 同左 | `lib/window-state.js`（平台与宿主判定、`desktop-window-state.json` 的读写、`window-state-helper.ps1`、老 `dsh-window-state` 记录的一次性接管迁移）、`index.js`（启动时调用）。**macOS 桌面客户端同样不生效**（平台不是 Windows），见 4.1。测试：`window-state.test.mjs` |
 | **开机自启建议** | ✅ 桌面版自带重启，页面直接说「这里不用装守护」 | ✅ 建议 + 可安装（计划任务；「任务被拒时退启动文件夹」只到单测） | ✅ systemd user unit | ✅ 只给两条出路（在 WSL 里打开 systemd / 让 Windows 拉起发行版），**不替用户改系统** | ✅ 真装真卸过 | ✅ 同左（无 systemd 的那两条出路） | `lib/autostart-advice.js`（`planAutostartAdvice`）、`lib/supervisor.js`（`planSupervisorInstall` / `installSupervisor` / `uninstallSupervisor`）、`lib/supervisor-config.js`（容器与无 init 的处理）、`lib/startup-mode.js`。测试：`autostart-advice.test.mjs`、`supervisor-systemd.test.mjs`、`startup-mode.test.mjs` |
 | **设置页可见性**（四组） | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 四组：**重启相关设置 / 关机相关设置 / 开机自启 / 遇到问题**（`client.js` 的 `settings.groups.*`）。备份的两个开关、备份份数上限与备份列表在「重启相关设置」组里；清 cookie 没有单独分组（每次重启前自动做，结果在 `last-cookie-clear.json`）。全部走普通 HTTP 路由，浏览器在哪台机器上看都一样。测试：`settings-save-notice.test.mjs`、`settings-startup-backup.test.mjs` |
 | **单插件回退**（某个插件起不来） | ✅ 从备份里挑**一个**插件退回上一个版本 | ✅ | ✅ | ✅ | ✅ | ✅ | `lib/plugin-recover.js`（`restoreOnePlugin` 等）、`lib/plugin-compare.js`（`detectPluginRecovery`）。**注意**：启动时的自动检测**已经被拿掉**（宿主拒绝 boot 期工具调用），现在只有「磁盘上的报告」+「手动回退」。测试：`plugin-recover.test.mjs`、`manual-rollback.test.mjs`、`plugin-compare.test.mjs` |
@@ -255,6 +257,8 @@ macOS 上没有任何一处代码做过真机验证；远程 SSH 无图形环境
   **这条分支从未在真机上跑过**，也没有任何测试覆盖真机行为。
 - **你会失去什么**：
   - 关机倒数不可靠：那条 `osascript` 分支未经真机验证；
+  - **窗口记忆不生效**：它只在 Windows 桌面客户端里有（平台必须是 Windows，且宿主由桌面壳拉起），
+    macOS 上**不注册、不写文件、不报错**；
   - 会话续接、备份、诊断这些与平台无关的部分理论上照常工作，但**没有任何人验证过**。
 
 ### 4.2 远程 SSH 无图形环境

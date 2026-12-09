@@ -69,6 +69,8 @@ ego-browser nodejs -e "await import('file:///C:/.../docs/measurements/shots/roun
 }
 ```
 
+> 注：上面 `reason` 里「宿主没有检测到任何变化」那半句，2026-12-07 当时还跟着一句劝人重启的话；这句劝重启的文案已于 2026-12-09 删除（现行文案只说「这次没有可换的东西……不需要重启」）；此处保留原文不改写，现行行为见 `CHANGELOG` 1.2.1 与 `lib/apply.js`。
+
 **改动后（`package.json` 真变了）—— 插件自己返回的原文：**
 
 ```json
@@ -81,6 +83,8 @@ ego-browser nodejs -e "await import('file:///C:/.../docs/measurements/shots/roun
   "nextStep": "已排队重启，将在所有会话空闲时执行；这一轮先把话说完，重启之后接着说。"
 }
 ```
+
+> 注：上面 `reason` 里「宿主没有检测到任何变化」那半句，2026-12-07 当时还跟着一句劝人重启的话；这句劝重启的文案已于 2026-12-09 删除（现行文案只说「这次没有可换的东西……不需要重启」）；此处保留原文不改写，现行行为见 `CHANGELOG` 1.2.1 与 `lib/apply.js`。
 
 **环境三个数**：pid `301026`、端口 `5601`、token 取自 `access.json`（每次重启都换，已现读）。
 

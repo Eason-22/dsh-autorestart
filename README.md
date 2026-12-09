@@ -23,7 +23,7 @@ Restarting is no longer the main job: **it is the heaviest of three paths.** A l
 |---|---|---|
 | **Reload** | Only plugin code changed, and the host can swap it in place | No restart; the change is live |
 | **Reload + refresh the page** | Plugins were swapped and the interface artifacts changed too | The page refreshes itself, **you land back in the same conversation**, and an unsent draft survives |
-| **Queued restart** | The manifest changed, the process has to be replaced, or the reload proved "the file changed but the instance did not" | It waits until every conversation is idle, then brings the sessions back |
+| **Queued restart** | The manifest changed, the process has to be replaced, or the host says a module needs a new process | It waits until every conversation is idle, then brings the sessions back |
 
 The answer carries a **`did`** key naming the gear that was really used. **`restart-queued` means it was queued, not that it happened.**
 
@@ -75,7 +75,7 @@ There is also a **countdown shutdown**: a moon button at the bottom of the sideb
 | The host could not finish comparing the files | **Queue a restart** | The host says: it cannot tell which modules changed |
 | A plugin package that was moved to another directory | **Queue a restart** | The host says: the package was moved |
 | A host without hot reload | **Queue a restart** | No hot reload service can be found |
-| The file changed but the instance did not, after the reload | **Upgraded to a queued restart** (upgraded once only) | The hot reload did not really swap it; only a restart can |
+| The file changed but the instance did not, after the reload | **Reload** (the change is not live yet — no restart is queued) | The host replaces a package whose files changed on disk at the next recomposition; a restart would load the very same files, so it cannot help |
 | The installed copy and the source directory do not match | **Reinstall first — no queued restart** | A restart would load the very same stale copy |
 | The interface-artifact graph cannot be read | **Reload + a coarse refresh decision** (refresh if any plugin was swapped); the answer says it was a coarse one | Nothing is known about whether the artifacts changed, so it plays it safe |
 

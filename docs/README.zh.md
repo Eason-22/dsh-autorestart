@@ -452,7 +452,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 `node --test plugins/dsh-autorestart/test` 会以 `MODULE_NOT_FOUND` 失败；脚本传的是 glob
 `plugins/dsh-autorestart/test/*.test.mjs`。
 
-**1672** 个用例，**1672 通过 / 0 失败**——2026-12-09 本机用随附的 Node 实测（**本版最终读数**；这一轮新增了
+**1679** 个用例，**1679 通过 / 0 失败**——2026-12-09 本机用随附的 Node 实测（**本版最终读数**；这一轮新增了
 `test/window-state.test.mjs`，原始输出**没有入库**到 `docs/measurements/`，本段就是它的出处）。
 2026-12-07 那一轮是 **1612 个用例、1612 通过 / 0 失败**，记在
 [`docs/measurements/2026-12-07-web-verify-did-history.md`](measurements/2026-12-07-web-verify-did-history.md)

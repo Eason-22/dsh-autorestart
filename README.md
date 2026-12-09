@@ -517,7 +517,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 glob patterns, so `node --test plugins/dsh-autorestart/test` fails with `MODULE_NOT_FOUND`. The script passes
 the glob `plugins/dsh-autorestart/test/*.test.mjs` instead.
 
-The suite was last run on 2026-12-09 with the bundled Node: `tests 1672 / pass 1672 / fail 0` — this round
+The suite was last run on 2026-12-09 with the bundled Node: `tests 1679 / pass 1679 / fail 0` — this round
 adds `test/window-state.test.mjs`, and its raw output is **not filed** in `docs/measurements/`, so this
 paragraph is where that reading comes from.
 The round before it (2026-12-07) read `tests 1612 / pass 1612 / fail 0`, written down in

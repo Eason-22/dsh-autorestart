@@ -21,6 +21,12 @@
  *   7. `failed`          - the reload threw.
  *   8. `failed`          - the restart could not be queued.
  *
+ * AND ONE WORDING THAT HAD TO CHANGE (2026-12-09): when the reload swapped
+ * nothing, the answer used to add "这类改动常常要重启才生效", and the caller
+ * queued a second restart that was later withdrawn. That branch now says there
+ * is nothing to swap - and it never asks for a restart, in the reason or in the
+ * next step. The wording is pinned, so it cannot creep back in.
+ *
  * AND THE SHAPE OF EVERY ANSWER: exactly seven keys, in the order the tool's
  * output schema declares them. The schema is strict (`additionalProperties:
  * false`), so ONE key too many makes the whole answer invalid while the
@@ -213,6 +219,57 @@ test('reloaded: the reload finished and nothing is left over', async () => {
   assert.match(answer.reason, /生效|换掉/, 'the reason says what happened')
   assert.match(answer.nextStep, /生效/, 'the next step says the change is live')
   assert.deepEqual(written, ['checkpoint'], 'the checkpoint is written before the answer')
+})
+
+// ---------------------------------------------------------------------------
+// ①·b reloaded, AND NOTHING WAS SWAPPED
+// ---------------------------------------------------------------------------
+//
+// USER REPORT (2026-12-09): the answer used to add "这类改动常常要重启才生效"
+// to this branch, and the caller queued a second restart that was later
+// withdrawn. A reload that swapped nothing means the host found nothing newer
+// on disk than the copies it holds - so there is nothing left to apply, and a
+// restart cannot help either way.
+//
+// So the WORDS are pinned here: the answer says what happened, and it does NOT
+// ask for a restart - neither in the reason nor in the next step.
+
+test('reloaded: nothing was swapped, and the answer does not push for a restart', async () => {
+  const loader = fakeLoader([loaderEntry('alpha', 1, 'C:/plugins/dsh-alpha/index.js')])
+  const hmr = fakeHmr({ reconcile: async () => ({ pending: [], restartReason: null }) })
+  const { router, queued } = makeRouter({ hmr, loader })
+
+  const answer = await router.apply({ changes: ['client-code'] })
+
+  assertAnswerShape('reloaded (nothing swapped)', answer)
+  assert.equal(answer.action, 'reloaded', 'a reload that swapped nothing is still a reload')
+  assert.deepEqual(answer.replaced, [], 'no plugin changed its instance')
+  assert.deepEqual(answer.pending, [], 'the host left nothing over')
+  assert.equal(answer.restartReason, null, 'the host gave no host-wide reason')
+  assert.deepEqual(queued, [], 'no restart is queued')
+
+  // WHAT IT SAYS: there is nothing to swap, and a restart is not needed.
+  assert.match(answer.reason, /这次没有可换的东西/, 'the reason says there is nothing to swap')
+  assert.match(answer.reason, /不需要重启/, 'the reason says a restart is not needed')
+
+  // WHAT IT DOES NOT SAY: none of the phrases that used to push the caller
+  // into a second restart.
+  for (const urging of ['重启才生效', '再调一次', '指定 mode', '手动重启', '排队重启']) {
+    assert.ok(
+      !answer.reason.includes(urging),
+      `the reason does not push for a restart (no "${urging}")`,
+    )
+  }
+
+  // THE ONLY MENTION OF A RESTART IS THE ONE THAT SAYS IT IS NOT NEEDED.
+  const withoutTheAllowed = answer.reason.split('不需要重启').join('')
+  assert.ok(
+    !withoutTheAllowed.includes('重启'),
+    'the reason mentions a restart only to say that it is not needed',
+  )
+
+  // AND THE NEXT STEP MUST NOT ASK FOR ONE EITHER.
+  assert.ok(!answer.nextStep.includes('重启'), 'the next step does not mention a restart')
 })
 
 // ---------------------------------------------------------------------------
@@ -663,9 +720,11 @@ test('serviceOf never throws, not even for a context that refuses the property',
  * @param {boolean} [options.manifestChanged] the installed manifest was written AFTER this process started
  * @param {boolean} [options.staleEntry] the installed copy's ENTRY FILE holds other bytes than the source's
  *        (the host runs the copy; the user edited the source)
+ * @param {boolean} [options.linked] the dependency is a link: install - the installed path IS the source
+ *        directory (a junction), so the two hold THE SAME BYTES and there is no drift
  * @returns {{ profileDir: string, sourceDir: string, installedDir: string, cleanup: () => void }}
  */
-function fakeProfile({ manifestChanged = false, staleEntry = false } = {}) {
+function fakeProfile({ manifestChanged = false, staleEntry = false, linked = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-apply-profile-'))
   const profileDir = path.join(root, 'profile')
   const sourceDir = path.join(root, 'dsh-fake')
@@ -673,6 +732,14 @@ function fakeProfile({ manifestChanged = false, staleEntry = false } = {}) {
   fs.mkdirSync(installedDir, { recursive: true })
   fs.mkdirSync(path.join(sourceDir, 'lib'), { recursive: true })
   fs.mkdirSync(path.join(installedDir, 'lib'), { recursive: true })
+  if (linked) {
+    // A link: install: the installed path IS the source directory - a
+    // junction, exactly what a real link: install looks like. The host runs
+    // the source, so editing the source in place is what the host has to
+    // pick up, and there is no drift to report.
+    fs.rmSync(installedDir, { recursive: true, force: true })
+    fs.symlinkSync(sourceDir, installedDir, 'junction')
+  }
   fs.writeFileSync(path.join(profileDir, 'package.json'), JSON.stringify({
     name: 'fake-profile',
     version: '1.0.0',
@@ -877,4 +944,97 @@ test('failed: a bare refusal (no reason at all) is a failure too', async () => {
   assert.equal(state.reloads, 0)
   assert.doesNotMatch(answer.reason, /已经排着一次重启/, 'no restart is claimed')
   assert.match(answer.nextStep, /请让用户手动重启宿主/, 'the next step asks for a manual restart')
+})
+
+// ---------------------------------------------------------------------------
+// ⑪ THE STALE FACT IS CHECKED - AND IT IS NOT A RESTART (2026-12-09)
+// ---------------------------------------------------------------------------
+//
+// TWO THINGS WENT WRONG, AND BOTH OF THEM ARE PINNED HERE.
+//
+// 1. THE CHECK NEVER RAN. `changedSinceLastLook()` asks which plugins the
+//    host loaded, and it refuses to compare anything when it is not told -
+//    and the call site did not tell it. So "the disk did not change" was
+//    said about a file that HAD changed.
+//
+// 2. THE STALE FACT WAS A SECOND RESTART ENTRY. The host's own document
+//    (dsh-hmr) says the opposite: a package whose files changed on disk is
+//    replaced at the NEXT recomposition - "会在下一次此类重新组合时生效，无需
+//    重启" - and a restart would load the very same files, so it cannot help.
+//
+// SO: the check really runs, the answer says what the check found, and no
+// restart is queued for a package that was edited in place.
+
+test('reloaded: a linked package edited in place is not live yet, and no restart is queued', async () => {
+  const profile = fakeProfile({ linked: true })
+  const { hmr, state } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-stale', 1, path.join(profile.installedDir, 'index.js'))])
+  const { router, queued } = makeRouter({ hmr, loader })
+
+  const answer = await withProfile(profile, async () => {
+    // CALL 1: nothing is edited yet. This call remembers what the host runs.
+    const first = await router.apply({ changes: ['client-code'] })
+    assert.equal(first.action, 'reloaded', 'the first call is an ordinary reload')
+
+    // THE USER EDITS THE LINKED PACKAGE'S SOURCE IN PLACE.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    fs.writeFileSync(path.join(profile.sourceDir, 'index.js'), 'export default { edited: true }\n')
+
+    // CALL 2: the host has not recomposed, so the reload swaps nothing - but
+    // the disk is newer than the code that runs.
+    return router.apply({ changes: ['client-code'] })
+  })
+
+  assertAnswerShape('reloaded (the disk is newer than the code)', answer)
+  assert.equal(answer.action, 'reloaded', 'the reload finished, and no module needs a new process')
+  assert.deepEqual(answer.replaced, [], 'the reload swapped nothing')
+  assert.deepEqual(answer.pending, [])
+  assert.equal(answer.restartReason, null)
+  assert.deepEqual(queued, [], 'no restart is queued: the host swaps it at the next recomposition')
+  assert.equal(state.reloads, 2, 'both calls went through the hot reload')
+
+  // WHAT IT SAYS: the disk is newer, and the host will swap it.
+  assert.match(answer.reason, /磁盘上的文件比现在跑着的代码新/, 'the reason says the disk is newer than the code')
+  assert.match(answer.reason, /下一次重新组合/, 'the reason says the host swaps it at the next recomposition')
+
+  // WHAT IT DOES NOT SAY: the two claims that were wrong.
+  assert.doesNotMatch(answer.reason, /磁盘上没变/, 'the reason never says the disk did not change')
+  assert.doesNotMatch(answer.reason, /已经生效/, 'the reason never claims the change took effect')
+  assert.doesNotMatch(answer.nextStep, /已经生效/, 'the next step never claims it either')
+  assert.match(answer.nextStep, /还没换上/, 'the next step says it is not live yet')
+})
+
+test('reloaded: when the check cannot run, the answer says that this round did not check', async () => {
+  // A PROFILE THAT IS NOT THERE: the check has no directory to compare, so
+  // it cannot say anything about the disk. The answer must say THAT - not
+  // pretend the change is live, and not pretend the disk did not change.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-apply-noprofile-'))
+  const previous = process.env.DSH_PROFILE_DIR
+  const previousProfile = process.env.DSH_PROFILE
+  process.env.DSH_PROFILE_DIR = path.join(root, 'no-such-profile')
+  // The profile is also looked up as <DSH_HOME>/profiles/<DSH_PROFILE>, so
+  // that door is closed too - otherwise the check would find the real
+  // profile of this machine and the test would say nothing.
+  delete process.env.DSH_PROFILE
+  const { hmr } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-unchecked', 1, 'C:/plugins/dsh-fake/index.js')])
+  const { router, queued } = makeRouter({ hmr, loader })
+
+  try {
+    const answer = await router.apply({ changes: ['client-code'] })
+
+    assertAnswerShape('reloaded (the check could not run)', answer)
+    assert.equal(answer.action, 'reloaded', 'the reload finished')
+    assert.deepEqual(queued, [], 'nothing is queued')
+    assert.match(answer.reason, /没有检查/, 'the reason says this round did not check')
+    assert.doesNotMatch(answer.reason, /磁盘上没变/, 'the reason does not claim the disk did not change')
+    assert.doesNotMatch(answer.reason, /已经生效/, 'the reason does not claim the change took effect')
+    assert.doesNotMatch(answer.nextStep, /已经生效/, 'the next step does not claim it either')
+  } finally {
+    if (previous === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = previous
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

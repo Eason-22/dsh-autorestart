@@ -6,6 +6,8 @@
 
 桌面客户端每次都按写死的 1280x820 打开主窗口，从不把你选好的尺寸写回去。这个能力从 `dsh-window-state` 并进本插件：**窗口位置、尺寸、最大化状态**在下次启动时照旧回来。
 
+**窗口立即恢复，不再延迟**：以前要等插件自身启动完成才恢复，现在模块加载的那一刻就一次性恢复；之后 `apply` 起的常驻 helper 凭标记只做观察和保存，不会把你后来手动调整的尺寸再改回去。
+
 - **默认开启、零配置**：没有新增任何配置项，也没有开关能把它关掉。
 - **只有 Windows 桌面客户端有**：判定要同时满足两件事——平台是 Windows，且宿主是桌面壳拉起来的那个（IPC 通道 `process.send`）。托管 `dsh web` 没有这条通道，macOS / Linux 的桌面客户端平台就不是 Windows。**这两种情况下不注册、不写文件、不报错。**
 - **旧插件写的记录自动迁移**：老 `dsh-window-state` 把窗口记在 harness home（`~/.dsh/desktop-window-state.json`）。本插件第一次启动、自己还没有文件而老文件在时，读它、写进自己的 state 目录，然后把老文件**改名**成 `desktop-window-state.json.migrated`（**不删除**；改名是为了第二次启动不再重复迁移）。已经叫 `.migrated` 的那份也会被读进来。
@@ -36,6 +38,8 @@ README 里对外写的两条旧规则也同步改了（齿轮表与路由表各�
 This release folds the window memory into this plugin, and it makes the answer of "make it take effect" tell the truth in the case where the hot reload swapped nothing.
 
 1. **The window of the desktop client is remembered now — on Windows only.** The client opens its main window at a hard-coded 1280x820 every time and never writes the size you chose back. This plugin writes the position, the size and the maximized state down and puts them back on the next launch — **on by default, nothing to configure**.
+
+   **The window is restored immediately, with no delay**: it used to come back only after the plugin itself had started, and now it is restored once, the moment the module is loaded, while the long-lived helper started by `apply` sees the marker and only watches and saves, so a size you adjust afterwards is not put back.
    - **Windows desktop client only**: two things have to hold — the platform is Windows, and the host is the one the desktop shell started (the IPC channel `process.send`). A hosted `dsh web` has no such channel, and the macOS and Linux desktop clients are not Windows to begin with. **In both cases the feature does not register, writes no file and complains about nothing.**
    - **The old plugin's record is taken over once**: the old `dsh-window-state` kept the window in the harness home (`~/.dsh/desktop-window-state.json`). On the first start of this plugin — when it has no file of its own yet and the old one is there — the old file is read, written into the plugin's state directory, and then **renamed** to `desktop-window-state.json.migrated` (**not deleted**; the rename is what keeps a second start from taking it over again). A file that already carries the `.migrated` name is read as well.
    - **Which file is the one that counts**: the one in the plugin's state directory — `desktop-window-state.json` (by default `~/.dsh/storages/dsh-autorestart/`; a custom `stateFile` moves the whole directory with it). From then on only that file is read and written; the old one in the harness home is a leftover backup and is never read again.

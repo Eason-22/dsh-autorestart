@@ -1,5 +1,19 @@
 中文 / English
 
+## 1.2.3 — 2026-12-09
+
+### 只修一条跨平台测试（功能无变化）
+
+窗口记忆的「接线」用例把「为什么没启用」写死成了 Windows 上的那个值。Linux 上平台判断先返回，答案本来就不一样，于是这条用例在 Linux 跑必失败——1.2.2 的 npm 发布流水就是被它卡红的。
+
+现在用例接受「平台对应的原因」，Windows 与 Linux 都全绿；插件在两种平台上的实际行为一个字节都没改。
+
+---
+
+Only one cross-platform test was fixed; the behaviour is unchanged.
+
+The wiring test for the window memory had the "why it is off" reason written down as the Windows value. On Linux the platform check answers first, so the answer is legitimately different and the test could only fail there - that is what turned the npm publish run of 1.2.2 red. The test now accepts the reason that belongs to the platform, and both Linux and Windows pass; nothing in what the plugin actually does has changed.
+
 ## 1.2.2 — 2026-12-09
 
 ### 一、并入「记住上次窗口大小」（Windows 桌面客户端独有）

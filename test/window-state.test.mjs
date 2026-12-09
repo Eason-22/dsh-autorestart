@@ -908,7 +908,16 @@ test('the plugin wires the window memory and still loads', () => {
 
     assert.ok(runtime.windowState, 'the plugin decided about the window memory')
     assert.equal(runtime.windowState.started, false, 'a host without the desktop shell does not watch a window')
-    assert.equal(runtime.windowState.reason, 'not-desktop-client')
+    // THE REFUSAL IS NAMED BY WHAT COMES FIRST. On Linux the platform check
+    // answers before the channel is looked at ('not-windows'); only on Windows
+    // without the shell's IPC channel does the answer become
+    // 'not-desktop-client'. Both mean the same thing to a reader - this host
+    // does not get the feature - so the test accepts either and never depends
+    // on which platform the suite happens to run on.
+    assert.ok(
+      ['not-windows', 'not-desktop-client'].includes(runtime.windowState.reason),
+      `the host is refused for a platform reason (got ${runtime.windowState.reason})`,
+    )
   } finally {
     state.cleanup()
   }

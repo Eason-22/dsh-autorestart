@@ -9,7 +9,7 @@ Restart DeepSeek Harness without losing the work that is currently running.
 
 Chinese version: [README.zh.md](docs/README.zh.md)
 
-Current version: **1.2.0**
+Current version: **1.2.2**
 
 ## What it does
 
@@ -40,6 +40,8 @@ The other half of that: on a host with **no way to restart at all**, the plugin 
 There is also a **countdown shutdown**: a moon button at the bottom of the sidebar waits for every conversation to finish, counts down on screen, and powers the machine off.
 
 **4. It stops asking you questions once you have gone.** While that countdown shutdown is armed, the tools that ask you to decide something are held back: the model is told you are away, that the question belongs in the reply body, and that it should carry on with what you already approved. Turn the switch off and nothing is held back. Only the ask-type tools are affected — writing files, running commands and delegating work pass untouched — and it adds nothing permanent to a conversation: the only text is the one line a blocked question gets back.
+
+**And it remembers the window of the desktop client.** The client opens its main window at a hard-coded 1280x820 every time and never writes the size you chose back. This plugin writes the position, the size and the maximized state down and puts them back on the next launch — on by default, nothing to configure. It runs in the **Windows desktop client only**: on Windows, inside the desktop client the shell starts. A hosted `dsh web` has no window to remember, and the macOS and Linux desktop clients are not Windows to begin with — in all of those cases the feature **does not register, writes no file and complains about nothing**. [The details](#the-window-of-the-desktop-client--position-size-and-maximized-state).
 
 ## What it does not do
 
@@ -256,8 +258,69 @@ Both probes are read-only: one `GET`, no body, no retry, nothing is written.
 | `~/.dsh/storages/dsh-autorestart/last-sleep.json` | When and why the last shutdown intent was cleared (`at` / `reason` / `armedAt` / `countdownSeconds`) |
 | `~/.dsh/storages/dsh-autorestart/last-restart-verdict.json` | The **most recent** restart verdict: whether it succeeded, how long it took, and whether the process changed (the `bootId` before and after) |
 | `~/.dsh/storages/dsh-autorestart/restart-history.jsonl` | **The restart ledger**: one line per restart event, keeping at most 200 entries / 1 MB. Each line carries whether the process actually changed and which request it settles |
+| `~/.dsh/storages/dsh-autorestart/desktop-window-state.json` | **The geometry of the desktop window**: position, size and maximized state (desktop client only) |
 
 **How to use the ledger**: to find any run that claimed success while the process never changed, look at `falseSuccess` on each line — `true` means exactly that. The three answers are kept apart: changed (`true`) / **not changed** (`false`) / **cannot tell** (`null`, e.g. still queued, or the host reported no pid). **"Cannot tell" is deliberately not "not changed"**: turning "don't know" into "didn't happen" would just manufacture a new false conclusion.
+
+### The window of the desktop client — position, size and maximized state
+
+The desktop client opens its main window at a hard-coded 1280x820 every time, and it never writes the size
+you chose back. This plugin remembers it: **the position, the size and the maximized state come back the
+next time the app starts.** There is nothing to configure — it is on by default, and no setting turns it
+off or on.
+
+**It runs in the Windows desktop client only.** Two things have to hold: the platform must be Windows, and
+the host must be the one the desktop shell started — the signal is the IPC channel that shell gives the
+Host it starts (`stdio: […, 'ipc']`). A hosted `dsh web` has no such channel — not even when the very same
+Electron binary starts it, because that path spawns the Host as a plain child process — and the macOS and
+Linux desktop clients are not Windows to begin with. So a web instance, and a desktop client that is not on
+Windows, neither register, nor write the helper, nor start it, and load exactly as before. Nothing here is
+guessed from a port, an environment variable or a file name.
+
+| | |
+|---|---|
+| **The file** | `desktop-window-state.json` in the plugin's state directory (`~/.dsh/storages/dsh-autorestart/` by default; a custom `stateFile` moves the whole directory with it) |
+| **The format** | `{ "rect": { "x": 120, "y": 80, "width": 1600, "height": 1000 }, "maximized": false, "dpi": 96, "savedAt": "2026-12-09T02:58:10.732Z" }` |
+| `rect` | the rectangle in screen pixels, or `null` when the window was only ever seen maximized |
+| `maximized` | `true` when the window was maximized. It is restored **on its own**, even when there is no `rect` — a window you always keep maximized has no normal size to restore, and it still comes back maximized |
+| `dpi` | the scale the rectangle was measured at (96 = 100 %) |
+| `savedAt` | when the geometry was written (UTC) |
+| **The helper** | `window-state-helper.ps1` in the same directory. It is written when it is missing, rewritten when it changes, and it goes away with the state directory |
+| **How the window is watched** | one Windows PowerShell helper — Windows PowerShell 5.1 ships with Windows, so nothing is installed and nothing is compiled. It finds the window of the shell that started the Host (by its process id), applies the remembered geometry before the window is shown, and writes the geometry back whenever it changes |
+| **When the helper leaves** | it watches the window of the host that started it, so it leaves when that host is gone (it is given the host's process id and asks on every round) — and when the window was missing 120 times in a row (the window is created a moment after the host starts, so a missing window is normal for a while) |
+
+**The geometry of the old `dsh-window-state` plugin is taken over once.** That plugin kept the window in
+the harness home (`~/.dsh/desktop-window-state.json`). On the first start of this plugin — when it has no
+file of its own yet and the old one is there — the old file is read, written into the plugin's state
+directory and then **renamed** to `desktop-window-state.json.migrated`. The old file is **not deleted**
+(you may want it back); the rename is what keeps a second start from taking it over again. A file that
+already carries the `.migrated` name is taken over from there — whichever step put it aside, the geometry
+in it still comes over.
+
+**Which file is the one that counts: the one in the plugin's state directory**
+(`~/.dsh/storages/dsh-autorestart/desktop-window-state.json`). From then on this plugin writes and reads
+only that file; the old one in the harness home is a leftover backup and is never read again. A maximized
+window travels over as well: the old file may hold `rect: null` with `maximized: true`, and that state
+still restores the maximized window on the next launch.
+
+**When it cannot work, it says so and steps aside.** No state directory, no PowerShell, a helper that
+cannot be written or started — each of those is reported in the log, and the plugin loads exactly as
+before. A window that is not there yet is not an error either: the helper keeps looking until it shows
+up.
+
+**Measured on the real desktop client** (the window was watched by the helper, the readings are the
+window's own bounds before and after):
+
+| | Reading |
+|---|---|
+| The window before | `BOUNDS=300,200,900,650 ZOOMED=0 OWNER_PID=13400` |
+| The remembered geometry (seeded `700x500` at `100,100`) | `{"rect":{"x":100,"y":100,"width":700,"height":608},"maximized":false,"dpi":96,"savedAt":"2026-12-09T03:07:30.8977930Z"}` |
+| The window after | `BOUNDS=100,100,700,608 ZOOMED=0 OWNER_PID=13400` — the window really moved and was really sized (the height is the shell's own minimum of 600 plus the frame) |
+| A small window (640 px wide, below the 900 px the image-name fallback needs) | found through the process id of the shell: `{"rect":{"x":50,"y":50,"width":640,"height":608},"maximized":true,"dpi":96,"savedAt":"2026-12-09T03:12:36.8040920Z"}` |
+| The remembered maximized state | `ZOOMED=0` → `ZOOMED=1` — the window came back maximized |
+
+The `OWNER_PID` is the pid of the Electron shell that owns the window, and it is the same pid the
+plugin hands to the helper as `-ParentPid`: the Host runs as a child of that shell.
 
 ## About that backup
 

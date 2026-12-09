@@ -1,5 +1,54 @@
 中文 / English
 
+## 1.2.2 — 2026-12-09
+
+### 一、并入「记住上次窗口大小」（Windows 桌面客户端独有）
+
+桌面客户端每次都按写死的 1280x820 打开主窗口，从不把你选好的尺寸写回去。这个能力从 `dsh-window-state` 并进本插件：**窗口位置、尺寸、最大化状态**在下次启动时照旧回来。
+
+- **默认开启、零配置**：没有新增任何配置项，也没有开关能把它关掉。
+- **只有 Windows 桌面客户端有**：判定要同时满足两件事——平台是 Windows，且宿主是桌面壳拉起来的那个（IPC 通道 `process.send`）。托管 `dsh web` 没有这条通道，macOS / Linux 的桌面客户端平台就不是 Windows。**这两种情况下不注册、不写文件、不报错。**
+- **旧插件写的记录自动迁移**：老 `dsh-window-state` 把窗口记在 harness home（`~/.dsh/desktop-window-state.json`）。本插件第一次启动、自己还没有文件而老文件在时，读它、写进自己的 state 目录，然后把老文件**改名**成 `desktop-window-state.json.migrated`（**不删除**；改名是为了第二次启动不再重复迁移）。已经叫 `.migrated` 的那份也会被读进来。
+- **哪份是准的**：插件 state 目录里的那一份 —— `desktop-window-state.json`（默认 `~/.dsh/storages/dsh-autorestart/`，自定义 `stateFile` 会带着走）。从那以后只读写这一份，老 home 里那份成了备份，不再被读。
+- **存的是什么**：`desktop-window-state.json` 记 `{"rect":{"x","y","width","height"},"maximized":bool,"dpi":int,"savedAt":iso}`（`rect` 为 `null` 表示只见过最大化状态）；`window-state-helper.ps1` 是旁挂的观测 helper，用的是 Windows 自带的 PowerShell 5.1，不用装任何东西。
+- **起不来时不挡路**：没有 state 目录、写不出 helper、起不来 helper、没有 PowerShell —— 各记一条日志，插件照常加载。
+
+### 二、热重载什么都没换掉时，不再劝重启，也不再谎报「已生效」
+
+这一档的回答以前会加一句「这类改动常常要重启才生效」，调用方照着又排了一次重启（那次重启后来被撤回了）。现在回答按**检查结果**说话：
+
+- **磁盘上的文件比跑着的代码新**：改动**还没生效**，但宿主会在**下一次重新组合**时把它换上（原地改过的包就是这么生效的），所以**不需要重启**。
+- **检查跑不起来**（这台宿主的 profile 目录问不出来之类）：明说「**这一轮没有检查**改动是不是已经在跑」，不再假装改动已经生效。
+- **检查跑了、没发现问题**：才说「改动已经生效」。
+
+这里还藏着一个真缺陷，一并修掉：那个「改动是不是真的换掉了」的检查**从来没有真的跑过**——调用时没有告诉它宿主加载了哪些插件，它在第一个守卫就退回来了，于是「磁盘上没变」是照一个没跑过的检查下的结论。现在它拿得到插件名单，检查真的跑起来了。
+
+### 三、删掉「文件变了、实例没换 → 排队重启」这个第二入口
+
+以前这一条会**升级成排队重启**，而同一段话里还写着「不需要重启」——两句话互相打架，调用方没法照做。
+
+按宿主自己的文档（`dsh-hmr`）：**原地改过的包会在下一次重新组合时生效，不需要重启**；重启只会加载同一批文件，帮不上忙。所以这条排队逻辑整条删掉，**路由只剩一处判定**：要不要换进程由宿主说（`pending` / `restartReason` / 清单在本进程启动后被改过），插件不再自己加一条。
+
+README 里对外写的两条旧规则也同步改了（齿轮表与路由表各一处）。
+
+---
+
+This release folds the window memory into this plugin, and it makes the answer of "make it take effect" tell the truth in the case where the hot reload swapped nothing.
+
+1. **The window of the desktop client is remembered now — on Windows only.** The client opens its main window at a hard-coded 1280x820 every time and never writes the size you chose back. This plugin writes the position, the size and the maximized state down and puts them back on the next launch — **on by default, nothing to configure**.
+   - **Windows desktop client only**: two things have to hold — the platform is Windows, and the host is the one the desktop shell started (the IPC channel `process.send`). A hosted `dsh web` has no such channel, and the macOS and Linux desktop clients are not Windows to begin with. **In both cases the feature does not register, writes no file and complains about nothing.**
+   - **The old plugin's record is taken over once**: the old `dsh-window-state` kept the window in the harness home (`~/.dsh/desktop-window-state.json`). On the first start of this plugin — when it has no file of its own yet and the old one is there — the old file is read, written into the plugin's state directory, and then **renamed** to `desktop-window-state.json.migrated` (**not deleted**; the rename is what keeps a second start from taking it over again). A file that already carries the `.migrated` name is read as well.
+   - **Which file is the one that counts**: the one in the plugin's state directory — `desktop-window-state.json` (by default `~/.dsh/storages/dsh-autorestart/`; a custom `stateFile` moves the whole directory with it). From then on only that file is read and written; the old one in the harness home is a leftover backup and is never read again.
+   - **What is stored**: `desktop-window-state.json` holds `{"rect":{"x","y","width","height"},"maximized":bool,"dpi":int,"savedAt":iso}` (`rect` is `null` when the window was only ever seen maximized), and `window-state-helper.ps1` is the side-car helper that watches the window — it uses the PowerShell 5.1 that ships with Windows, so nothing is installed and nothing is compiled.
+   - **When it cannot work, it steps aside**: no state directory, a helper that cannot be written or started, no PowerShell — each of those is reported in the log, and the plugin loads exactly as before.
+2. **A reload that swapped nothing no longer urges a restart, and no longer claims the change took effect.** The answer used to add "这类改动常常要重启才生效" (changes like this often need a restart to take effect), and the caller queued a second restart that was later withdrawn. Now the answer follows the check:
+   - **the files on disk are newer than the code that runs**: the change is **not live yet**, and the host puts it in place at the **next recomposition** (that is how a package edited in place takes effect), so **no restart is needed**;
+   - **the check could not run** (this host's profile directory could not be asked): the answer says that **this round did not check** whether the change is live, instead of claiming that it took effect;
+   - **the check ran and found nothing**: only then does it say the change took effect.
+
+   A real defect went with it: the "did the reload really swap the instance" check **had never run** — it was not told which plugins the host had loaded, so it returned at its first guard, and "the disk did not change" was a conclusion drawn from a check that had never run. It gets the plugin list now, and the check really runs.
+3. **The second restart entry is gone: "the file changed but the instance did not" no longer becomes a queued restart.** The same answer used to say both that no restart was needed and that one was queued — the caller could not act on that. The host's own document says it straight (`dsh-hmr`): a package that was edited in place takes effect at the **next recomposition, no restart**, and a restart would load the very same files, so it cannot help. That queueing logic is deleted, and **the routing decides in one place**: a new process is needed when the host says so (`pending` / `restartReason` / a manifest written under this process). The two places in the README that still wrote the old rule were corrected as well (the gear table and the routing table).
+
 ## 1.2.1 — 2026-12-08
 
 ### 一、删掉「每回合注入」的那段系统提示

@@ -476,7 +476,21 @@ test('a normal session is still re-armed after the boot', async () => {
 // 4. the /handoff route
 // ---------------------------------------------------------------------------
 
-test('the handoff route requires the same authentication as the health route', async () => {
+// WHY THIS TEST CHANGED (2026-12-12): the host removed the connection service
+// in DSH v0.2.2-rc.2, so the plugin no longer implements an admission of its
+// own for this route. The AUTHENTICATION IS THE HOST'S NOW: the route DECLARES
+// what it needs (`auth: 'required'`) and the host refuses an unauthenticated
+// request before the handler is reached. The health route next door stays
+// `anonymous` because local processes (the restart watcher, `waitForHealthyInstance`)
+// poll it without a cookie.
+//
+// So the old assertion ("the handoff route refuses a remote peer with 403
+// loopback-only, and lets an admitted browser through") described a mechanism
+// that no longer exists. What is true now:
+//   - the handoff route is `required` and the health route is `anonymous`;
+//   - the plugin itself does NOT refuse a remote peer any more (there is no
+//     loopback gate left on a route the host already authenticated).
+test('the handoff route asks the host for authentication, and the health route does not', async () => {
   const { file } = tempStateFile('route')
   const source = fakeSession({
     contextWindow: 128_000,
@@ -490,19 +504,27 @@ test('the handoff route requires the same authentication as the health route', a
   apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true })
   const route = fake.routes.find((entry) => entry.path === '/__dsh_autorestart/handoff')
   assert.ok(route, 'the handoff route must be registered next to the health route')
+  const health = fake.routes.find((entry) => entry.path === '/__dsh_autorestart/health')
+  assert.ok(health, 'the health route must be registered next to the handoff route')
 
-  // A remote peer that is neither loopback nor admitted is refused.
-  const refused = fakeResponse()
-  route.handler(fakeRequest({ sessionId: 'sess-old' }, { remoteAddress: '203.0.113.7' }), refused)
-  await settle()
-  assert.equal(refused.statusCode, 403)
-  assert.equal(refused.body, '{"ok":false,"error":"loopback-only"}')
+  assert.equal(route.auth, 'required', 'the handoff route changes state: the host must authenticate it')
+  assert.equal(health.auth, 'anonymous', 'the health route is read by local processes that carry no cookie')
 
-  // A non-POST request is refused.
+  // A non-POST request is refused — the method check is still the plugin's.
   const wrongMethod = fakeResponse()
   route.handler(fakeRequest({ sessionId: 'sess-old' }, { method: 'GET' }), wrongMethod)
   await settle()
   assert.equal(wrongMethod.statusCode, 405)
+
+  // A remote peer is NOT refused by the plugin any more: the host already
+  // authenticated the request before the handler ran. The answer is the
+  // ordinary business answer, not a 403 `loopback-only`.
+  const remote = fakeResponse()
+  route.handler(fakeRequest({ sessionId: 'sess-old' }, { remoteAddress: '203.0.113.7' }), remote)
+  await settle()
+  assert.notEqual(remote.statusCode, 403, 'the plugin does not do a loopback gate of its own any more')
+  assert.equal(remote.statusCode, 200)
+  assert.equal(JSON.parse(remote.body).ok, true)
 
   // Loopback (the same admission the health route gives) succeeds.
   const accepted = fakeResponse()
@@ -513,24 +535,6 @@ test('the handoff route requires the same authentication as the health route', a
   assert.equal(payload.ok, true)
   assert.ok(payload.sessionId)
   assert.ok(payload.carriedChars > 0)
-
-  // A browser request the connection service admits is allowed through as well.
-  const admitted = tempStateFile('route-admitted')
-  const allowed = makeFake({
-    agents: [fakeAgent('sess-old')],
-    services: {
-      connection: { requestRejection: () => undefined },
-      sessions: { get: (id) => (String(id) === 'sess-old' ? source : undefined) },
-    },
-    withRoutes: true,
-  })
-  apply(allowed.ctx, { stateFile: admitted.file, recoveryDelayMs: 0, enabled: true })
-  const admittedRoute = allowed.routes.find((entry) => entry.path === '/__dsh_autorestart/handoff')
-  const responded = fakeResponse()
-  admittedRoute.handler(fakeRequest({ sessionId: 'sess-old' }, { remoteAddress: '203.0.113.7' }), responded)
-  await settle()
-  assert.notEqual(responded.statusCode, 403, 'an admitted browser request is not refused')
-  assert.equal(responded.statusCode, 200)
 })
 
 // ---------------------------------------------------------------------------

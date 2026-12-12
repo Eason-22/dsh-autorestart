@@ -405,17 +405,49 @@ test('a state-changing route refuses a cross-site simple request with 415', asyn
   assert.equal({}.pendingResume, undefined)
 })
 
-test('the 403 loopback refusal still comes first', async () => {
+// WHY THIS TEST CHANGED (2026-12-12): the /recover route used to refuse a
+// remote peer with 403 `loopback-only` before anything else, so the order
+// ("403 first, not 415") was observable. That gate was the plugin's own
+// admission, and it is GONE: the host removed the connection service in DSH
+// v0.2.2-rc.2, so the route now declares `auth: 'required'` and the HOST
+// refuses an unauthenticated request before the handler is reached.
+//
+// What is still true, and what this test keeps pinning:
+//   1. the route declares that it needs an authenticated caller;
+//   2. the guard against the prototype pollution itself is untouched — a
+//      session id of `__proto__` is still refused with 400 `invalid-session-id`
+//      and NOTHING is written.
+test('the recover route asks the host for authentication, and still refuses a hostile session id', async () => {
   const { file } = tempStateFile('loopback')
   const fake = makeFake({ agents: [fakeAgent('sess-1')], withRoutes: true })
   apply(fake.ctx, { stateFile: file, recoveryDelayMs: 0, enabled: true })
 
   const route = routeEnding(fake.routes, '/recover')
-  const res = fakeResponse()
-  route.handler(fakeRequest({ sessionId: 'sess-1' }, { remoteAddress: '203.0.113.7', contentType: 'text/plain' }), res)
+  assert.equal(
+    route.auth,
+    'required',
+    'the recover route changes state: the host must authenticate it before the handler runs',
+  )
+
+  // THE POLLUTION GUARD (the assertion that matters and that stays):
+  // a session id of `__proto__` is refused, and the prototype of the process
+  // stays clean.
+  const hostile = fakeResponse()
+  route.handler(fakeRequest({ sessionId: '__proto__' }), hostile)
   await settle()
-  assert.equal(res.statusCode, 403, 'a remote peer is still refused with 403, not with 415')
-  assert.equal(res.body, '{"ok":false,"error":"loopback-only"}')
+  assert.equal(hostile.statusCode, 400, 'a hostile session id must be refused')
+  const payload = JSON.parse(hostile.body)
+  assert.equal(payload.ok, false)
+  assert.equal(payload.error, 'invalid-session-id')
+  assert.equal({}.pendingResume, undefined, 'the prototype of the process stays clean')
+  assert.equal({}.interrupted, undefined)
+
+  // And the cross-site simple request is still refused with 415 — the plugin
+  // still does THAT check itself.
+  const crossSite = fakeResponse()
+  route.handler(fakeRequest({ sessionId: 'sess-1' }, { contentType: 'text/plain' }), crossSite)
+  await settle()
+  assert.equal(crossSite.statusCode, 415, 'a cross-site simple request must be refused with 415')
 })
 
 test('a JSON request is still accepted by a state-changing route', async () => {

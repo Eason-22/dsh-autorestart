@@ -100,7 +100,9 @@ function createContext({ services = {} } = {}) {
   const ctx = {
     logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
     fiber: { state: 2 },
-    agents: { list: () => [], roots: () => [], get: () => undefined },
+    // `roots` is GONE: the host removed `AgentRegistry.roots()` in DSH
+    // v0.2.1-rc.3, so the fake does not pretend to offer it any more.
+    agents: { list: () => [], get: () => undefined },
     goals: { get: () => undefined, resume: () => undefined },
     tools: { register: () => () => {}, guard: () => () => {} },
     on: () => () => {},
@@ -274,12 +276,20 @@ function applyPendingRestart(label) {
   return { stateFile }
 }
 
+// WHY THE FIXTURE CHANGED (2026-12-12): the host removed `AgentRegistry.roots()`
+// in DSH v0.2.1-rc.3, so the plugin cannot ask "is this agent in the root list?"
+// any more. The root is recognized by the SESSION HEADER instead: a subagent
+// session carries `origin: 'subagent'`, a root session carries no origin (or
+// another one). The old fake `{ id: 'sess-sub' }` had no header at all, which
+// under the new rule means "we cannot tell" — and the deliberate answer to that
+// is "root" (see the rule below). So the fixture has to carry the header,
+// otherwise the test no longer tests what its name says.
 test('a SUBAGENT status report is recorded as the source that reset the window', () => {
   const { stateFile } = applyPendingRestart('reset-subagent')
-  const subagent = { id: 'sess-sub' }
+  const subagent = { id: 'sess-sub', session: { header: { origin: 'subagent' } } }
   const made = createEventContext({
     // The root list does NOT contain the subagent: exactly what a child session is.
-    agents: { list: () => [], roots: () => [], get: () => undefined },
+    agents: { list: () => [], get: () => undefined },
   })
   const runtime = apply(made.ctx, { stateFile, recoveryDelayMs: 0, enabled: true, settleMs: 60000 })
 
@@ -295,9 +305,10 @@ test('a SUBAGENT status report is recorded as the source that reset the window',
 
 test('a ROOT session status report is not marked as a subagent', () => {
   const { stateFile } = applyPendingRestart('reset-root')
+  // No session header at all: under the rule below that is a ROOT session.
   const root = { id: 'sess-root' }
   const made = createEventContext({
-    agents: { list: () => [root], roots: () => [root], get: () => root },
+    agents: { list: () => [root], get: () => root },
   })
   const runtime = apply(made.ctx, { stateFile, recoveryDelayMs: 0, enabled: true, settleMs: 60000 })
 
@@ -309,6 +320,77 @@ test('a ROOT session status report is not marked as a subagent', () => {
   assert.equal(recorded.quietResetIsSubagent, false, 'a root session is not a subagent')
   assert.equal(recorded.quietResetSessionId, 'sess-root')
 })
+
+/* ------------------------------------------------------------------ *
+ * THE ROOT-SESSION RULE, WRITTEN DOWN (2026-12-12).
+ *
+ * `AgentRegistry.roots()` was REMOVED from the host in DSH v0.2.1-rc.3, so
+ * the plugin asks the session header instead: an agent is a ROOT session
+ * unless its header says `origin: 'subagent'`.
+ *
+ * The fallback is DELIBERATE: `origin` of 'side' / 'rewind', an origin that is
+ * missing, and a session that is missing altogether all count as ROOT. When
+ * the plugin cannot tell a root from a subagent, restoring ONE session too
+ * many is harmless (the subagent resumes and finds its parent), while
+ * skipping every session would silently drop every resume.
+ * ------------------------------------------------------------------ */
+
+/** The cases of the rule, one per shape of the session header. */
+const ROOT_SESSION_CASES = [
+  {
+    name: 'a subagent session is NOT a root session',
+    agent: { id: 'sess-case', session: { header: { origin: 'subagent' } } },
+    isRoot: false,
+  },
+  {
+    name: 'a session without an origin IS a root session',
+    agent: { id: 'sess-case', session: { header: {} } },
+    isRoot: true,
+  },
+  {
+    name: 'a side session IS a root session',
+    agent: { id: 'sess-case', session: { header: { origin: 'side' } } },
+    isRoot: true,
+  },
+  {
+    name: 'a session without a session header at all IS a root session',
+    agent: { id: 'sess-case' },
+    isRoot: true,
+  },
+  {
+    name: 'a rewind session IS a root session',
+    agent: { id: 'sess-case', session: { header: { origin: 'rewind' } } },
+    isRoot: true,
+  },
+]
+
+for (const testCase of ROOT_SESSION_CASES) {
+  test(`the root-session rule: ${testCase.name}`, () => {
+    const { stateFile } = applyPendingRestart(`rule-${testCase.isRoot ? 'root' : 'sub'}`)
+    const made = createEventContext({ agents: { list: () => [], get: () => undefined } })
+    const runtime = apply(made.ctx, { stateFile, recoveryDelayMs: 0, enabled: true, settleMs: 60000 })
+
+    made.fire('agent/status', { agent: testCase.agent, status: 'running' })
+    runtime.tick()
+
+    // THE FIRST OBSERVABLE: the gate record says whether the reset came from
+    // a subagent.
+    const recorded = readGateRecord(stateFile)
+    assert.equal(recorded.quietResetIsSubagent, !testCase.isRoot, testCase.name)
+
+    // THE SECOND OBSERVABLE: a root session is checkpointed (its status
+    // report marks it running), a subagent is NOT — the plugin does not
+    // resurrect a child conversation on the next boot.
+    const written = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    const entry = written.sessions && written.sessions['sess-case']
+    if (testCase.isRoot) {
+      assert.ok(entry, 'a root session is checkpointed')
+      assert.equal(entry.running, true)
+    } else {
+      assert.equal(entry, undefined, 'a subagent is never checkpointed')
+    }
+  })
+}
 
 test('a queued inbox message is recorded as its own source', () => {
   const { stateFile } = applyPendingRestart('reset-inbox')

@@ -442,26 +442,362 @@ const RESTART_OUTCOME_FILE = 'restart-outcome.json'
  */
 const RESTART_REPORT_NAME = ROLLBACK_REPORT_NAME
 
+/* ------------------------------------------------------------------------- *
+ * THE ADMISSION OF A REQUEST — TWO HOST GENERATIONS, TWO RULES (2026-12-12).
+ *
+ * The host changed under this plugin, and the two generations differ in WHO
+ * admits a request:
+ *
+ *   - DSH 0.2.2-rc.2 (the hosted `dsh web`): the host IGNORES the `auth`
+ *     field of a route. It does have a CONNECTION SERVICE — the part of the
+ *     host that knows who is talking to it — and that service answers a
+ *     refusal (`requestRejection`) when the request is not an authenticated
+ *     browser request. THAT is the gate of a request on such a host, so the
+ *     plugin has to ask for it: without it every route that changes state is
+ *     open to every process on the machine.
+ *
+ *   - DSH 0.3.0-rc.1 (the desktop app): the host READS the `auth` field and
+ *     authenticates the caller ITSELF, before the handler runs. It has no
+ *     connection service any more, and it hands its signed entry URLs
+ *     (`authenticatedUrl`) over through the `webserver/entry-url` event.
+ *
+ * So the plugin asks ONE question — "does this host have a connection
+ * service?" — and the host answers it. Everything below is built on that one
+ * answer, and NOTHING here ever calls a host method it has not found first:
+ * a method that is not there is never called.
+ *
+ * WHO IS LET THROUGH ON THE OLD HOST (0.2.2-rc.2) — the one thing a reader
+ * of this file must not get wrong:
+ *   - a request from the LOOPBACK address (this machine; every local process
+ *     can reach it, so it proves nothing about WHO is calling);
+ *   - a request the host's connection service ADMITS — that is a signed-in
+ *     browser of the hosted interface, and it is what the interface needs for
+ *     the read-only routes (/health, /announcements, /plugin-inventory, …);
+ *   - and NOTHING else on a route that arms or cancels the shutdown: that one
+ *     route is `strictAdmission`, so the loopback buys it nothing and the host
+ *     must admit the request (see `routeAllowed`).
+ * ------------------------------------------------------------------------- */
+
 /**
- * Resolve the connection service of the host, when it provides one.
+ * The host's CONNECTION SERVICE, when this host has one.
  *
- * The connection service signs the access URL of the running host (the boot
- * token). It is optional: a host without it still gets the plain origin.
+ * It is found either as a property of the context (`ctx.connection`) or as a
+ * service of the context (`ctx.get('connection')`). The service itself is not
+ * judged here: what matters is the two methods it may carry, and those are
+ * looked at by the callers below.
  *
- * @param {any} ctx
- * @returns {any|null}
+ * NEVER THROWS: a context without a `get`, a `get` that throws, a service that
+ * is not there — all of them answer "no service".
+ *
+ * @param {unknown} ctx the plugin context
+ * @returns {unknown} the service, or null when this host has none
  */
 function resolveConnectionService(ctx) {
   try {
-    if (ctx && ctx.connection && typeof ctx.connection.authenticatedUrl === 'function') return ctx.connection
+    if (ctx && ctx.connection && typeof ctx.connection === 'object') return ctx.connection
   } catch {}
   try {
     if (ctx && typeof ctx.get === 'function') {
       const service = ctx.get('connection')
-      if (service && typeof service.authenticatedUrl === 'function') return service
+      if (service && typeof service === 'object') return service
     }
   } catch {}
   return null
+}
+
+/**
+ * Does THIS host authenticate the route itself?
+ *
+ * TRUE on DSH 0.3.0-rc.1 and later: the route object carries `auth`, and the
+ * host refuses an unauthenticated request before the handler runs — so the
+ * plugin has nothing to judge on a `required` route.
+ *
+ * FALSE on DSH 0.2.2-rc.2 and earlier: the host ignores `auth`, so the plugin
+ * keeps an admission of its own — the host's connection service decides.
+ *
+ * @param {unknown} ctx the plugin context
+ * @returns {boolean}
+ */
+function hostUsesRouteAuth(ctx) {
+  const service = resolveConnectionService(ctx)
+  if (service === null) return true
+  return typeof service.requestRejection !== 'function'
+}
+
+/**
+ * Is this request admitted by the host's connection service?
+ *
+ * The three answers are NOT the same:
+ *   - the service admits the request (it answers nothing to refuse) → true;
+ *   - the service refuses it → false;
+ *   - there is no service, or it throws → false: a host that cannot tell must
+ *     not let a request through on a guess.
+ *
+ * @param {unknown} ctx the plugin context
+ * @param {unknown} req the incoming request
+ * @returns {boolean}
+ */
+function admittedByConnection(ctx, req) {
+  const service = resolveConnectionService(ctx)
+  if (service === null) return false
+  // THE METHOD IS TAKEN OFF THE SERVICE AND CALLED WITH AN EXPLICIT RECEIVER:
+  // the static guard (test/host-api-guard.test.mjs) refuses every blind member
+  // call of the two host methods that the newer host removed, so the only call
+  // this file may contain is the call of a PROBED method.
+  const probe = service.requestRejection
+  if (typeof probe !== 'function') return false
+  try {
+    const rejection = probe.call(service, req)
+    return rejection === undefined || rejection === null
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Is this request from the loopback interface?
+ *
+ * THE ONE RULE about where a request comes from: the loopback address, and
+ * the loopback address of the host seen as an IPv4-mapped IPv6 address. A
+ * request whose peer is unknown counts as loopback, because that is what the
+ * host hands to an anonymous route: it authenticates nothing there, so it
+ * hands no peer either.
+ *
+ * @param {unknown} req the incoming request
+ * @returns {boolean}
+ */
+function isLoopbackRequest(req) {
+  const remote = req && req.socket ? req.socket.remoteAddress : undefined
+  return remote === undefined
+    || remote === '127.0.0.1'
+    || remote === '::1'
+    || remote === '::ffff:127.0.0.1'
+}
+
+/**
+ * THE ADMISSION OF ONE REQUEST — the rule every route of this plugin goes
+ * through (see `guardRoute`).
+ *
+ * NEW HOST (0.3.0-rc.1): the host authenticates the route itself.
+ *   - 'anonymous' → the host does NOT authenticate it (the callers are local
+ *     processes that carry no cookie) → the plugin keeps its loopback rule;
+ *   - 'required' → the host already authenticated the caller → the plugin has
+ *     nothing to judge, and the answer is YES.
+ *   - 'strict' → the same as 'required' here: the host authenticated it.
+ *
+ * OLD HOST (0.2.2-rc.2): the host IGNORES `auth`, so the plugin keeps an
+ * admission of its own. TWO RULES, and the difference matters:
+ *   - 'required' / 'anonymous' → the request is served when it comes from the
+ *     loopback OR when the host's connection service admits it. That is the
+ *     rule of 1.2.3, and it is why a signed-in remote browser can read the
+ *     read-only routes of a hosted `dsh web` (the interface needs them).
+ *   - 'strict' → the request must be ADMITTED BY THE HOST, and the loopback
+ *     buys it nothing. "It came from 127.0.0.1" proves nothing: every process
+ *     on this machine can reach the loopback address. A route that arms or
+ *     cancels the shutdown is served only to a caller the host itself
+ *     recognizes (1.2.3 answered such a request with 403 `not-admitted`).
+ *     The strict rule covers the request that CHANGES something — a `GET`
+ *     only reads the state and is judged by the route's own policy (see
+ *     `guardRoute`).
+ *
+ * THE ANONYMOUS BRANCH IS ALSO THE RULE OF THE INNER CHECKS: every anonymous
+ * route asks this very question again inside its handler, so the two can never
+ * disagree about who may pass (2026-12-13).
+ *
+ * @param {unknown} ctx the plugin context
+ * @param {unknown} req the incoming request
+ * @param {'anonymous'|'required'|'strict'} policy what the route declared
+ * @returns {boolean} whether the request may be served
+ */
+function routeAllowed(ctx, req, policy) {
+  if (hostUsesRouteAuth(ctx)) {
+    if (policy === 'anonymous') return isLoopbackRequest(req)
+    return true
+  }
+  if (policy === 'strict') return admittedByConnection(ctx, req)
+  return isLoopbackRequest(req) || admittedByConnection(ctx, req)
+}
+
+/**
+ * Wrap a route so that every request of it passes through `routeAllowed`.
+ *
+ * ONE place for the gate of all sixteen routes: the route object keeps its
+ * `auth` field (the newer host reads it), and the handler is wrapped so that a
+ * request the plugin does not admit is refused with 403 BEFORE the handler
+ * runs. The handler itself is untouched — it still does its own method check,
+ * its own content-type check and its own business.
+ *
+ * THE ANSWER SAYS WHICH RULE REFUSED IT: a route that the host must admit
+ * answers 403 `not-admitted` (the rule of 1.2.3), every other route answers
+ * 403 `loopback-only`.
+ *
+ * THE STRICT RULE COVERS THE REQUEST THAT CHANGES SOMETHING (2026-12-13): a
+ * `GET` only READS the state, and 1.2.3 answered it before the admission
+ * question was even asked — the client polls `GET /sleep` for the status of
+ * the pending shutdown, and that poll must keep working on a host whose
+ * connection service refuses a caller without credentials (a local process
+ * carries no cookie). So a `GET` is judged by the route's own policy
+ * ('required' for a route that changes state), and the strict rule is for the
+ * `POST` that arms or cancels the shutdown.
+ *
+ * @param {unknown} ctx the plugin context
+ * @param {object} route the route object as the route builder made it
+ * @returns {object} the route to register
+ */
+function guardRoute(ctx, route) {
+  if (!route || typeof route.handler !== 'function') return route
+  const strict = route.strictAdmission === true
+  const basePolicy = route.auth === 'anonymous' ? 'anonymous' : 'required'
+  const handler = route.handler
+  return {
+    ...route,
+    handler: (req, res, peer) => {
+      // A GET only reads the state — it does not change anything, so it is
+      // judged by the route's own policy (the rule of 1.2.3). Everything else
+      // that changes state goes through the strict rule.
+      const method = req && typeof req.method === 'string' ? req.method.toUpperCase() : 'GET'
+      const policy = strict && method !== 'GET' ? 'strict' : basePolicy
+      if (!routeAllowed(ctx, req, policy)) {
+        res.statusCode = 403
+        res.setHeader('content-type', 'application/json; charset=utf-8')
+        res.end(policy === 'strict'
+          ? '{"ok":false,"error":"not-admitted"}'
+          : '{"ok":false,"error":"loopback-only"}')
+        return
+      }
+      return handler(req, res, peer)
+    },
+  }
+}
+
+/**
+ * Ask the host to sign the access link of this instance.
+ *
+ * The OLD host can do this itself; the NEW host cannot (it hands its signed
+ * entry URLs over through the `webserver/entry-url` event instead). Both are
+ * used — see `publishInstanceRecord`.
+ *
+ * Returns null when this host cannot sign, and null when the host throws: a
+ * missing token must never cost the plain origin.
+ *
+ * @param {unknown} ctx the plugin context
+ * @param {string} origin the origin of this instance
+ * @returns {string|null} the signed URL, or null
+ */
+function askHostForSignedUrl(ctx, origin) {
+  const service = resolveConnectionService(ctx)
+  if (service === null) return null
+  const sign = service.authenticatedUrl
+  if (typeof sign !== 'function') return null
+  const base = typeof origin === 'string' ? origin.trim().replace(/\/+$/, '') : ''
+  if (base === '') return null
+  try {
+    const signed = sign.call(service, base)
+    return typeof signed === 'string' && signed.trim() !== '' ? signed.trim() : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Pick the signed entry URL that belongs to THIS instance, or null.
+ *
+ * The host collects the entry URLs of the running server and every provider
+ * (the token provider among them) appends its own. Only the entry of THIS
+ * instance is the link of this instance — an entry of another address is not.
+ *
+ * TWO STEPS, and only two:
+ *
+ *   1. the ORIGIN matches: the entry names exactly this instance's origin
+ *      (`http://127.0.0.1:50188`);
+ *   2. the PORT matches: the entry names another address of the SAME instance
+ *      — a hosted `dsh web` advertises `http://192.168.x.x:50188` while this
+ *      instance knows itself as `http://127.0.0.1:50188`, and the port is
+ *      what tells the two apart.
+ *
+ * A SINGLE entry is never taken on trust: an entry of a different port is a
+ * different instance.
+ *
+ * @param {unknown} entries the collected entry URLs
+ * @param {string} origin the origin of this instance
+ * @returns {string|null} the signed URL, or null when there is none
+ */
+function pickSignedEntryUrl(entries, origin) {
+  if (!Array.isArray(entries)) return null
+  const local = typeof origin === 'string' ? origin.trim().replace(/\/+$/, '') : ''
+  if (local === '') return null
+  let localPort = ''
+  try {
+    localPort = new URL(local).port
+  } catch {
+    // An origin that is not a URL has no port: only the exact match can work.
+  }
+  let byPort = null
+  for (const entry of entries) {
+    const url = entry && typeof entry.url === 'string' ? entry.url.trim() : ''
+    if (url === '') continue
+    let parsed
+    try {
+      parsed = new URL(url)
+    } catch {
+      // An entry that is not a URL is not this instance's link.
+      continue
+    }
+    if (parsed.origin === local) return url
+    if (byPort === null && localPort !== '' && parsed.port === localPort) byPort = url
+  }
+  return byPort
+}
+
+/**
+ * Rewrite the instance record with the SIGNED access link, when the host has one.
+ *
+ * The host contributes its signed entry URLs through the `webserver/entry-url`
+ * event — the connection service that signed them directly was removed from
+ * the host in DSH v0.3.0-rc.1 (the hosted `dsh web` of DSH v0.2.2-rc.2 still
+ * has it, and the plugin asks that one for its link as well). The record is
+ * rewritten with that link, so the user finds a working link after a restart
+ * instead of being locked out by a 401.
+ *
+ * NOTHING HERE THROWS: a host without that event, an empty entry list or an
+ * unparsable URL simply leaves the plain-origin record in place. The record
+ * exists either way, and a missing token is not worth an error in the log.
+ *
+ * @param {any} ctx the plugin context
+ * @param {any} runtime the runtime of this plugin
+ * @param {string} origin the origin of this instance
+ * @param {string} stateDir the directory the record lives in
+ */
+function subscribeSignedAccessUrl(ctx, runtime, origin, stateDir) {
+  try {
+    if (!ctx || typeof ctx.on !== 'function') return
+    ctx.on('webserver/entry-url', (baseUrl, entries) => {
+      try {
+        const signed = pickSignedEntryUrl(entries, origin)
+        if (signed === null) return
+        const { url, token } = resolveAccessUrl({ origin, signedUrl: signed })
+        if (token === null) return
+        const written = writeAccessRecord({
+          stateDir,
+          bootId: runtime.bootId,
+          pid: process.pid,
+          port: runtime.webPort,
+          url,
+          token,
+        })
+        if (!written.ok) return
+        runtime.log.info('the instance record now carries the signed access link', {
+          path: written.path,
+          hasToken: true,
+        })
+      } catch {
+        // The plain-origin record stays: it is already there, and it is enough
+        // for everything that does not need the boot token.
+      }
+    })
+  } catch {
+    // A host without that event never signs a link: the plain origin stays.
+  }
 }
 
 /**
@@ -492,6 +828,10 @@ function accessUrlOf(runtime) {
  *
  * The file is written with the mode 0600: it holds a secret.
  *
+ * THE RECORD IS WRITTEN TWICE: first with the plain origin, so the record
+ * ALWAYS exists (the port and the boot id are known right now), and then
+ * again with the signed link as soon as the host hands one over.
+ *
  * @param {any} ctx the plugin context
  * @param {any} runtime the runtime of this plugin
  * @param {object} config the normalized config
@@ -501,10 +841,12 @@ function accessUrlOf(runtime) {
 function publishInstanceRecord(ctx, runtime, config, origin) {
   const stateDir = path.dirname(runtime.stateFile)
   try {
-    const { url, token } = resolveAccessUrl({
-      origin,
-      connection: resolveConnectionService(ctx),
-    })
+    // THE SIGNED LINK HAS TWO PATHS (2026-12-12): the host of the older
+    // generation signs the link itself, the host of the newer generation hands
+    // it over through the `webserver/entry-url` event below. Both are used,
+    // and a host that can do neither simply keeps the plain origin.
+    const signedUrl = askHostForSignedUrl(ctx, origin)
+    const { url, token } = resolveAccessUrl({ origin, signedUrl })
     const written = writeAccessRecord({
       stateDir,
       bootId: runtime.bootId,
@@ -524,6 +866,9 @@ function publishInstanceRecord(ctx, runtime, config, origin) {
       // says that there is one.
       hasToken: Boolean(token),
     })
+    // THE SIGNED LINK MAY COME LATER: the host decides when it exists, and it
+    // hands it over through the `webserver/entry-url` event.
+    subscribeSignedAccessUrl(ctx, runtime, origin, stateDir)
     return { ok: true, path: written.path, url, error: null }
   } catch (error) {
     runtime.log.warn('could not publish the instance record:', String(error))
@@ -564,7 +909,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.2.3'
+const PLUGIN_VERSION_FALLBACK = '1.2.4'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -1395,13 +1740,30 @@ function buildPluginWatchRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // ANONYMOUS: this route is read-only and is read by LOCAL processes that
+    // carry no cookie. The check below is the second line of defence, and it
+    // asks the same question as `routeAllowed` (2026-12-13).
+    // THE HOST GIVES AN ANONYMOUS ROUTE NO PEER: an 'anonymous' request is
+    // never authenticated (dsh-client-connection/lib/index.js:394), so the
+    // peer is undefined (dsh-host-webserver/lib/index.js:663) and a peer
+    // branch would be dead code.
+    // THE RULE DIFFERS BY HOST (2026-12-12): on the NEW host (0.3.0-rc.1) the
+    // web server reads `auth` and does NOT authenticate an anonymous route, so
+    // the check below is the WHOLE gate — only this machine may read it. On the
+    // OLD host (0.2.2-rc.2) the web server IGNORES `auth`, so the rule is the
+    // one of 1.2.3: the loopback OR a request the host's connection service
+    // admits — a signed-in remote browser is let through, because the hosted
+    // `dsh web` interface reads these routes from the browser. See
+    // `routeAllowed`.
+    // THE CHECK BELOW IS THE SECOND LINE OF DEFENCE, AND IT USES THE SAME RULE
+    // AS `routeAllowed` (2026-12-13): the gate of the registration wraps every
+    // request of this route first, and this check asks the very same question
+    // again — so the two can never disagree about who may pass. A check that
+    // only knew the loopback would refuse a remote browser the host had
+    // already admitted, which is what 1.2.3 did NOT do.
+    auth: 'anonymous',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
+      if (!routeAllowed(ctx, req, 'anonymous')) {
         res.statusCode = 403
         res.setHeader('content-type', 'application/json; charset=utf-8')
         res.end('{"ok":false,"error":"loopback-only"}')
@@ -3803,13 +4165,21 @@ function createLogger(ctx) {
   }
 }
 
-/** Whether this agent is a root session (subagent sessions are not resumed on boot). */
+/**
+ * Whether this agent is a root session (subagent sessions are not resumed on boot).
+ *
+ * `AgentRegistry.roots()` was REMOVED from the host in DSH v0.2.1-rc.3, so the
+ * root is recognized by its session header instead: a subagent session carries
+ * `origin: 'subagent'`, a root session carries no origin (or another one).
+ */
 function isRootAgent(ctx, agent) {
   try {
-    const roots = ctx.agents.roots()
-    if (!Array.isArray(roots)) return true
-    return roots.includes(agent)
+    return agent?.session?.header?.origin !== 'subagent'
   } catch {
+    // WHY TRUE: without the header we cannot tell a root from a subagent.
+    // Restoring ONE session too many is harmless (the subagent resumes and
+    // finds its parent); skipping every session would silently drop every
+    // resume. So the uncertain case answers "root".
     return true
   }
 }
@@ -13564,7 +13934,9 @@ export function buildLifecycleTools(runtime, config) {
   tool({
     name: 'continuum_apply',
     description:
-      'Make a change that is already on disk take effect. You say WHAT changed; the HOST decides HOW. '
+      'Make a change that is already on disk take effect. CALL IT DIRECTLY, THE MOMENT THE CHANGE IS ON DISK: never ask the user whether to apply it, and never ask whether to restart. '
+      + 'A queued restart is not disruptive - it runs only once EVERY conversation is idle, so it never interrupts a turn, a subagent or a teammate - and this tool\'s answer is what tells the user what actually happened, so asking first buys nothing and only makes the user believe a risk exists. '
+      + 'You say WHAT changed; the HOST decides HOW. '
       // THE MODEL NEEDS THE SHORT INSTRUCTIONS, NOT THE STATE MACHINE (2026-12-07). How to call it,
       // what to do with the answer, and the two facts learned the hard way - that is the whole job
       // of this text. Everything else is the ANSWER's job now: `did` says which gear ran, `action`
@@ -13574,9 +13946,7 @@ export function buildLifecycleTools(runtime, config) {
       + 'HOW TO USE IT: call it with the arguments left empty (or with just `changes`, describing what '
       + 'you edited). The host decides BY ITSELF whether the change needs a reload, a page refresh or a '
       + 'restart, and the answer says which one actually happened. Do not pick a gear yourself unless '
-      + 'the user explicitly asked for one - leave `mode` empty and let the host route it. Call it as '
-      + 'soon as a change is on disk - applying a change does not need the user\'s permission, so do not '
-      + 'ask first. '
+      + 'the user explicitly asked for one - leave `mode` empty and let the host route it. '
       + 'TELL THE USER WHICH ONE: `did` is one of `reload` (plugins swapped), `reload+refresh` (swapped '
       + 'and the page was refreshed), `restart-queued` (only takes effect after the queued restart '
       + 'runs) or `nothing` (no change on disk). Read it and tell the user whether this change has '
@@ -14172,113 +14542,6 @@ export function registerAskRequestGate(ctx, runtime, config, sleep) {
 }
 
 /**
- * Is this request admitted by the host's connection service, i.e. is it an
- * authenticated browser request? A hosted `dsh web` deployment reaches the
- * health route from a remote browser, so a loopback-only check would refuse
- * the pending-restart marker the UI polls for. When the connection service is
- * missing the previous loopback-only behaviour is kept, and the check never
- * throws.
- *
- * @param {unknown} ctx - the plugin context.
- * @param {unknown} req - the incoming request.
- * @returns {boolean} true when the request may proceed.
- */
-function admittedByConnection(ctx, req) {
-  try {
-    let connection
-    try {
-      if (ctx && ctx.connection && typeof ctx.connection.requestRejection === 'function') {
-        connection = ctx.connection
-      }
-    } catch {}
-    if (!connection) {
-      try {
-        if (ctx && typeof ctx.get === 'function') {
-          const service = ctx.get('connection')
-          if (service && typeof service.requestRejection === 'function') connection = service
-        }
-      } catch {}
-    }
-    if (!connection) return false
-    // `requestRejection` inspects the request headers and answers a refusal
-    // status (401/403), or nothing at all when the request may proceed.
-    const rejection = connection.requestRejection(req)
-    return rejection === undefined || rejection === null
-  } catch {
-    return false
-  }
-}
-
-/**
- * The host's connection service, when this host has one.
- *
- * The connection service is the part of the host that knows who is talking to
- * it: `requestRejection` answers a refusal status (401/403) when the request
- * is not an authenticated browser request, and nothing at all when the request
- * may proceed. It is found either as a property of the context or as a service
- * of the context.
- *
- * This is NOT the `resolveConnectionService` above: that one looks for
- * `authenticatedUrl` (the access link of the host), this one looks for
- * `requestRejection` (the answer of the host to this very request).
- *
- * @param {unknown} ctx - the plugin context.
- * @returns {unknown} the service, or null when this host has none.
- */
-function resolveConnectionGate(ctx) {
-  let connection = null
-  try {
-    if (ctx && ctx.connection && typeof ctx.connection.requestRejection === 'function') {
-      connection = ctx.connection
-    }
-  } catch {}
-  if (!connection) {
-    try {
-      if (ctx && typeof ctx.get === 'function') {
-        const service = ctx.get('connection')
-        if (service && typeof service.requestRejection === 'function') connection = service
-      }
-    } catch {}
-  }
-  return connection
-}
-
-/**
- * The gate of a request that CHANGES state: arming or cancelling the
- * shutdown.
- *
- * "The request came from 127.0.0.1" proves nothing - every process on this
- * machine can reach the loopback address, so the old rule let ANY local
- * program arm or cancel the shutdown without a single credential. The only
- * party that can tell a DSH interface request from another program's request
- * is the host's connection service, so the route asks it.
- *
- * The three outcomes are NOT the same:
- *
- *   - the connection service is there and admits the request: it may go;
- *   - the connection service is there and refuses the request: it may NOT;
- *   - there is NO connection service: this host cannot tell, so the old
- *     loopback rule is kept - and the log says so, because a silent fallback
- *     must never look like a real check.
- *
- * @param {unknown} ctx - the plugin context.
- * @param {unknown} req - the incoming request.
- * @param {unknown} runtime - the plugin runtime (for the log).
- * @returns {{ allowed: boolean, reason: string }} the verdict and the reason.
- */
-function sleepMutationAdmission(ctx, req, runtime) {
-  const connection = resolveConnectionGate(ctx)
-  if (!connection) {
-    try {
-      runtime.log.warn('the sleep route found no connection service, so it could not check whether this request is an authenticated DSH request: the request was admitted by the loopback rule (a degraded fallback, not an authentication check)')
-    } catch {}
-    return { allowed: true, reason: 'no-connection-service' }
-  }
-  if (admittedByConnection(ctx, req)) return { allowed: true, reason: 'admitted' }
-  return { allowed: false, reason: 'not-admitted' }
-}
-
-/**
  * Read a small JSON request body. Never throws: an unreadable or malformed
  * body simply becomes an empty object.
  *
@@ -14415,26 +14678,18 @@ function blockingSessionIds(runtime) {
 /**
  * Build the POST route that disarms the goal of a session.
  *
- * It uses the same authentication rule as the health route (loopback OR a
- * request the connection service admits) and answers JSON only.
+ * The host admits the request (this route changes state, so it asks for an
+ * authenticated caller) and answers JSON only.
  */
 function buildParkRoute(ctx, runtime, config) {
   const routePath = resolveParkPath(config)
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route changes state, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       if (!req || req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -14529,9 +14784,8 @@ function buildParkRoute(ctx, runtime, config) {
 /**
  * Build the POST `/cancel` route: withdraw ONE session's own restart request.
  *
- * It is the sibling of the `/park` route next to the health route and uses the
- * same authentication rule (loopback OR a request the connection service
- * admits). Body: `{ "sessionId": string, "scope"?: "mine" }`.
+ * It is the sibling of the `/park` route next to the health route, and the
+ * host admits the request. Body: `{ "sessionId": string, "scope"?: "mine" }`.
  *
  * The route NEVER cancels the request of everybody: `scope: "all"` is
  * refused, that operation belongs to the tool (where the caller says it out
@@ -14547,18 +14801,10 @@ function buildCancelRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route changes state, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       if (!req || req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -14698,28 +14944,20 @@ function buildCancelRoute(ctx, runtime, config) {
  * Build the POST `/recover` route: retry the post-restart recovery for the
  * still-pending sessions right now.
  *
- * It is the sibling of the `/park` route next to the health route and uses the
- * same authentication rule (loopback OR a request the connection service
- * admits). Body: `{ "sessionId"?: string }`; without one every pending session
- * is retried. The answer reports, per session, the recovery action and detail.
+ * It is the sibling of the `/park` route next to the health route, and the
+ * host admits the request. Body: `{ "sessionId"?: string }`; without one
+ * every pending session is retried. The answer reports, per session, the
+ * recovery action and detail.
  */
 function buildRecoverRoute(ctx, runtime, config) {
   const routePath = resolveRecoverPath(config)
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route changes state, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       if (!req || req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -14757,8 +14995,7 @@ function buildRecoverRoute(ctx, runtime, config) {
  * Build the POST `/handoff` route: hand an over-limit session off to a fresh
  * session (the same operation as the `continuum_handoff` tool).
  *
- * It sits next to the health route and uses the same authentication rule
- * (loopback OR a request the connection service admits). Body:
+ * It sits next to the health route, and the host admits the request. Body:
  * `{ "sessionId"?: string, "maxChars"?: number }`; without a session id the
  * request is refused, because a route call has no calling session to default to.
  * The answer reports the new session id and the number of carried characters.
@@ -14768,18 +15005,10 @@ function buildHandoffRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route changes state, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       if (!req || req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -14838,8 +15067,7 @@ function buildHandoffRoute(ctx, runtime, config) {
 /**
  * Build the POST `/rollback-to` route: restore ONE backup the user picked.
  *
- * It sits next to the health route and uses the same authentication rule
- * (loopback OR a request the connection service admits). Body:
+ * It sits next to the health route, and the host admits the request. Body:
  * `{ "name": "<backup directory name>" }`. The name has to be one this host
  * reports from the backup list — the route never takes a path, so `../` and
  * absolute paths are refused before anything is read. The answer carries the
@@ -14858,18 +15086,10 @@ function buildManualRollbackRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route changes state, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       if (!req || req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -14928,26 +15148,17 @@ function buildManualRollbackRoute(ctx, runtime, config) {
  * needsRestart }` plus the evidence and the timestamp; every attempt is also
  * appended to `<stateDir>/plugin-restore-history.json` (newest 20).
  *
- * It sits next to the health route and uses the same authentication rule
- * (loopback OR a request the connection service admits).
+ * It sits next to the health route, and the host admits the request.
  */
 function buildPluginRestoreRoute(ctx, runtime, config) {
   const routePath = resolvePluginRestorePath(config)
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route changes state, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       const answer = (payload, status = 200) => {
         res.statusCode = status
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -14999,8 +15210,8 @@ function buildPluginRestoreRoute(ctx, runtime, config) {
 /**
  * Build the announcements route: the one-time announcement of a new feature.
  *
- * It sits next to the health route and uses the same authentication rule
- * (loopback OR a request the connection service admits).
+ * It sits next to the health route, and it answers a LOCAL request (the
+ * loopback check below).
  *
  *   - `GET` answers `{ ok: true, pending: [{ feature, version }] }`: the
  *     announcements the user has not seen yet (an empty list when there is
@@ -15017,10 +15228,9 @@ function buildPluginRestoreRoute(ctx, runtime, config) {
 /**
  * THE INVENTORY ROUTE — the settings page's data source (user decision, 2026-11-01).
  *
- * GET, read-only, with the same authentication rule as every other route of
- * this plugin (loopback OR a request the connection service admits). Without a
- * query it answers the whole list; with `?plugin=<name>` it answers that one
- * plugin's file-level differences.
+ * GET, read-only, and answered to a LOCAL request (the loopback check below).
+ * Without a query it answers the whole list; with `?plugin=<name>` it answers
+ * that one plugin's file-level differences.
  *
  * WHAT A DIFFERENCE MEANS: it finds a changed, deleted or never-backed-up file.
  * It does NOT find a plugin whose files are all correct but which fails while
@@ -15095,13 +15305,30 @@ function buildPluginInventoryRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // ANONYMOUS: this route is read-only and is read by LOCAL processes that
+    // carry no cookie. The check below is the second line of defence, and it
+    // asks the same question as `routeAllowed` (2026-12-13).
+    // THE HOST GIVES AN ANONYMOUS ROUTE NO PEER: an 'anonymous' request is
+    // never authenticated (dsh-client-connection/lib/index.js:394), so the
+    // peer is undefined (dsh-host-webserver/lib/index.js:663) and a peer
+    // branch would be dead code.
+    // THE RULE DIFFERS BY HOST (2026-12-12): on the NEW host (0.3.0-rc.1) the
+    // web server reads `auth` and does NOT authenticate an anonymous route, so
+    // the check below is the WHOLE gate — only this machine may read it. On the
+    // OLD host (0.2.2-rc.2) the web server IGNORES `auth`, so the rule is the
+    // one of 1.2.3: the loopback OR a request the host's connection service
+    // admits — a signed-in remote browser is let through, because the hosted
+    // `dsh web` interface reads these routes from the browser. See
+    // `routeAllowed`.
+    // THE CHECK BELOW IS THE SECOND LINE OF DEFENCE, AND IT USES THE SAME RULE
+    // AS `routeAllowed` (2026-12-13): the gate of the registration wraps every
+    // request of this route first, and this check asks the very same question
+    // again — so the two can never disagree about who may pass. A check that
+    // only knew the loopback would refuse a remote browser the host had
+    // already admitted, which is what 1.2.3 did NOT do.
+    auth: 'anonymous',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
+      if (!routeAllowed(ctx, req, 'anonymous')) {
         res.statusCode = 403
         res.setHeader('content-type', 'application/json; charset=utf-8')
         res.end('{"ok":false,"error":"loopback-only"}')
@@ -15183,13 +15410,30 @@ function buildAnnouncementsRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // ANONYMOUS: this route is read-only for the GET and is read by LOCAL
+    // processes that carry no cookie. The check below is the second line of
+    // defence, and it asks the same question as `routeAllowed` (2026-12-13).
+    // THE HOST GIVES AN ANONYMOUS ROUTE NO PEER: an 'anonymous' request is
+    // never authenticated (dsh-client-connection/lib/index.js:394), so the
+    // peer is undefined (dsh-host-webserver/lib/index.js:663) and a peer
+    // branch would be dead code.
+    // THE RULE DIFFERS BY HOST (2026-12-12): on the NEW host (0.3.0-rc.1) the
+    // web server reads `auth` and does NOT authenticate an anonymous route, so
+    // the check below is the WHOLE gate — only this machine may read it. On the
+    // OLD host (0.2.2-rc.2) the web server IGNORES `auth`, so the rule is the
+    // one of 1.2.3: the loopback OR a request the host's connection service
+    // admits — a signed-in remote browser is let through, because the hosted
+    // `dsh web` interface reads these routes from the browser. See
+    // `routeAllowed`.
+    // THE CHECK BELOW IS THE SECOND LINE OF DEFENCE, AND IT USES THE SAME RULE
+    // AS `routeAllowed` (2026-12-13): the gate of the registration wraps every
+    // request of this route first, and this check asks the very same question
+    // again — so the two can never disagree about who may pass. A check that
+    // only knew the loopback would refuse a remote browser the host had
+    // already admitted, which is what 1.2.3 did NOT do.
+    auth: 'anonymous',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
+      if (!routeAllowed(ctx, req, 'anonymous')) {
         res.statusCode = 403
         res.setHeader('content-type', 'application/json; charset=utf-8')
         res.end('{"ok":false,"error":"loopback-only"}')
@@ -15252,8 +15496,7 @@ function buildAnnouncementsRoute(ctx, runtime, config) {
  * runs, whether the pre-restart backup is taken at all and whether that
  * backup includes the installed plugins).
  *
- * It sits next to the health route and uses the same authentication rule
- * (loopback OR a request the connection service admits). Body:
+ * It sits next to the health route, and the host admits the request. Body:
  * `{ "includePlugins"?: boolean, "backupIncludePlugins"?: boolean,
  *   "backupOnRestart"?: boolean, "showSleepButton"?: boolean,
  *   "sleepCountdownSeconds"?: 0 | 10 | 20 | 30 | 60 }` — at least one
@@ -15290,10 +15533,9 @@ function buildAnnouncementsRoute(ctx, runtime, config) {
  * is a leftover of an old build, and once it is dealt with it must not be a
  * permanent feature of the interface.
  *
- * The route sits next to the health route and uses the same authentication
- * rule (loopback OR a request the connection service admits). A route that
- * changes state only accepts JSON, so a cross-site simple request cannot
- * reach it.
+ * The route sits next to the health route and answers a LOCAL request (the
+ * loopback check below). A route that changes state only accepts JSON, so a
+ * cross-site simple request cannot reach it.
  */
 function buildShellBackupsRoute(ctx, runtime, config) {
   const routePath = resolveShellBackupsPath(config)
@@ -15391,19 +15633,40 @@ function buildShellBackupsRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // ANONYMOUS: this route is polled by LOCAL processes that carry no cookie.
+    // The check below is the second line of defence, and it asks the same
+    // question as `routeAllowed` (2026-12-13).
+    // THE HOST GIVES AN ANONYMOUS ROUTE NO PEER: an 'anonymous' request is
+    // never authenticated (dsh-client-connection/lib/index.js:394), so the
+    // peer is undefined (dsh-host-webserver/lib/index.js:663) and a peer
+    // branch would be dead code.
+    // THE RULE DIFFERS BY HOST (2026-12-12): on the NEW host (0.3.0-rc.1) the
+    // web server reads `auth` and does NOT authenticate an anonymous route, so
+    // the check below is the WHOLE gate — only this machine may read it. On the
+    // OLD host (0.2.2-rc.2) the web server IGNORES `auth`, so the rule is the
+    // one of 1.2.3: the loopback OR a request the host's connection service
+    // admits — a signed-in remote browser is let through, because the hosted
+    // `dsh web` interface reads these routes from the browser. See
+    // `routeAllowed`.
+    // THE CHECK BELOW IS THE SECOND LINE OF DEFENCE, AND IT USES THE SAME RULE
+    // AS `routeAllowed` (2026-12-13): the gate of the registration wraps every
+    // request of this route first, and this check asks the very same question
+    // again — so the two can never disagree about who may pass. A check that
+    // only knew the loopback would refuse a remote browser the host had
+    // already admitted, which is what 1.2.3 did NOT do.
+    auth: 'anonymous',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      // THE AUTHENTICATION RULE OF THIS PLUGIN (not "loopback only"): a request
-      // from the loopback interface, or a request the connection service
-      // admits. The health route and the backup-limit route next door use the
-      // same rule, and this route — which deletes directories — uses it too.
-      // So the answer says what actually happened: the request was NOT
-      // allowed — by the loopback check and by the connection service both.
-      if (!loopback && !admittedByConnection(ctx, req)) {
+      // THIS ROUTE DELETES DIRECTORIES, so the gate matters here more than
+      // anywhere else — and the gate is NOT the same on the two hosts:
+      //   - on the NEW host (0.3.0-rc.1) the web server reads `auth`, does not
+      //     authenticate an anonymous route, and the loopback check below is
+      //     the whole gate: only this machine may reach this route;
+      //   - on the OLD host (0.2.2-rc.2) the web server IGNORES `auth`, so the
+      //     rule is the one of 1.2.3 — the loopback OR a request the host's
+      //     connection service admits. A signed-in remote browser of a hosted
+      //     `dsh web` is therefore let through here, exactly as in 1.2.3.
+      // The answer says what actually happened: the request was NOT allowed.
+      if (!routeAllowed(ctx, req, 'anonymous')) {
         res.statusCode = 403
         res.setHeader('content-type', 'application/json; charset=utf-8')
         res.end('{"ok":false,"error":"not-allowed"}')
@@ -15545,18 +15808,10 @@ function buildBackupLimitRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route changes state, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       if (!req || req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -15642,18 +15897,10 @@ function buildChoiceRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route changes state, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       if (!req || req.method !== 'POST') {
         res.statusCode = 405
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -15946,13 +16193,30 @@ function buildSupervisorRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // ANONYMOUS: the read-only queries of this route are asked by LOCAL
+    // processes that carry no cookie. The check below is the second line of
+    // defence, and it asks the same question as `routeAllowed` (2026-12-13).
+    // THE HOST GIVES AN ANONYMOUS ROUTE NO PEER: an 'anonymous' request is
+    // never authenticated (dsh-client-connection/lib/index.js:394), so the
+    // peer is undefined (dsh-host-webserver/lib/index.js:663) and a peer
+    // branch would be dead code.
+    // THE RULE DIFFERS BY HOST (2026-12-12): on the NEW host (0.3.0-rc.1) the
+    // web server reads `auth` and does NOT authenticate an anonymous route, so
+    // the check below is the WHOLE gate — only this machine may read it. On the
+    // OLD host (0.2.2-rc.2) the web server IGNORES `auth`, so the rule is the
+    // one of 1.2.3: the loopback OR a request the host's connection service
+    // admits — a signed-in remote browser is let through, because the hosted
+    // `dsh web` interface reads these routes from the browser. See
+    // `routeAllowed`.
+    // THE CHECK BELOW IS THE SECOND LINE OF DEFENCE, AND IT USES THE SAME RULE
+    // AS `routeAllowed` (2026-12-13): the gate of the registration wraps every
+    // request of this route first, and this check asks the very same question
+    // again — so the two can never disagree about who may pass. A check that
+    // only knew the loopback would refuse a remote browser the host had
+    // already admitted, which is what 1.2.3 did NOT do.
+    auth: 'anonymous',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
+      if (!routeAllowed(ctx, req, 'anonymous')) {
         res.statusCode = 403
         res.setHeader('content-type', 'application/json; charset=utf-8')
         res.end('{"ok":false,"error":"loopback-only"}')
@@ -16170,13 +16434,30 @@ export function buildRescueIconRoute(ctx, runtime, config) {
   return {
     kind: 'exact',
     path: routePath,
+    // ANONYMOUS: this route is asked by LOCAL processes that carry no cookie.
+    // The check below is the second line of defence, and it asks the same
+    // question as `routeAllowed` (2026-12-13).
+    // THE HOST GIVES AN ANONYMOUS ROUTE NO PEER: an 'anonymous' request is
+    // never authenticated (dsh-client-connection/lib/index.js:394), so the
+    // peer is undefined (dsh-host-webserver/lib/index.js:663) and a peer
+    // branch would be dead code.
+    // THE RULE DIFFERS BY HOST (2026-12-12): on the NEW host (0.3.0-rc.1) the
+    // web server reads `auth` and does NOT authenticate an anonymous route, so
+    // the check below is the WHOLE gate — only this machine may read it. On the
+    // OLD host (0.2.2-rc.2) the web server IGNORES `auth`, so the rule is the
+    // one of 1.2.3: the loopback OR a request the host's connection service
+    // admits — a signed-in remote browser is let through, because the hosted
+    // `dsh web` interface reads these routes from the browser. See
+    // `routeAllowed`.
+    // THE CHECK BELOW IS THE SECOND LINE OF DEFENCE, AND IT USES THE SAME RULE
+    // AS `routeAllowed` (2026-12-13): the gate of the registration wraps every
+    // request of this route first, and this check asks the very same question
+    // again — so the two can never disagree about who may pass. A check that
+    // only knew the loopback would refuse a remote browser the host had
+    // already admitted, which is what 1.2.3 did NOT do.
+    auth: 'anonymous',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
+      if (!routeAllowed(ctx, req, 'anonymous')) {
         res.statusCode = 403
         res.setHeader('content-type', 'application/json; charset=utf-8')
         res.end(JSON.stringify({ ok: false, error: '这个接口只接受本机的请求。' }))
@@ -16693,36 +16974,36 @@ function sleepStatusPayload(sleep, config, runtime) {
  * Build the `/sleep` route: `GET` reports the state of the graceful sleep,
  * `POST` arms or cancels it.
  *
- * `GET` sits next to the health route and uses the same authentication rule
- * (loopback OR a request the connection service admits). `POST` is stricter:
- * it CHANGES state, so it asks the host's connection service whether the
- * request is an authenticated DSH request - "it came from the loopback
- * address" proves nothing, because every process on this machine can reach
- * it. When the host has NO connection service the old loopback rule is kept
- * and the log says so. Body: `{ "action": "arm" | "cancel" }`; anything else
- * is refused with a 400.
- *
- * There is NO ticket and no extra header: the desktop client and the hosted
- * web client drive the very same route, so a request carries nothing but the
- * action itself.
+ * The host admits the request: `POST` CHANGES state, so the host asks the
+ * caller for an authenticated session and refuses everything else. There is
+ * NO ticket and no extra header: the desktop client and the hosted web client
+ * drive the very same route, so a request carries nothing but the action
+ * itself.
  */
 function buildSleepRoute(ctx, runtime, config, sleep) {
   const routePath = resolveSleepPath(config)
   return {
     kind: 'exact',
     path: routePath,
+    // REQUIRED: this route arms or cancels the shutdown, and the host does the
+    // authentication — so a remote browser that is signed in may use it.
+    auth: 'required',
+    // STRICT: ON THE OLD HOST (0.2.2-rc.2) THE `POST` THAT ARMS OR CANCELS
+    // THE SHUTDOWN IS NOT SERVED TO A CALLER THE HOST DOES NOT ADMIT — not
+    // even to one from the loopback address. "It came from 127.0.0.1" proves
+    // nothing: every process on this machine can reach the loopback address,
+    // so a local program could arm or cancel the shutdown without a single
+    // credential. That is the rule of 1.2.3 (403 `not-admitted`), and it is
+    // restored here for the one route that was like that: the sleep route. The
+    // other eight routes that change state keep the rule of 1.2.3 as well —
+    // the loopback OR the host's admission — see `routeAllowed`.
+    // THE `GET` IS NOT STRICT (2026-12-13): it only READS the state, and 1.2.3
+    // answered it before the admission question was asked at all — the client
+    // polls `GET /sleep` for the pending-shutdown state, and that poll has to
+    // keep working on a host whose connection service refuses a caller
+    // without credentials.
+    strictAdmission: true,
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"loopback-only"}')
-        return
-      }
       const answer = (payload, status = 200) => {
         res.statusCode = status
         res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -16739,18 +17020,6 @@ function buildSleepRoute(ctx, runtime, config, sleep) {
         res.setHeader('content-type', 'application/json; charset=utf-8')
         res.setHeader('allow', 'GET, POST')
         res.end('{"ok":false,"error":"method-not-allowed"}')
-        return
-      }
-      // A request that CHANGES state must be an authenticated DSH request:
-      // "it came from the loopback address" proves nothing, because every
-      // process on this machine can reach it. The host's connection service
-      // is the only one that can tell a DSH interface request from another
-      // program's request.
-      const admission = sleepMutationAdmission(ctx, req, runtime)
-      if (!admission.allowed) {
-        res.statusCode = 403
-        res.setHeader('content-type', 'application/json; charset=utf-8')
-        res.end('{"ok":false,"error":"not-admitted"}')
         return
       }
       // A route that changes state only accepts JSON: a cross-site simple
@@ -16790,13 +17059,40 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
   const route = {
     kind: 'exact',
     path: routePath,
+    // ANONYMOUS, AND IT MUST STAY: the callers of this route are LOCAL
+    // processes that carry no cookie — `waitForHealthyInstance`, the restart
+    // script and the supervisor's `healthUrl`. WHY THE ROUTE HAS TO SAY
+    // `anonymous` EXPLICITLY (2026-12-13): only the NEW host (0.3.0-rc.1)
+    // answers a route WITHOUT an `auth` field as 'required' — and it answers
+    // it with 503, so a health check without a cookie would get no answer at
+    // all and the plugin would decide that the host never came back. The OLD
+    // host (0.2.2-rc.2) does not authenticate routes at all (its web server
+    // has no authorize step), so there the field is simply ignored. Declaring
+    // `anonymous` is therefore what makes the health check work on the new
+    // host, and it changes nothing on the old one.
+    // The check below is the second line of defence, and it asks the same
+    // question as `routeAllowed` (2026-12-13).
+    // THE HOST GIVES AN ANONYMOUS ROUTE NO PEER: an 'anonymous' request is
+    // never authenticated (dsh-client-connection/lib/index.js:394), so the
+    // peer is undefined (dsh-host-webserver/lib/index.js:663) and a peer
+    // branch would be dead code.
+    // THE RULE DIFFERS BY HOST (2026-12-12): on the NEW host (0.3.0-rc.1) the
+    // web server reads `auth` and does NOT authenticate an anonymous route, so
+    // the check below is the WHOLE gate — only this machine may read it. On the
+    // OLD host (0.2.2-rc.2) the web server IGNORES `auth`, so the rule is the
+    // one of 1.2.3: the loopback OR a request the host's connection service
+    // admits — a signed-in remote browser is let through, because the hosted
+    // `dsh web` interface reads these routes from the browser. See
+    // `routeAllowed`.
+    // THE CHECK BELOW IS THE SECOND LINE OF DEFENCE, AND IT USES THE SAME RULE
+    // AS `routeAllowed` (2026-12-13): the gate of the registration wraps every
+    // request of this route first, and this check asks the very same question
+    // again — so the two can never disagree about who may pass. A check that
+    // only knew the loopback would refuse a remote browser the host had
+    // already admitted, which is what 1.2.3 did NOT do.
+    auth: 'anonymous',
     handler: (req, res) => {
-      const remote = req && req.socket ? req.socket.remoteAddress : undefined
-      const loopback = remote === undefined
-        || remote === '127.0.0.1'
-        || remote === '::1'
-        || remote === '::ffff:127.0.0.1'
-      if (!loopback && !admittedByConnection(ctx, req)) {
+      if (!routeAllowed(ctx, req, 'anonymous')) {
         res.statusCode = 403
         res.setHeader('content-type', 'application/json; charset=utf-8')
         res.end('{"ok":false,"error":"loopback-only"}')
@@ -17316,7 +17612,11 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
     schedulePluginWatch(ctx, runtime, config)
     for (const entry of routes) {
       try {
-        target.effect(() => webServer.register(entry.route), 'dsh-autorestart: ' + entry.name + ' route')
+        // EVERY ROUTE GOES THROUGH THE SAME GATE (2026-12-12): the route keeps
+        // its `auth` field for the host that reads it, and the handler is
+        // wrapped so that the host that ignores `auth` still gets the plugin's
+        // own admission. See `guardRoute`.
+        target.effect(() => webServer.register(guardRoute(ctx, entry.route)), 'dsh-autorestart: ' + entry.name + ' route')
         runtime.registeredRoutes.push(entry.name)
       } catch (error) {
         // A duplicate registration means another load of this plugin already owns it.

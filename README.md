@@ -9,7 +9,11 @@ Restart DeepSeek Harness without losing the work that is currently running.
 
 Chinese version: [README.zh.md](docs/README.zh.md)
 
-Current version: **1.2.2**
+Current version: **1.2.4**
+
+Requires DSH **>=0.2.2-rc.2 <0.4.0-0**. The version gate lives in the manifest's `engines.dsh` (`>=0.2.2-rc.2 <0.4.0-0`) — there is no second place saying it. Both ends of that range were run for real: the desktop app on **0.3.0-rc.1** and a hosted `dsh web` on **0.2.2-rc.2**.
+
+Why the range looks like that: the two host generations differ in what they can do. **From 0.3.0-rc.1 the desktop host has no `connection.requestRejection` and no `connection.authenticatedUrl`** — it authenticates a route itself, from the `auth` field the plugin declares, and it hands the signed access link over through the `webserver/entry-url` event. **0.2.2-rc.2 (the hosted `dsh web`) still has both methods**, but its web server ignores the `auth` field of a route, so the plugin keeps an admission of its own there. The plugin asks the running host which of the two it is and behaves accordingly.
 
 ## What it does
 

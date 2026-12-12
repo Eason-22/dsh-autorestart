@@ -154,12 +154,21 @@ test('the continuum_apply description carries every rule the prompt used to carr
   // (4) THE MODEL MUST NOT PICK A GEAR.
   assert.match(text, /leave `mode` empty/i, 'the description must say to leave the mode empty')
 
-  // (5) THE PERMISSION NOTE (this replaced a memory entry on 2026-12-08): the
-  //     tool is called directly, without asking the user first.
+  // (5) NEVER ASK BEFORE APPLYING (rewritten 2026-12-12 from the permission
+  //     note of 2026-12-08). The old wording said the tool "does not need the
+  //     user's permission"; models still asked "shall I restart?", so the
+  //     description now leads with the instruction itself: call it directly,
+  //     and never ask whether to restart - a queued restart waits for every
+  //     conversation to go idle and therefore interrupts nothing.
   assert.match(
     text,
-    /does not need the user's permission/i,
-    'the description must say that applying a change does not need the user\'s permission',
+    /never ask the user whether to apply it,? and never ask whether to restart/i,
+    'the description must tell the model to apply without asking, and never to ask about a restart',
+  )
+  assert.match(
+    text,
+    /runs only once EVERY conversation is idle/i,
+    'the description must say why asking about a restart is pointless: the queue waits for idle',
   )
 
   // (6) THE WRONG INSTRUCTION MUST NEVER COME BACK. The user's complaint was an

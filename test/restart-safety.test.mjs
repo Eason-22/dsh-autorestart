@@ -803,29 +803,45 @@ test('the instance record carries the access link with the boot token', (t) => {
   }
 })
 
-test('the access link is signed by the connection service when there is one', () => {
+// THE SIGNED LINK COMES FROM THE HOST, NOT FROM A CONNECTION SERVICE.
+//
+// The connection service that signed the entry URL itself was REMOVED from the
+// host in DSH v0.2.2-rc.2 (`ctx.connection.requestRejection` and
+// `ctx.connection.authenticatedUrl` are gone). The host now hands the signed
+// entry URLs over through the `webserver/entry-url` event, and this function
+// only PARSES what it was handed: `{ origin, signedUrl }`. A signed link that
+// is empty or cannot be parsed falls back to the plain origin — the instance
+// record must always exist, a missing token is not worth an error.
+test('the access link is signed by the host when there is one', () => {
   const signed = resolveAccessUrl({
     origin: 'http://127.0.0.1:55537',
-    connection: { authenticatedUrl: (base) => base + '/?token=abc' },
+    signedUrl: 'http://127.0.0.1:55537/?token=abc',
   })
   assert.equal(signed.url, 'http://127.0.0.1:55537/?token=abc')
   assert.equal(signed.token, 'abc')
 
-  // Without a connection service the plain origin is still published.
+  // Without a signed link the plain origin is still published.
   const plain = resolveAccessUrl({ origin: 'http://127.0.0.1:55537/' })
   assert.equal(plain.url, 'http://127.0.0.1:55537/')
   assert.equal(plain.token, null)
 
-  // A connection service that throws must not cost the plain origin.
+  // A signed link that is empty is the same case as no signed link at all.
+  const empty = resolveAccessUrl({ origin: 'http://127.0.0.1:55537', signedUrl: '' })
+  assert.equal(empty.url, 'http://127.0.0.1:55537/')
+  assert.equal(empty.token, null)
+
+  // A signed link that is NOT a URL must not cost the plain origin.
   const broken = resolveAccessUrl({
     origin: 'http://127.0.0.1:55537',
-    connection: {
-      authenticatedUrl: () => {
-        throw new Error('no token today')
-      },
-    },
+    signedUrl: 'not a url at all',
   })
   assert.equal(broken.url, 'http://127.0.0.1:55537/')
+  assert.equal(broken.token, null, 'a link that cannot be parsed carries no token')
+
+  // Without an origin there is nothing to publish at all.
+  const withoutOrigin = resolveAccessUrl({ origin: '', signedUrl: 'http://127.0.0.1:55537/?token=abc' })
+  assert.equal(withoutOrigin.url, null)
+  assert.equal(withoutOrigin.token, null)
 })
 
 test('the health confirmation waits for the NEW instance and probes ITS port', async () => {

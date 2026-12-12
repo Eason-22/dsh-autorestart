@@ -49,7 +49,7 @@ import {
   decodeRegistryBytes,
   expandXdgHome,
   installIconCopy,
-  installRescueShortcut,
+  installRescueShortcut as installRescueShortcutRaw,
   isWsl,
   parseArgs,
   POSIX_LAUNCHER_FILE,
@@ -84,6 +84,37 @@ const usedDesktops = [];
 const ICON_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shortcut-icon-'));
 temporaries.push(ICON_DIR);
 process.env.LOCALAPPDATA = ICON_DIR;
+
+/**
+ * THE ICON COPY OF EVERY REAL INSTALLATION GOES HERE — a NATIVE path.
+ *
+ * WHY THIS EXISTS (2026-12-12): the installer computes the copy's directory
+ * with the SEMANTICS OF THE TARGET PLATFORM (a Windows path when the test
+ * simulates `platform: 'win32'`). On a Linux host that Windows path is just a
+ * weird FILE NAME, so the copy landed in the CURRENT DIRECTORY — which is the
+ * repository root when the suite runs — under a name like
+ * `\home\fg\AppData\Local\dsh-autorestart\icon.ico`. Every full test run
+ * therefore littered the repository, and `git add -A` would have published it.
+ *
+ * The fix is here, in the test: a copy that is really made goes to a NATIVE
+ * path under the temp directory, so it cannot land in the repository at all.
+ * A DRY RUN still reports the default path (that is what it is for).
+ */
+const NATIVE_ICON_COPY = path.join(ICON_DIR, 'dsh-autorestart', 'icon.ico');
+
+/**
+ * The installer, with the icon copy pointed at a native temp path.
+ *
+ * @param {object} [options]
+ * @returns {Promise<object>}
+ */
+function installRescueShortcut(options = {}) {
+  const merged = { ...options };
+  if (merged.dryRun !== true && merged.iconCopyPath === undefined) {
+    merged.iconCopyPath = NATIVE_ICON_COPY;
+  }
+  return installRescueShortcutRaw(merged);
+}
 
 /**
  * A fresh temp directory, used as the "desktop" in a test.

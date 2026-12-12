@@ -4,6 +4,17 @@ test/*dsh-shortcut-icon-*
 test/*AppData*
 *dsh-shortcut-icon-[0-9A-Za-z]*/
 home*AppData*Local*
+# 全量测试跑完留在仓库根的图标副本（2026-12-12）：救援工具按「目标平台」的
+# 路径语义拼目录，Linux 上跑就把整条 Windows 路径压成了一个目录名，落在当前
+# 目录（跑测试时就是仓库根）。那个名字的前导分隔符在 Linux 上是反斜杠、在
+# Windows 上是 U+F05C，所以只能按尾巴匹配。仓库里真正的图标在 assets/ 下，
+# 已经被跟踪，不受这条规则影响。
+/*icon.ico
+*dsh-shortcut-icon-*
+*AppData*Local*
+# 协作工具的临时账本（2026-12-12）：它是本机的工作记录，不是插件的一部分，
+# 绝不能被发布提交带进去。
+.agent-teams/
 # 救援台的快捷方式包装脚本是按机器生成的（`launch-rescue-<profile 名>.bat`），
 # 里面写死本机的 profile 路径：对别人是错的，还暴露机器信息。
 # 真正的启动器 `launch-rescue.bat` 不带那个短横线，所以这条规则不会误伤它。

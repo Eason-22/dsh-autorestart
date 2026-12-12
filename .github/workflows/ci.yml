@@ -25,5 +25,138 @@ jobs:
       - name: Show environment
         run: node --version && npm --version
 
+      # ── 第一步：跑检查，把输出同时 tee 到日志文件 ─────────────────────────────
+      # ★ 变量 ①：检查命令 —— 保持原来那条 `node --test test/` 不变，只加 tee。
+      # ★ 变量 ②：日志文件名 —— 落**仓库外**（runner 的临时目录，Windows 上也有），
+      #   免得日志落进工作目录被仓里的自检当成多余文件；落仓库外就不用改 .gitignore。
+      # ★ 变量 ⑤：id 必须与下面第二步的 steps.checks.outcome 对上。
+      # ★ 必须 shell: bash：GitHub 的 bash 带 pipefail，tee **不会**把检查的红吞掉
+      #   （这一步照样红，只是输出同时留了档）。
       - name: Run the test suite
-        run: node --test test/
+        id: checks
+        shell: bash
+        run: node --test test/ 2>&1 | tee "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/checks.log"
+
+      # ── 第二步：失败时写摘要 + 环境指纹 ──────────────────────────────────────
+      # ★ 这一步必须**独立成一步**、而且必须带 if: always()：
+      #   GitHub 的 `shell: bash` 实际执行 `bash --noprofile --norc -eo pipefail {0}`，
+      #   `-e` 会在「上一步管道失败」的那一刻就中断**同一个 run 块**
+      #   ⇒ 同一个块里用 PIPESTATUS 写摘要**根本走不到**（那样写，摘要从来没生效过）。
+      #   拆成两步之后：上一步红不绿，这一步都会跑 ⇒ 失败原文一定进得了摘要。
+      - name: 写作业摘要（失败原文 + 环境指纹）
+        if: always()
+        shell: bash
+        env:
+          # ★ 变量 ⑤：关键步骤各自的结论（GitHub 自己记的，不是猜的）
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+        run: |
+          set -uo pipefail; set +e   # ★ 为什么要 set +e：GitHub 的 shell 恒带 -e（bash --noprofile --norc -eo pipefail），
+                                     #   只写 set -uo pipefail **关不掉**它 ⇒ 这一步里任何一条命令失败都会**打断后面的写入**，
+                                     #   摘要会写不全（指纹段直接就没了）。显式 set +e 才是「写入不被前面的失败打断」。
+          summary="${GITHUB_STEP_SUMMARY:-}"
+          if [ -z "$summary" ]; then
+            echo "GITHUB_STEP_SUMMARY 没设 —— 跳过写摘要" >&2
+            exit 0
+          fi
+          # GitHub 对单个作业的摘要有 1 MiB 硬上限 ⇒ 本步骤自己再兜一层（超了截断）
+          LIMIT=$((1024 * 1024))
+          LOG="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/checks.log"   # ★ 变量 ②（与第一步同一个写法）
+          CHECKS_OUTCOME="${CHECKS_OUTCOME:-unknown}"
+
+          # ── 失败原文：从日志里捞「失败行 + 它下面的缩进原文」──────────────────
+          # ★ 变量 ③：下面 FAIL_RE 这一行 = 「什么算失败行」——**按你的检查脚本改这一行**。
+          #   本仓跑的是 Node 的 test runner（node 24），真实输出长这样：
+          #     test at test\xxx.test.mjs:19:1            ← 哪个文件第几行
+          #     ✖ <用例名> (12.3ms)                       ← 失败用例名（spec 报告器）
+          #       AssertionError [ERR_ASSERTION]: ...     ← 断言原文（缩进两格）
+          #         + actual - expected / + 1 / - 2       ← 期望与实际
+          #   老版本 Node 的 TAP 报告器则是 `not ok 1 - <用例名>`。
+          # ★★ 为什么这一行里**没有**那个 ✖ 符号：把 ✖ 直接写进 awk 的正则，在
+          #   **locale 不是 UTF-8** 的机器上（gawk/mawk 会把这个字符当成非法字节、
+          #   降级成一个 `?`）整个正则就非法 ⇒ awk 直接报错退出 ⇒ **失败原文一个字都捞不到**
+          #   （本机实测：这么写时摘要里的失败块是空的）。所以标记一律用 ASCII；
+          #   用例名那一行靠下面 awk 的「test at 后面再取一行」顺手带上（✖ 只出现在
+          #   **输出**里，不出现在**正则**里）。
+          #   （这里不用 \b —— mawk 不认词边界，用「后面不是字母数字下划线」代替。）
+          FAIL_RE='^[[:space:]]*(not[[:space:]]+ok([^A-Za-z0-9_]|$)|AssertionError|test[[:space:]]+at[[:space:]]|\[FAIL\]|FAIL([^A-Za-z0-9_]|$)|FAILED([^A-Za-z0-9_]|$))'
+          fail_lines=""
+          if [ -f "$LOG" ]; then
+            # ★ 与模板的三处差别，都是按本仓真实输出调的：
+            #   ① 「空行也算失败块的一部分」——Node 的断言 diff 里本来就有空行
+            #      （+ actual - expected 之后），按「只收缩进行」会把 diff 截断。
+            #   ② 「同一行只印一次」——失败用例名在正文和末尾的失败清单里各出现一次。
+            #   ③ 「test at 后面那一行也带上」——那一行就是失败用例名（spec 报告器）。
+            fail_lines=$(awk -v re="$FAIL_RE" '
+              $0 ~ re {
+                if (!seen[$0]++) print
+                inblk = 1
+                if ($0 ~ /test[[:space:]]+at[[:space:]]/) want = 1; else want = 0
+                next
+              }
+              inblk && want { print; want = 0; next }
+              inblk && (/^[[:space:]]/ || $0 ~ /^[[:space:]]*$/) { print; next }
+              inblk { inblk = 0 }' "$LOG" 2>/dev/null || true)
+          fi
+
+          # ── 1. 步骤结论（永远写：让人一眼知道是哪个步骤红了）──────────────────
+          #   ★ 这一行也暴露「联动」有没有接对：id 与 steps.checks.outcome 对不上时，
+          #     这里显示 unknown（而不是编一个结论出来）。
+          {
+            echo "## 📋 步骤结论"
+            echo ""
+            echo "| 步骤 | 结论 |"
+            echo "| --- | --- |"
+            echo "| 检查 | $CHECKS_OUTCOME |"
+            echo ""
+          } | head -c "$LIMIT" >> "$summary" || true
+
+          # ── 2. 失败块 ───────────────────────────────────────────────────────
+          if [ "$CHECKS_OUTCOME" = "failure" ] || [ -n "$fail_lines" ]; then
+            {
+              echo "## ❌ 检查失败"
+              echo ""
+              echo "失败原文（$LOG —— 上一步 tee 出来的原始输出）："
+              echo ""
+              echo '```text'
+              printf '%s\n' "$fail_lines"
+              echo '```'
+            } | head -c "$LIMIT" >> "$summary" || true
+          elif [ "$CHECKS_OUTCOME" = "success" ] && [ -f "$LOG" ]; then
+            {
+              echo "## ✅ 检查通过"
+            } | head -c "$LIMIT" >> "$summary" || true
+          else
+            {
+              echo "## ❌ 更早一步就红了（检查没跑到）"
+              echo ""
+              echo "检查没跑起来（或没留下日志文件）⇒ 失败点在更早那几步；完整输出见作业日志。"
+            } | head -c "$LIMIT" >> "$summary" || true
+          fi
+
+          # ── 3. 环境指纹（永远写：失败时最需要的就是它）────────────────────────
+          # ★ 变量 ④：指纹项 —— 按你的仓增删。**只放版本/平台这类读数**，
+          #   绝不 dump 环境变量、令牌、密钥、用户目录里的文件内容（摘要是公开的）。
+          nav_lang=$(node -e "console.log('navigator.language:', typeof navigator==='undefined'?'none':navigator.language)" 2>/dev/null || true)
+          loc=$(locale 2>/dev/null || true)
+          {
+            echo "## 🧪 环境指纹"
+            echo ""
+            echo '```text'
+            echo "node -v: $(node -v 2>/dev/null || echo 'node 不可用')"
+            echo "npm -v: $(npm -v 2>/dev/null || echo 'npm 不可用')"
+            echo "uname -a: $(uname -a 2>/dev/null || echo 'uname 不可用')"
+            echo "pwd: $(pwd 2>/dev/null || echo 'pwd 不可用')"
+            echo "git rev-parse HEAD: $(git rev-parse HEAD 2>/dev/null || echo '取不到（不是 git 仓？）')"
+            echo "git status --short:"
+            git status --short 2>/dev/null | head -50 || true
+            # ★ lock 在不在：有些仓的自检会因为「装依赖时自己生成的 lock」而红 ⇒ 这一项能一眼看出来。
+            echo "package-lock.json: $(ls package-lock.json 2>/dev/null || echo 'no lock')"
+            echo "${nav_lang:-navigator.language: none}"
+            echo "locale:"
+            if [ -n "$loc" ]; then
+              printf '%s\n' "$loc"
+            else
+              echo "（locale 不可用）"
+            fi
+            echo '```'
+          } | head -c "$LIMIT" >> "$summary" || true

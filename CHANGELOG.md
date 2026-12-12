@@ -1,5 +1,68 @@
 中文 / English
 
+## 1.2.4 — 2026-12-12
+
+### 一、根会话的判定不再调用已经没了的 `ctx.agents.roots()`
+
+DSH **v0.2.1-rc.3** 移除了 `ctx.agents.roots()`。插件拿它判定「这是不是根会话」——**这个调用每次都抛错**，判定落空，于是**所有 agent 都被当成了根会话**。
+
+现在改成读 Session header 的 `origin`：**`origin !== 'subagent'` 就是根会话**。
+
+### 二、路由的鉴权按宿主能力分两条路
+
+两代宿主在「谁来放行」这件事上不一样：
+
+- **DSH v0.2.2-rc.2（托管 `dsh web`）仍然带着** `ctx.connection.requestRejection`——但它的 webserver **不认路由上的 `auth` 字段**，所以插件必须自己问宿主「你是谁」。
+- **DSH v0.3.0-rc.1（桌面端）已经没有**这个接口了：它自己读 `auth`，在 handler 之前完成鉴权。
+
+插件按「这台宿主有没有连接服务」分两条路：
+
+- **新宿主**（没有连接服务）：`required` 路由**恒放行**（宿主已经鉴权完），`anonymous` 路由**只放行本机**。
+- **旧宿主**（有连接服务）：**本机放行，或者宿主认可就放行**——与 1.2.3 同一条规则，`required` 和 `anonymous` 都是这一条。其中 `POST /sleep` 标了 `strictAdmission`：**必须宿主认可**，本机也不例外——「来自 127.0.0.1」证明不了什么，本机任何进程都够得着回环地址。**这道严格门只管 `POST`**：`GET /sleep` 只是读状态，1.2.3 是在问准入之前就回答的，客户端靠它轮询「待关机」状态，本机进程没有 cookie、老宿主会拒绝它——所以它沿用 1.2.3 的口径。
+
+路由仍然**显式声明 `auth`**（新宿主读它）：
+
+- 被本机进程轮询的**只读**路由 → `anonymous`
+- **变更类**路由 → `required`
+
+在新宿主上，**远程已认证的浏览器不再被 403**（此前这些路由没有显式声明 `auth`，而那条探测又已经失效）。
+
+**7 条只读路由的内层检查与这道准入同口径**（2026-12-13）：每条 `anonymous` 路由在自己的 handler 里还会再问一次同一个问题（`routeAllowed(ctx, req, 'anonymous')`），所以两处永远不会给出不同的答案。老宿主上一个**已登录的远程浏览器**读得到 `/health`、`/announcements`、`/plugin-inventory` 这些路由——托管端界面靠它们。
+
+### 三、签名 URL 两条路都留着
+
+`ctx.connection.authenticatedUrl` 在 **DSH v0.3.0-rc.1**（桌面端）**没有了**，在 **DSH v0.2.2-rc.2**（托管 `dsh web`）**还有**。
+
+所以两条路都留着：**宿主自己签**（旧宿主，`connection.authenticatedUrl`）→ 写进实例记录；**订阅宿主的 `webserver/entry-url` 事件**（新宿主，Token provider 的签名 URL）→ 写进实例记录。**两个都没有就写 plain origin**，宿主签名时抛异常也**退回 plain origin**，不崩。
+
+### 四、清单第一次有版本闸
+
+此前 `package.json` 既没有 `engines.dsh` 也没有 `peerDependencies`，等于**任何 DSH 版本都放行**——插件装到哪个版本上都会被当成可加载。
+
+现在写上：
+
+```json
+"engines": { "dsh": ">=0.2.2-rc.2 <0.4.0-0" }
+```
+
+下界不是随便定的：**0.2.2-rc.2 是插件仍然要支持的那一版托管 `dsh web`**——它带着 `requestRejection` / `authenticatedUrl`，但它的 webserver 不认路由的 `auth` 字段，所以插件要按宿主能力分两条路；**从 0.3.0-rc.1 起桌面端不再有这两个接口**。下界挡住比它更老的宿主（语义不同），上界挡住未来的 `0.4.0`。**这个范围的两端都真机跑过**：桌面端 `0.3.0-rc.1`、托管 `dsh web` `0.2.2-rc.2`。
+
+同时**删掉 `dsh.compatibility.dshReleases` 整块**：全安装搜索 `dshReleases` 是 **0 命中**——宿主和 dshmarket 都不读它。留着它等于同一个版本闸有两处说法，其中一处还写着过期的 `0.2.1-rc.2`。现在**版本闸只有 `engines.dsh` 一处**。
+
+---
+
+This release makes the plugin use the APIs the running host actually has, and gives the manifest a version gate for the first time.
+
+1. **The root session is no longer detected through an API the host removed.** DSH **v0.2.1-rc.3** removed `ctx.agents.roots()`, and the plugin called it to decide "is this the root session" — **the call threw every time**, so the decision never produced an answer and **every agent was treated as a root session**. The plugin now reads the Session header instead: **`origin !== 'subagent'` means root session**.
+
+2. **The route authentication follows what the running host can do.** The two host generations differ in who admits a request: **DSH 0.2.2-rc.2** (the hosted `dsh web`) **still has** `ctx.connection.requestRejection`, but its web server **IGNORES** the `auth` field of a route — so the plugin has to ask the host who is talking. **DSH 0.3.0-rc.1** (the desktop app) **no longer has** that API: it reads `auth` itself and authenticates the caller before the handler runs. The plugin therefore asks one question — "does this host have a connection service?" — and answers it two ways: on the new host a `required` route is always served (the host authenticated it) and an `anonymous` route is served from this machine only; on the old host the rule of 1.2.3 holds — the loopback, or a request the host's connection service admits — with one exception: `POST /sleep` is marked `strictAdmission`, so the **host must admit it even for a local caller** ("it came from 127.0.0.1" proves nothing: every process on this machine can reach the loopback address). **The strict gate covers the `POST` only**: `GET /sleep` only reads the state, and 1.2.3 answered it before the admission question was asked at all — the client polls it for the pending-shutdown state, and that poll has to keep working when the host refuses a caller without credentials. The routes still **declare `auth` explicitly** for the host that reads it: the **read-only** routes polled by a local process stay `anonymous`, the **mutating** routes use `required`. On the new host, **a remote, already authenticated browser is no longer refused with 403**.
+
+**The inner check of the seven read-only routes asks the SAME question** (2026-12-13): every `anonymous` route asks `routeAllowed(ctx, req, 'anonymous')` again inside its handler, so the two gates can never disagree about who may pass. A signed-in **remote** browser therefore still reads `/health`, `/announcements` and `/plugin-inventory` on the old host — the hosted interface needs them.
+
+3. **The signed URL has two paths, one per host generation.** `ctx.connection.authenticatedUrl` is **gone in DSH 0.3.0-rc.1** (the desktop app) and **still there in DSH 0.2.2-rc.2** (the hosted `dsh web`), so both paths are kept: the host signs it itself (old host) and the plugin **subscribes to the host's `webserver/entry-url` event** (new host, the Token provider's signed URL), and **both write it into the instance record**. A host that can do neither keeps the plain origin, and a host that throws while signing falls back to the plain origin instead of crashing.
+
+4. **The manifest has a version gate for the first time.** `package.json` had neither `engines.dsh` nor `peerDependencies`, which meant **every DSH version was let in** — the plugin was treated as loadable on whatever host it was installed on. It now declares `"engines": { "dsh": ">=0.2.2-rc.2 <0.4.0-0" }`. The lower bound is not arbitrary: **0.2.2-rc.2 is the hosted `dsh web` the plugin still has to work on** — it carries `requestRejection` / `authenticatedUrl`, but its web server ignores the `auth` field of a route, so the plugin needs both paths; **from 0.3.0-rc.1 the desktop host no longer has those two APIs**. The lower bound keeps an older host (a different meaning) out, the upper bound keeps a future `0.4.0` out. **Both ends were run for real**: the desktop app on `0.3.0-rc.1` and a hosted `dsh web` on `0.2.2-rc.2`. The whole `dsh.compatibility.dshReleases` block is **deleted**: a search over the whole installation returns **0 hits** for `dshReleases` — neither the host nor dshmarket reads it. Keeping it would mean two statements of the same version gate, one of them stale (`0.2.1-rc.2`). The version gate now lives in **one** place: `engines.dsh`.
+
 ## 1.2.3 — 2026-12-09
 
 ### 只修一条跨平台测试（功能无变化）

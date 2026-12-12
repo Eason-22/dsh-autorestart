@@ -286,13 +286,21 @@ test('真实快照目录（只读）能列出全部快照，且目录里没有�
     return;
   }
   // 指纹：目录里每个条目的名字、大小、修改时间。跑完之后必须一模一样。
+  //
+  // 用 lstat，不跟随符号链接（2026-12-12）：快照里可能带着 LINUX 侧的符号
+  // 链接（目标写成 /mnt/c/... ），Windows 解析不了，`statSync` 会抛
+  // EACCES，整条只读检查直接崩掉——崩掉就没有指纹可比了。
+  // 这不是把断言放宽：指纹要回答的是「这个目录里有没有被写过」，那就该看
+  // 这个目录里的条目本身，而不是条目指向的地方。链接本身也是这个目录里的
+  // 一个条目，它的大小和修改时间照样进指纹。
   const fingerprint = () => {
     const out = [];
     const walk = (dir, prefix) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : 1)) {
         const full = path.join(dir, entry.name);
-        const stat = fs.statSync(full);
+        const stat = fs.lstatSync(full);
         out.push(`${prefix}${entry.name}:${stat.size}:${Math.round(stat.mtimeMs)}`);
+        // readdir 的 isDirectory 对符号链接一律是 false，所以链接不会被跟进去。
         if (entry.isDirectory()) walk(full, `${prefix}${entry.name}/`);
       }
     };

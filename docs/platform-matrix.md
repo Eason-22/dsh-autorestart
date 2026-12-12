@@ -339,6 +339,14 @@ macOS 上没有任何一处代码做过真机验证；远程 SSH 无图形环境
 | 「重启前备份默认留 2 份」 | **默认 2 份**，可在设置页设为 **2–10** 份（`maxBackups`） | `lib/backup.js` 的 `backupLimitInfo`、`index.js` 的 `maxBackups` schema |
 | 「容器里关机命令是空的、什么都不会执行」 | 容器**不被识别**，走普通 Linux 分支（`systemctl poweroff` → 退 `shutdown -h now`） | `lib/sleep.js` |
 
+**1.2.4 的真机读数**（2026-12-12 ~ 13，两端都真跑过）：
+
+- **桌面端（DSH 0.3.0-rc.1）**：`GET /__dsh_autorestart/health` → **200**，`{"ok":true,"version":"1.2.4","phase":"running","pendingRestart":false}`；全量测试 `1746 / 1746 / fail 0`（exit 0）。
+- **托管 `dsh web`（DSH 0.2.2-rc.2，WSL Ubuntu-22.04，端口 5601）**：同一健康路由 **200**，`version 1.2.4`、`bootId c76d27af…`；实例记录 `access.json` **带 token**（`hasToken: true`，这正是恢复 `connection.authenticatedUrl` 后的效果）；`POST /sleep {"action":"cancel"}` **无凭据** → **403 `not-admitted`**、**真实 cookie 会话**（`?token=` 换 cookie，303 + 4 个 cookie）→ **200** 且处理器真的返回了状态；`GET /sleep` 无凭据 → **200**（只读状态，不受严格门影响）。
+- **版本闸**：`engines.dsh = ">=0.2.2-rc.2 <0.4.0-0"`。下界 = 插件仍要支持的托管 `dsh web`；上界挡未来的 0.4.0。实测 `0.2.2-rc.2` 与 `0.3.0-rc.1` 都 SATISFIED，`0.4.0` 不满足（宿主自带 semver 7.8.6 + `includePrerelease`）。
+- **两代宿主的分工**（本版的核心）：`0.2.2-rc.2` **仍带** `requestRejection` / `authenticatedUrl`，但它的 webserver **完全不认路由的 `auth`**（`authorize/authPolicy` 命中 0）→ 插件必须自己问宿主；`0.3.0-rc.1` 这两个接口**没了**，改由宿主读 `auth` 在 handler 之前鉴权，签名 URL 走 `webserver/entry-url` 事件。
+- **未验（如实写）**：托管 web 的**设置页里「插件条目可见」**这一层本轮没抓到（设置页入口的 selector 两次匹配失败）；WSL 无 systemd / 原生 Linux 两栏本版未验。
+
 ## 八、怎么自己验一遍
 
 插件自带测试套件，在包目录下跑：

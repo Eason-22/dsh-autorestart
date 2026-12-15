@@ -73,6 +73,8 @@
   "cancelPanelOthers": "还有 {n} 个会话也在等这次重启",
   "cancelPanelOthersAfter": "还剩 {n} 个会话在等",
   "cancelPanelAria": "待重启详情",
+  "cancelBlockersTitle": "占用会话（点一下就跳过去）",
+  "cancelBlockerAria": "打开会话「{title}」",
   "cancelButton": "取消我的这次重启",
   "cancelButtonAria": "取消我的这次重启",
   "cancelLocked": "正在重启，已经不能取消了",

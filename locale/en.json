@@ -73,6 +73,8 @@
   "cancelPanelOthers": "{n} other session(s) are waiting for this restart too",
   "cancelPanelOthersAfter": "{n} session(s) are still waiting",
   "cancelPanelAria": "Pending restart details",
+  "cancelBlockersTitle": "Blocking sessions (click one to jump there)",
+  "cancelBlockerAria": "Open the session \"{title}\"",
   "cancelButton": "Cancel my restart",
   "cancelButtonAria": "Cancel my restart",
   "cancelLocked": "Restarting — this can no longer be cancelled",

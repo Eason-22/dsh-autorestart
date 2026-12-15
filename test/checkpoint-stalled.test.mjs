@@ -60,6 +60,26 @@ function fakeAgent(id) {
 }
 
 /**
+ * A delegated child, as the host reports it (2026-12-13, restart cycle).
+ *
+ * The session header carries the origin and the session that created it: that
+ * is where the host writes the fact down, and it is the ONE rule the plugin
+ * asks.
+ */
+function childAgent(id, parentId) {
+  return {
+    id,
+    status: 'running',
+    session: { header: { id, origin: 'subagent', parentSession: parentId } },
+    inbox: { nextStep: [], nextTurn: [] },
+    followups: [],
+    followup(message) {
+      this.followups.push(message)
+    },
+  }
+}
+
+/**
  * A fake host context.
  *
  * `emit` passes EVERY argument to the listener, because the host delivers
@@ -336,4 +356,36 @@ test('a session that is not in the checkpoint gets no activity record', () => {
   const entry = fake.runtime.state.sessions[SESSION_ID]
   assert.ok(entry, 'the real session is still there')
   assert.equal(entry.sessionId, SESSION_ID)
+})
+
+test('a delegated child is reported as a child, not as a conversation', () => {
+  // A delegated child blocks the restart like any other worker, but it is NOT
+  // a conversation: it has no inbox of its own, and the host refuses it for
+  // ever (`session/agent-busy: ... is owned by subagent routing`). The report
+  // says WHAT blocks, so the kind has to be right — and it is read from the
+  // ONE rule (the session header the host writes down).
+  //
+  // The second child has NO readable parent: the old rule asked "which session
+  // created it?" and answered "it is a conversation" when that question could
+  // not be read. The origin alone must decide.
+  const fake = boot({
+    agents: [fakeAgent(SESSION_ID), childAgent('sess-child', SESSION_ID), childAgent('sess-orphan', null)],
+  })
+
+  const out = fake.statusTool.execute({})
+  assert.ok(Array.isArray(out.blockedBy), 'the answer carries blockedBy')
+
+  const child = out.blockedBy.find((entry) => entry.sessionId === 'sess-child')
+  assert.ok(child, 'the delegated child blocks the restart')
+  assert.equal(child.kind, 'subagent', 'a delegated child is reported as a child, not as a conversation')
+  assert.equal(child.label, TITLE, 'it is named after the session that created it')
+
+  const orphan = out.blockedBy.find((entry) => entry.sessionId === 'sess-orphan')
+  assert.ok(orphan, 'the child without a readable parent blocks the restart too')
+  assert.equal(orphan.kind, 'subagent', 'a child is a child even when its parent cannot be read')
+  assert.doesNotMatch(String(orphan.name), /sess-orphan/, 'a raw session id must never be shown')
+
+  const root = out.blockedBy.find((entry) => entry.sessionId === SESSION_ID)
+  assert.ok(root, 'the conversation blocks the restart too')
+  assert.equal(root.kind, 'session', 'a conversation is reported as a conversation')
 })

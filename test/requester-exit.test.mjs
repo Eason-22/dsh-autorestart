@@ -28,6 +28,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import { apply } from '../index.js'
 import { recoveredSessionIdsOf } from '../lib/recovery-bus.js'
@@ -188,7 +189,10 @@ test('④ "was in this restart" is asked before "nothing" - by construction', ()
   // The branch order in `recoverSession` is: involved-set first, `nothing` second.
   // This test pins the ORDER in the source, so a refactor that swaps them fails
   // here instead of in the field.
-  const source = fs.readFileSync(path.join(process.cwd(), 'index.js'), 'utf8')
+  // Relative to THIS FILE, not to process.cwd(): under `node --test test/` (the
+  // CI command) the runner may start the file with the test directory as cwd,
+  // so `cwd/index.js` looked for `test/index.js` and failed on the runner only.
+  const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'index.js'), 'utf8')
   const involved = source.indexOf('wasInThisRestart(runtime, sessionId)')
   const nothing = source.indexOf("'session-not-pending'")
   assert.ok(involved > 0, 'the guard exists')

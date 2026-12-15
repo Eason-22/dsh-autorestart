@@ -130,6 +130,45 @@ function tempDesktop(label) {
 }
 
 /**
+ * THE TWO VARIABLES WINDOWS ITSELF NEEDS (2026-12-13, task t10).
+ *
+ * A real `.lnk` is created by `New-Object -ComObject WScript.Shell` in a
+ * PowerShell child process, and the Windows Installer cache that the COM
+ * activation writes lives under `%SystemDrive%\ProgramData\...`.
+ *
+ * On a machine whose environment does NOT carry `SystemDrive` /
+ * `ProgramData`, the Installer treats that path as a RELATIVE one and writes
+ * it into the working directory of the test - which is the repository. That
+ * is how `%SystemDrive%/ProgramData/Microsoft/Windows/Caches/` (three `.db`
+ * files, about 950 KB) ended up in the working tree.
+ *
+ * So the two variables are set for the call and restored right after it: the
+ * child inherits them, and the rest of this file is not affected.
+ *
+ * @param {() => Promise<any>} body
+ * @returns {Promise<any>}
+ */
+async function withWindowsInstallerEnv(body) {
+  const previous = {};
+  const wanted = {
+    SystemDrive: process.env.SystemDrive ?? 'C:',
+    ProgramData: process.env.ProgramData ?? 'C:\\ProgramData',
+  };
+  for (const [key, value] of Object.entries(wanted)) {
+    previous[key] = process.env[key];
+    process.env[key] = value;
+  }
+  try {
+    return await body();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
  * A fresh temp directory for the launcher and the wrapper beside it.
  *
  * The wrapper is written NEXT TO the launcher, so the launcher has to live in
@@ -757,7 +796,7 @@ test('GetFolderPath 读不到（返回空串）→ 落回注册表', async () =>
 test(
   'Windows 上真的能建出 .lnk，而且指向变了就重写同一个文件',
   { skip: process.platform === 'win32' ? false : '这个用例要真的调 WScript.Shell，只能在 Windows 上跑' },
-  async () => {
+  async () => withWindowsInstallerEnv(async () => {
     const desktop = tempDesktop('real-lnk');
     const launcher = path.join(desktop, 'launch-rescue.bat');
     const other = path.join(desktop, 'other.bat');
@@ -810,7 +849,7 @@ test(
       samePath(await readWindowsShortcutTarget({ path: changed.path }), other),
       '同一个图标现在指向的是新的目标',
     );
-  },
+  }),
 );
 
 test('测试用的每个桌面目录都在临时目录里，绝不碰真桌面', async () => {

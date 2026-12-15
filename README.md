@@ -9,7 +9,7 @@ Restart DeepSeek Harness without losing the work that is currently running.
 
 Chinese version: [README.zh.md](docs/README.zh.md)
 
-Current version: **1.2.4**
+Current version: **1.2.5**
 
 Requires DSH **>=0.2.2-rc.2 <0.4.0-0**. The version gate lives in the manifest's `engines.dsh` (`>=0.2.2-rc.2 <0.4.0-0`) — there is no second place saying it. Both ends of that range were run for real: the desktop app on **0.3.0-rc.1** and a hosted `dsh web` on **0.2.2-rc.2**.
 
@@ -57,8 +57,8 @@ There is also a **countdown shutdown**: a moon button at the bottom of the sideb
 
 | Tool | What it does |
 |---|---|
-| `continuum_apply` | Make a change to the DSH configuration or to a plugin take effect: the host reloads the changed plugins, and queues a graceful restart (waits for every conversation to be idle) when one is really needed. Leave `mode` empty — the host picks reload / refresh / restart, and you never name a gear yourself unless the user asked for one. Calling it needs no permission. The answer carries a **`did`** key saying which gear was really used — `reload` / `reload+refresh` / `restart-queued` / `nothing`. **`restart-queued` means it was queued, not that it happened** |
-| `continuum_status` | Phase, generation, queued requests, which sessions are blocking |
+| `continuum_apply` | Make a change to the DSH configuration or to a plugin take effect: the host reloads the changed plugins, and queues a graceful restart (waits for every conversation to be idle) when one is really needed. Leave `mode` empty — the host picks reload / refresh / restart, and you never name a gear yourself unless the user asked for one. Calling it needs no permission. The answer carries a **`did`** key saying which gear was really used — `reload` / `reload+refresh` / `restart-queued` / `nothing`. **`restart-queued` means it was queued, not that it happened**. While a restart is already queued, calling it **joins** that restart: this session is registered as one of the sessions it will wake, so it is woken up after the restart to check the result. **Reading** the state does not join — waiting for a restart is not the same as being woken by it. The answer also carries **`willResume`**: will THIS session be woken up after the restart? It is true only when this session is registered in the pending restart — a restart somebody else queued does not carry it, and the answer says so instead of promising a continuation |
+| `continuum_status` | Phase, generation, queued requests, which sessions are blocking. Per session it also says **`youWillBeResumed`** (will the pending restart wake this session?) and `resumeHint` (what to do when it will not). Two more fields say what the PROCESS still owes and what the last call did: **`processNeeds`** (the ledger of pending work — one entry per plugin, with `kind` / `reason` / `firstSeen` / `reportedBy`) and **`lastApply`** (the conclusion of the last `continuum_apply`, with **`stale`** / `staleReason` telling you whether that record is still about the running instance) |
 | `continuum_cancel_restart` | Withdraw a queued request (`scope: "mine"` or `"all"`) |
 | `continuum_park_goal` | Disarm a goal so a queued restart can proceed |
 | `continuum_recover_now` | Retry post-restart recovery immediately |
@@ -133,6 +133,8 @@ The settings page writes these; the defaults are the ones in the code.
 | `sleepCountdownSeconds` | `10` | Countdown length before powering off — a dropdown: `0` / `10` / `20` / `30` / `60` seconds. `10` is only the default for an instance that never set it: a profile that already stores `20` (or `30`, or `60`) keeps that value — nothing is migrated or overwritten |
 | `sleepCommand` | `''` | Override the power-off command |
 | `resumeOnBoot` | `true` | Resume interrupted sessions after a restart |
+| `recoveryParticipants.enabled` | `false` | Whether the plugins that registered as recovery participants are **called**. Off by default — the registration and the broadcast happen either way, so a plugin can be installed and ready before this is turned on. The built-in recovery of the third-party `@nanmicoder/dsh-agent-teams` plugin is not affected by it |
+| `agentTeamsResume` | `interrupted-only` | Which teams of the third-party `@nanmicoder/dsh-agent-teams` plugin are resumed after a restart: `off` = never, `interrupted-only` (the default) = **only the teams this restart interrupted**, `always` = every paused team with unfinished work, **including the ones this restart did not interrupt**. A team you stopped by hand and a plan that was never approved are never touched, in every mode |
 | `recoveryDelayMs` | `6000` | Wait before the first resume attempt |
 | `maxResumeAttempts` | `2` | Resume attempts per session, counted across boots |
 | `maxSessions` | `4` | How many sessions are resumed per boot |
@@ -236,7 +238,7 @@ installation in half even more surely than a restart does.
 
 | It waits for | How it is decided | What you see |
 |---|---|---|
-| **Every conversation to be idle** | The plugin asks the host which sessions are still running. A queued (unclaimed) inbox message blocks for at most `queuedGraceMs`; a **running** conversation always blocks | The restart stays queued; `continuum_status` names the sessions that block it |
+| **Every conversation to be idle** | The plugin asks the host which sessions are still running. A queued (unclaimed) inbox message blocks for at most `queuedGraceMs`; a **running** conversation always blocks | The restart stays queued; `continuum_status` names the sessions that block it, and **the panel of the restart capsule lists them as clickable items** — one click opens the conversation that holds the restart |
 | **The plugin market to be done** | A read-only `GET` of the market's status route (`/dsh-market/status`): `busy` or `active` means "installing". An answer that cannot be read — a timeout, a 404, a non-2xx answer, a body that is not an object — means **"nothing is being installed"**, and the restart goes on exactly as it did before this feature existed | The restart capsule shows a pill ("waiting for the plugin market to finish installing"); the sidebar dot's tooltip says the same thing |
 | **The plugin files to settle** | The profile's `package.json`, `pnpm-lock.yaml`, `node_modules` and `node_modules-link` are fingerprinted; while the fingerprint keeps moving, the restart waits. This catches the installs that never go through the market: a manual `pnpm add`, or the host's own plugin manager | The restart capsule shows a pill ("waiting for a plugin install to finish") |
 | **A goal that is still going** (the shutdown only) | A goal counts as running while it is still **armed**, has not reached a terminal phase (`paused` / `blocked` / `complete` / `completed` / `done`) and still has rounds left. A paused goal, a disarmed goal and a finished goal never hold the machine | The shutdown is held and names the goal that is still working |
@@ -251,6 +253,14 @@ Both of the installation waits have an upper bound, so a broken signal cannot ho
 
 Both probes are read-only: one `GET`, no body, no retry, nothing is written.
 
+## Can other plugins join the recovery
+
+**Yes — and they do not have to know this plugin.** When the recovery phase is over, the plugin announces it **exactly once per host start** on the event `continuum/recovered` — even when there was no session to recover, because "the phase is over" is a fact worth saying and a listener that waits for it must not wait for ever. The payload says which sessions were interrupted and which came back.
+
+A plugin joins through the optional service `continuumRecovery`, with one method: `registerParticipant({name, order, recover})`. The participants are called in `order` (lower first), and **a participant that throws is only a warning** — the sessions are already back, so a plugin that cannot restore its own state does not unmake that. (Participants registered from outside are only called while `recoveryParticipants.enabled` is on; it is off by default.)
+
+**The built-in recovery of the third-party `@nanmicoder/dsh-agent-teams` plugin is one of them.** By default it resumes only the teams **this** restart interrupted: a team you stopped by hand and a plan that was never approved are never touched.
+
 ## Where it writes
 
 | Path | What |
@@ -263,6 +273,11 @@ Both probes are read-only: one `GET`, no body, no retry, nothing is written.
 | `~/.dsh/storages/dsh-autorestart/last-restart-verdict.json` | The **most recent** restart verdict: whether it succeeded, how long it took, and whether the process changed (the `bootId` before and after) |
 | `~/.dsh/storages/dsh-autorestart/restart-history.jsonl` | **The restart ledger**: one line per restart event, keeping at most 200 entries / 1 MB. Each line carries whether the process actually changed and which request it settles |
 | `~/.dsh/storages/dsh-autorestart/desktop-window-state.json` | **The geometry of the desktop window**: position, size and maximized state (desktop client only) |
+| `~/.dsh/storages/dsh-autorestart/last-apply.json` | **The conclusion of the last `continuum_apply`**: what it did, which plugins it replaced, which request it settles, and what it threw if anything. Written atomically (a temporary file and a rename), so a reader never sees half a record. Carries two generations — `bootId` (which process) and `pluginUid` (which instance of this plugin) |
+| `~/.dsh/storages/dsh-autorestart/apply-history.jsonl` | **The apply ledger**: one line per `continuum_apply` call, appended. Capped at 200 lines / 512 KB — when it grows past the limit it is rewritten with its last lines, so it cannot eat the disk of a long-running host |
+| `~/.dsh/storages/dsh-autorestart/last-recovery.json` | **The record of the last recovery**: which sessions were interrupted, which came back, which participants were called and which of them failed. Written on EVERY boot (even when there was nothing to recover), so the file always describes THIS boot and an old failure is never read as a new one |
+
+**Which of these may be deleted**: all three are runtime records, not state. `state.json` is the source of truth for the restart cycle — delete any of the three and the plugin simply recreates it (the next apply writes the conclusion again, the next boot writes the recovery again). What you lose is the history: `apply-history.jsonl` loses the record of the earlier calls, and the other two lose the conclusion of the last run. Nothing in the plugin decides on them — they exist to be READ by you.
 
 **How to use the ledger**: to find any run that claimed success while the process never changed, look at `falseSuccess` on each line — `true` means exactly that. The three answers are kept apart: changed (`true`) / **not changed** (`false`) / **cannot tell** (`null`, e.g. still queued, or the host reported no pid). **"Cannot tell" is deliberately not "not changed"**: turning "don't know" into "didn't happen" would just manufacture a new false conclusion.
 

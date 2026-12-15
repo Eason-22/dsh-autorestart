@@ -8,11 +8,13 @@ import path from 'node:path';
 
 import {
   STATE_VERSION,
+  SUBAGENT_OWNER_REASON,
   beginBoot,
   cancelRestart,
   clearSession,
   createEmptyState,
   entryFor,
+  isSubagentSession,
   markIdle,
   markPendingResume,
   markRunning,
@@ -28,6 +30,7 @@ import {
   setRestartProgress,
   writeState,
 } from '../lib/checkpoint.js';
+import { rootSessionIdOf } from '../lib/identity.js';
 import { PHASES } from '../lib/lifecycle.js';
 
 const T = 1_700_000_000_000;
@@ -601,5 +604,136 @@ test('the stage record keeps the backup scope through progress, a stage change a
   const junk = normalizeState({ ...legacy, restartPhase: { ...legacy.restartPhase, includePlugins: 'yes' } }, T + 7)
   assert.equal(junk.state.restartPhase.includePlugins, null, 'a non-boolean scope is not a scope')
   assert.equal(junk.repaired, true, 'and normalising it is reported')
+})
+
+/* ------------------------------------------------------------------ *
+ * THE IDENTITY OF A REQUESTER (2026-12-13, restart cycle, step 1).
+ *
+ * A delegated child has no inbox of its own: the host refuses it with
+ * `session/agent-busy: session "<id>" is owned by subagent routing`, and it
+ * refuses it for ever. So the request a child makes belongs to the ROOT
+ * conversation it descends from, and a child id must never end up in the
+ * requesters of a pending restart.
+ *
+ * `rootSessionIdOf` is the ONE function that answers "which conversation does
+ * this agent belong to". The cases below are "red when broken": if it ever
+ * answers with the child's own id again, they fail.
+ * ------------------------------------------------------------------ */
+
+test('the root of an agent is the conversation the restart belongs to', () => {
+  // AN ORDINARY CONVERSATION answers with itself.
+  assert.equal(rootSessionIdOf({ id: 'sess-root' }), 'sess-root', 'a conversation is its own root')
+  assert.equal(rootSessionIdOf({ id: 'sess-root', session: { header: {} } }), 'sess-root', 'a session without an origin is a root')
+  assert.equal(rootSessionIdOf({ id: 'sess-side', session: { header: { origin: 'side' } } }), 'sess-side', 'a side session is a root conversation')
+
+  // A DELEGATED CHILD answers with the root it descends from — the header is
+  // where the host writes the origin down.
+  assert.equal(
+    rootSessionIdOf({ id: 'sess-child', session: { header: { origin: 'subagent', parentSession: 'sess-root' } } }),
+    'sess-root',
+    'the child answers with its root conversation',
+  )
+  // The same fact, written on the agent itself.
+  assert.equal(
+    rootSessionIdOf({ id: 'sess-child', origin: 'subagent', parentId: 'sess-root' }),
+    'sess-root',
+    'the child answers with its root conversation',
+  )
+
+  // A CHILD OF A CHILD still answers with the root: the chain is walked.
+  const sessions = {
+    'sess-mid': { origin: 'subagent', parentSession: 'sess-root' },
+  }
+  assert.equal(
+    rootSessionIdOf(
+      { id: 'sess-child', session: { header: { origin: 'subagent', parentSession: 'sess-mid' } } },
+      (sessionId) => sessions[sessionId] || null,
+    ),
+    'sess-root',
+    'the chain is walked up to the root',
+  )
+
+  // A ROOT THAT CANNOT BE TOLD answers with null — NEVER with the child's own
+  // id: the host would refuse that session for ever.
+  assert.equal(
+    rootSessionIdOf({ id: 'sess-child', session: { header: { origin: 'subagent' } } }),
+    null,
+    'a child whose root cannot be told answers null',
+  )
+  assert.equal(rootSessionIdOf(null), null, 'no agent answers null')
+  assert.equal(rootSessionIdOf({}), null, 'an agent without an id answers null')
+})
+
+test('beginBoot drops a requester that names a session the host refuses as subagent-owned', () => {
+  // THE LEFTOVER OF A BUILD THAT DID NOT KNOW THE RULE: the child id sits in
+  // the requesters, and the host has already refused that session.
+  const state = {
+    bootPid: 111,
+    restart: {
+      requesters: [
+        { sessionId: 'sess-child', resume: true },
+        { sessionId: 'sess-root', resume: true },
+      ],
+    },
+    sessions: {
+      'sess-child': {
+        sessionId: 'sess-child',
+        running: true,
+        pendingResume: true,
+        pendingSince: 10,
+        lastResumeError: 'session "sess-child" is owned by subagent routing',
+      },
+      'sess-root': { sessionId: 'sess-root', running: true, pendingResume: false },
+    },
+  }
+  const result = beginBoot(state, { pid: 222, now: 5000 })
+
+  assert.equal(result.droppedSubagentRequesters, 1, 'the requester that names a child is dropped')
+  assert.deepEqual(
+    state.restart.requesters.map((entry) => entry.sessionId),
+    ['sess-root'],
+    'the requester of the root conversation stays',
+  )
+  assert.equal(state.sessions['sess-child'].pendingResume, false, 'the child is never woken')
+  assert.equal(state.sessions['sess-child'].resumeAttempts, 0, 'and it takes no part in the retry budget')
+  assert.equal(state.sessions['sess-root'].pendingResume, true, 'the root conversation is still woken')
+})
+
+test('a pending session the host refused as subagent-owned is cleared instead of being retried', () => {
+  const state = {
+    bootPid: 111,
+    sessions: {
+      'sess-child': {
+        sessionId: 'sess-child',
+        running: false,
+        pendingResume: true,
+        pendingSince: 10,
+        lastResumeError: 'session "sess-child" is owned by subagent routing',
+      },
+    },
+  }
+  const result = beginBoot(state, { pid: 222, now: 5000 })
+
+  assert.equal(result.clearedSubagentSessions, 1, 'the leftover is counted')
+  assert.equal(state.sessions['sess-child'].pendingResume, false, 'the pending mark is cleared')
+  assert.equal(state.sessions['sess-child'].pendingSince, null, 'and so is its timestamp')
+  assert.ok(
+    state.sessions['sess-child'].reasons.includes(SUBAGENT_OWNER_REASON),
+    'the session is marked as one the host owns by subagent routing',
+  )
+  assert.equal(isSubagentSession(state, 'sess-child'), true, 'and the mark is readable')
+})
+
+test('requestRestart does not register a child session as a requester', () => {
+  const state = createEmptyState(T)
+  const entry = entryFor(state, 'sess-child')
+  entry.lastResumeError = 'session "sess-child" is owned by subagent routing'
+
+  requestRestart(state, { reason: 'the child asks', bySessionId: 'sess-child', now: T + 1 })
+
+  assert.deepEqual(state.restart.requesters, [], 'a child session is not a requester')
+  assert.equal(state.restart.bySessionId, null, 'and the request names nobody')
+  assert.equal(state.sessions['sess-child'].pendingResume, false, 'the child is not queued for recovery')
+  assert.equal(state.generation, 1, 'the restart itself is still asked for')
 })
 

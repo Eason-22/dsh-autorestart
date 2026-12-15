@@ -258,6 +258,10 @@
     cancelPanelOthers: '还有 {n} 个会话也在等这次重启',
     cancelPanelOthersAfter: '还剩 {n} 个会话在等',
     cancelPanelAria: '待重启详情',
+    // THE CLICKABLE GATE (2026-12-13, step 6): the panel says WHO holds the
+    // restart, and one click goes straight to that conversation.
+    cancelBlockersTitle: '占用会话（点一下就跳过去）',
+    cancelBlockerAria: '打开会话「{title}」',
     cancelButton: '取消我的这次重启',
     cancelButtonAria: '取消我的这次重启',
     cancelLocked: '正在重启，已经不能取消了',
@@ -791,6 +795,10 @@
     cancelPanelOthers: '{n} other session(s) are waiting for this restart too',
     cancelPanelOthersAfter: '{n} session(s) are still waiting',
     cancelPanelAria: 'Pending restart details',
+    // THE CLICKABLE GATE (2026-12-13, step 6): the panel says WHO holds the
+    // restart, and one click goes straight to that conversation.
+    cancelBlockersTitle: 'Blocking sessions (click one to jump there)',
+    cancelBlockerAria: 'Open the session "{title}"',
     cancelButton: 'Cancel my restart',
     cancelButtonAria: 'Cancel my restart',
     cancelLocked: 'Restarting — this can no longer be cancelled',
@@ -2087,6 +2095,101 @@
   }
 
   /**
+   * THE CLICKABLE BLOCKERS (2026-12-13, step 6).
+   *
+   * THE GATE IS CLICKABLE. A blocker of the pending restart is a CONVERSATION,
+   * and the user who reads "还在等 2 个会话" wants to go there — so every
+   * blocker becomes one item that opens its session.
+   *
+   * THE NAME IS THE AUTHORITATIVE ONE. The Host read the title of a session
+   * from the session title service (`describeBlocker` in `index.js`), so the
+   * label that comes with the blocker IS the title of the conversation. A
+   * SUBAGENT NEVER NAMES ITSELF: the item is the session that CREATED it (its
+   * parent), the parent's title is what it is called, and the parent is what
+   * the click opens — a delegated child is not a conversation of its own.
+   *
+   * THE GROUPING IS THE COUNTING RULE (`blockerTaskKeys`), so the list and the
+   * number above it can never disagree: a session and its own subagents are
+   * ONE item — one task, one conversation, one click. The item is then named
+   * after the session itself (the conversation the user would open), and a task
+   * that is carried by subagents ALONE is named after the session that created
+   * them ("<that session> (N subagents)").
+   *
+   * AN ITEM WITHOUT A SESSION TO OPEN IS NOT A LINK. A subagent whose parent
+   * cannot be read has no conversation behind it, and opening the CHILD would
+   * be a promise the plugin cannot keep — so that item is plain text.
+   *
+   * @param {any[]} entries the blockers the Host reported
+   * @param {(name: string) => string} [t] the translator
+   * @returns {Array<{ sessionId: string, name: string, title: string, kind: string }>}
+   */
+  function blockerLinkEntries(entries, t) {
+    const translate = makeTranslate(t)
+    const list = Array.isArray(entries) ? entries : []
+    // THE SAME KEY THE COUNT USES (`blockerTaskKeys`): one item per TASK.
+    const keys = blockerTaskKeys(list)
+    const groups = []
+    const byKey = new Map()
+    for (let index = 0; index < list.length; index += 1) {
+      const entry = list[index]
+      const key = keys[index]
+      if (!entry || typeof entry !== 'object' || key === '') continue
+      let group = byKey.get(key)
+      if (!group) {
+        group = { key, entries: [], session: null, subagents: 0 }
+        byKey.set(key, group)
+        groups.push(group)
+      }
+      group.entries.push(entry)
+      if (blockerEntryKind(entry) === 'subagent') group.subagents += 1
+      else group.session = entry
+    }
+    return groups.map((group) => {
+      const kind = group.session ? 'session' : 'subagent'
+      // THE SESSION THE CLICK OPENS: the conversation itself, or — for a task
+      // carried by subagents alone — the session that CREATED them.
+      let sessionId = ''
+      let title = ''
+      let name = ''
+      if (group.session) {
+        sessionId = blockerSessionId(group.session)
+        title = blockerTaskTitle(group.session) || blockerEntryName(group.session)
+        name = blockerEntryName(group.session) || title
+      } else {
+        // The parent of the subagents: the id when the Host reported it, the
+        // TITLE otherwise (the shutdown card knows the title but not the id).
+        const first = group.entries[0]
+        const parent = blockerField(first, 'parentSessionId')
+        const parentTitle = blockerTaskParentTitle(first)
+        sessionId = parent
+        title = parentTitle
+        // The name of the group, exactly as the tooltip names it: the parent
+        // session plus the number of its subagents.
+        name = blockerGroupName(
+          {
+            kind: 'subagent',
+            label: parentTitle,
+            name: blockerEntryName(first),
+            count: group.subagents,
+          },
+          translate,
+          BLOCKER_NAME_MAX_LENGTH,
+          false,
+        )
+      }
+      return {
+        sessionId,
+        // A blocker without a readable name still opens its session: the
+        // generic word says "there is a conversation here", so an empty line
+        // never reaches the interface.
+        name: name === '' ? translate('blockerGeneric') : name,
+        title: title === '' ? translate('blockerGeneric') : title,
+        kind,
+      }
+    })
+  }
+
+  /**
    * The note of a LONG wait.
    *
    * The Host says that the pending restart is still waiting while a conversation
@@ -2984,6 +3087,9 @@
     cancelFailureText,
     groupBlockers,
     summarizeBlockers,
+    // THE CLICKABLE GATE (2026-12-13, step 6): the blockers of the pending
+    // restart as items that open their session.
+    blockerLinkEntries,
     truncateBlockerName,
     // The task count: one rule, four surfaces (mirrored from lib/blockers.js).
     // `waitingTaskCount` is THE number the capsule and its panel both show.
@@ -3942,6 +4048,31 @@
         opacity: 0.55,
       }
 
+      // ONE BLOCKER IN THE PANEL (2026-12-13, step 6).
+      //
+      // It is a LINK, not a button: it does not DO anything here, it takes the
+      // user to the conversation that holds the restart. So it looks like a
+      // link (the host's own label colour, underlined) and it is NOT a
+      // `<button>`: the panel keeps exactly ONE button — the one that cancels.
+      const BLOCKER_LINK_STYLE = {
+        display: 'block',
+        width: '100%',
+        margin: '2px 0 0',
+        padding: 0,
+        border: 'none',
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-primary, inherit)',
+        font: 'inherit',
+        fontSize: 12,
+        lineHeight: '18px',
+        textAlign: 'left',
+        textDecoration: 'underline',
+        cursor: 'pointer',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      }
+
       const PARK_BUTTON_STYLE = {
         ...PILL_STYLE,
         height: 18,
@@ -4350,6 +4481,10 @@
         // The blockers of the ordinary list: the SAME rule as the long wait
         // (grouped by the session that created them).
         const blockers = summarizeBlockers(busyBlockers, { t })
+        // THE CLICKABLE GATE (2026-12-13, step 6): the panel names WHO holds
+        // the restart, and one click goes straight to that conversation. The
+        // list is the OTHER blockers (the own session is not one of them).
+        const blockerLinks = blockerLinkEntries(others, t)
 
         // The capsule is ONE clipped line of 22px: it holds a NUMBER and a
         // duration, never a NAME. Every name goes into the tooltip, where
@@ -4578,6 +4713,70 @@
                 { style: { margin: '4px 0 0' } },
                 fill(sessionsLeft === null ? t('cancelPanelOthers') : t('cancelPanelOthersAfter'), { n: sessionsWaiting }),
               )
+              : null,
+            // THE GATE IS CLICKABLE (2026-12-13, step 6): one item per
+            // blocker, and a click opens the conversation that holds the
+            // restart. The item is a LINK, not a button: the panel keeps
+            // exactly ONE button — the one that cancels.
+            blockerLinks.length > 0
+              ? h(
+                'div',
+                { style: { margin: '6px 0 0' }, 'data-dsh-autorestart-blockers': 'true' },
+                h('p', { style: { margin: 0, opacity: 0.75 } }, t('cancelBlockersTitle')),
+                ...blockerLinks.map((entry, index) => {
+                  // NO SESSION TO OPEN: a subagent whose parent cannot be
+                  // read is not a conversation, so it is plain text — the
+                  // plugin does not offer a click it cannot honour.
+                  if (entry.sessionId === '') {
+                    return h(
+                      'div',
+                      {
+                        key: 'blocker-' + index,
+                        style: { ...BLOCKER_LINK_STYLE, cursor: 'default', textDecoration: 'none', opacity: 0.8 },
+                        title: entry.title,
+                      },
+                      entry.name,
+                    )
+                  }
+                  return h(
+                    'div',
+                    {
+                      key: 'blocker-' + index,
+                      role: 'button',
+                      tabIndex: 0,
+                      style: BLOCKER_LINK_STYLE,
+                      title: entry.title,
+                      'aria-label': fill(t('cancelBlockerAria'), { title: entry.title }),
+                      // THE SESSION THE CLICK OPENS: the id sits on the node
+                      // itself, so the page (and a test) can see it.
+                      'data-session-id': entry.sessionId,
+                      'data-dsh-autorestart-blocker': 'true',
+                      onClick: (event) => {
+                        if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+                        openSessionById(entry.sessionId)
+                      },
+                      onKeyDown: (event) => {
+                        if (!event) return
+                        const pressed = event.key
+                        if (pressed !== 'Enter' && pressed !== ' ' && pressed !== 'Spacebar') return
+                        if (typeof event.preventDefault === 'function') event.preventDefault()
+                        if (typeof event.stopPropagation === 'function') event.stopPropagation()
+                        openSessionById(entry.sessionId)
+                      },
+                    },
+                    entry.name,
+                  )
+                }),
+              )
+              : null,
+            // WILL THIS SESSION BE WOKEN UP? (2026-12-13, step 2)
+            //
+            // The capsule only shows for a session that IS on the list of the
+            // pending restart, and that list IS the list of the sessions the
+            // restart wakes ("登记者 = 会被唤醒者"). So while this session
+            // waits, it WILL be woken up — and the panel says so.
+            waiting
+              ? h('p', { style: { margin: '6px 0 0' } }, t('panelResume'))
               : null,
             ownSessionId === ''
               ? h('p', { style: { margin: '4px 0 0' } }, t('cancelUnknownSession'))
@@ -10381,6 +10580,13 @@
       }
 
       /**
+       * The Host's context, kept so a component can reach a service without
+       * the Host passing it down the tree — the workspace service that opens a
+       * session is one of them.
+       */
+      let clientContext = null
+
+      /**
        * The Host's Workspace UI service, when it is there.
        *
        * `ctx.get('uiWorkspace')` reads a service WITHOUT waiting for it, so a
@@ -10401,6 +10607,33 @@
           return null
         }
         return null
+      }
+
+      /**
+       * OPEN A SESSION (2026-12-13, step 6).
+       *
+       * The blocker of the pending restart is a CONVERSATION, and the user
+       * wants to go there — so the gate is clickable: one click opens the
+       * session that holds it, in the Host's own way
+       * (`uiWorkspace.openSession`).
+       *
+       * Never throws: a Host without that service (or a service that refuses
+       * the call) simply does nothing, and the caller carries on.
+       *
+       * @param {string} sessionId the session to open
+       * @returns {boolean} whether the Host was asked to open it
+       */
+      function openSessionById(sessionId) {
+        const id = sessionId == null ? '' : String(sessionId)
+        if (id === '') return false
+        const service = workspaceService(clientContext)
+        if (!service || typeof service.openSession !== 'function') return false
+        try {
+          service.openSession(id)
+          return true
+        } catch {
+          return false
+        }
       }
 
       /**
@@ -10460,6 +10693,9 @@
       return {
         inject: ['slots', 'locale'],
         apply(ctx) {
+          // The Host's context, so a component can reach a service (the
+          // workspace service that opens a session) on its own.
+          clientContext = ctx
           ctx.effect(
             () => ctx.locale.register(NS, { zh: ZH, en: EN }),
             'dsh-autorestart: client locale',

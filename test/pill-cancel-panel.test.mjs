@@ -201,6 +201,9 @@ function mountClient({ health = {}, cancelAnswer = null, language = 'zh' } = {})
   const slots = new Map()
   const requests = []
   const documentListeners = new Map()
+  // THE WORKSPACE SERVICE (2026-12-13, step 6): the Host's own "show this
+  // session" action. The tests record what the client asked it to open.
+  const opened = []
   const state = {
     health: { ...health },
     cancel: cancelAnswer || { ok: true, cancelled: false, remainingRequesters: 1, sessionId: 'sess-x' },
@@ -279,6 +282,13 @@ function mountClient({ health = {}, cancelAnswer = null, language = 'zh' } = {})
       entries: () => [],
       register: (registration, Component) => ({ registration, Component }),
     },
+    // THE HOST'S SERVICES (2026-12-13, step 6): the workspace service opens a
+    // session, and the test records every session it was asked to open.
+    get: (name) => (
+      name === 'uiWorkspace'
+        ? { openSession: (target) => { opened.push(String(target)) } }
+        : undefined
+    ),
   }
   // THE FAKE HOST SAYS HOW IT WOULD BE RESTARTED: a host that cannot be
   // restarted is never promised a restart - the plugin says so instead.
@@ -300,6 +310,8 @@ function mountClient({ health = {}, cancelAnswer = null, language = 'zh' } = {})
   return {
     requests,
     state,
+    /** The sessions the client asked the Host to open. */
+    opened,
     /** The answer of the `/cancel` route. */
     setCancelAnswer: (answer) => { state.cancel = answer },
     /** The state the Host reports. */
@@ -565,6 +577,169 @@ test('the capsule stays and the panel counts the sessions that are left', async 
   assert.match(textOf(panel), /还剩 3 个会话在等/, `the panel counts what is left: ${textOf(panel)}`)
 })
 
+// ------------------------------------------------------------------ *
+// THE CLICKABLE GATE (2026-12-13, step 6).
+//
+// The blocker of a pending restart is a CONVERSATION, and the user who reads
+// "还在等 2 个会话" wants to go there. So every blocker of the panel is an
+// item of its own that carries the session it opens (`data-session-id`) and
+// opens it with one click.
+// ------------------------------------------------------------------ */
+
+/** The nodes of the panel that carry the session they open. */
+function blockerLinksOf(panel) {
+  return walk(panel).filter((node) => node.props && node.props['data-session-id'] !== undefined)
+}
+
+test('every blocker of the gate is an item that carries the session it opens', async () => {
+  const { mounted, pill } = await mountPill()
+  capsuleOf(pill).props.onClick(clickEvent())
+  const opened = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  const panel = panelOf(opened)
+  assert.ok(panel, 'the click opens the panel')
+  const links = blockerLinksOf(panel)
+  assert.deepEqual(
+    links.map((node) => node.props['data-session-id']),
+    ['sess-y', 'sess-z'],
+    'every blocker is an item of its own, and it carries the session it opens',
+  )
+  // The name of the item is the title the Host read from the session title
+  // service — never a raw session id.
+  assert.match(textOf(links[0]), /写代码/, `the item names the conversation: ${textOf(links[0])}`)
+  assert.doesNotMatch(textOf(panel), /sess-y|sess-z/, 'a raw session id never reaches the interface')
+})
+
+test('a click on a blocker opens THAT session and cancels nothing', async () => {
+  const { mounted, pill } = await mountPill()
+  capsuleOf(pill).props.onClick(clickEvent())
+  const opened = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  const links = blockerLinksOf(panelOf(opened))
+  assert.equal(links.length, 2, 'the panel lists the blockers')
+  links[1].props.onClick(clickEvent())
+  assert.deepEqual(mounted.opened, ['sess-z'], 'the click opens the session of that blocker')
+  assert.equal(cancelRequests(mounted).length, 0, 'the click cancels nothing')
+})
+
+test('the keyboard opens a blocker too (Enter and Space)', async () => {
+  const { mounted, pill } = await mountPill()
+  capsuleOf(pill).props.onClick(clickEvent())
+  const opened = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  const links = blockerLinksOf(panelOf(opened))
+  assert.equal(links.length, 2, 'the panel lists the blockers')
+  links[0].props.onKeyDown({ type: 'keydown', key: 'Enter', stopPropagation: () => {}, preventDefault: () => {} })
+  links[1].props.onKeyDown({ type: 'keydown', key: ' ', stopPropagation: () => {}, preventDefault: () => {} })
+  assert.deepEqual(mounted.opened, ['sess-y', 'sess-z'], 'the keyboard opens the session too')
+})
+
+test('a delegated child opens the session that CREATED it', async () => {
+  const mounted = mountClient({
+    health: pendingState({
+      blockedBy: [
+        {
+          sessionId: 'sess-child',
+          kind: 'subagent',
+          label: '调研',
+          name: '调研的子智能体',
+          parentTitle: '调研',
+          parentSessionId: 'sess-parent',
+          reason: 'running',
+        },
+      ],
+    }),
+  })
+  const pill = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  capsuleOf(pill).props.onClick(clickEvent())
+  const opened = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  const links = blockerLinksOf(panelOf(opened))
+  assert.deepEqual(
+    links.map((node) => node.props['data-session-id']),
+    ['sess-parent'],
+    'a delegated child is not a conversation: the session that created it is opened',
+  )
+  assert.match(textOf(links[0]), /调研的子智能体/, `the item says what it is: ${textOf(links[0])}`)
+  links[0].props.onClick(clickEvent())
+  assert.deepEqual(mounted.opened, ['sess-parent'], 'the click opens the parent session')
+})
+
+test('a delegated child without a readable parent is plain text, not a link', async () => {
+  const mounted = mountClient({
+    health: pendingState({
+      blockedBy: [
+        {
+          sessionId: 'sess-child',
+          kind: 'subagent',
+          label: '',
+          name: '子智能体',
+          parentTitle: '',
+          reason: 'running',
+        },
+      ],
+    }),
+  })
+  const pill = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  capsuleOf(pill).props.onClick(clickEvent())
+  const opened = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  const panel = panelOf(opened)
+  assert.ok(panel, 'the click opens the panel')
+  // There is no conversation behind it: no session can be opened, so the
+  // plugin does not offer a click it cannot honour.
+  assert.deepEqual(
+    blockerLinksOf(panel).map((node) => node.props['data-session-id']),
+    [],
+    'an item without a session to open carries no session id',
+  )
+  assert.match(textOf(panel), /子智能体/, `the item is still named: ${textOf(panel)}`)
+  assert.deepEqual(mounted.opened, [], 'nothing was opened')
+})
+
+test('the list and the number above it count the SAME tasks', async () => {
+  // A session and its own subagents are ONE task (the rule the sidebar and
+  // the number use). So the list shows ONE item for them, not two — otherwise
+  // "还在等 1 个会话" would sit above two entries.
+  const mounted = mountClient({
+    health: pendingState({
+      busyCount: 2,
+      blockedBy: [
+        { sessionId: 'sess-y', kind: 'session', label: '写代码', name: '写代码', reason: 'running' },
+        {
+          sessionId: 'sess-y-child',
+          kind: 'subagent',
+          label: '写代码',
+          name: '写代码的子智能体',
+          parentTitle: '写代码',
+          parentSessionId: 'sess-y',
+          reason: 'running',
+        },
+        { sessionId: 'sess-z', kind: 'session', label: '调研', name: '调研', reason: 'running' },
+      ],
+    }),
+  })
+  const pill = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  capsuleOf(pill).props.onClick(clickEvent())
+  const opened = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  const panel = panelOf(opened)
+  assert.ok(panel, 'the click opens the panel')
+  assert.match(textOf(panel), /还在等 2 个会话/, `the panel says the number: ${textOf(panel)}`)
+  const links = blockerLinksOf(panel)
+  assert.deepEqual(
+    links.map((node) => node.props['data-session-id']),
+    ['sess-y', 'sess-z'],
+    'the session and its subagent are ONE item',
+  )
+})
+
+test('the panel says that this session will be woken up after the restart', async () => {
+  const { mounted, pill } = await mountPill()
+  capsuleOf(pill).props.onClick(clickEvent())
+  const opened = await mounted.settled('autorestart-restart-pill', { sessionId: 'sess-x' })
+  const panel = panelOf(opened)
+  assert.ok(panel, 'the click opens the panel')
+  // THE CAPSULE ONLY SHOWS FOR A WAITER (2026-12-13, step 2): the list of the
+  // pending restart IS the list of the sessions it wakes ("登记者 = 会被唤醒者"),
+  // so this session WILL be woken up — and the panel says so.
+  assert.match(textOf(panel), /重启后本会话会自动继续/, `the panel says it: ${textOf(panel)}`)
+})
+
 test('the copy of the panel lives in the locale files', () => {
   const zh = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
   const en = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
@@ -578,6 +753,38 @@ test('the copy of the panel lives in the locale files', () => {
     assert.equal(api.dictionaries.en[key], en[key], `en.${key} must match the client copy`)
   }
   assert.ok(panelKeys.length >= 20, 'the panel copy is complete')
+})
+
+// ------------------------------------------------------------------ *
+// THE GUIDANCE OF THE TOOLS (2026-12-13, step 6).
+//
+// A tool description is re-sent on EVERY turn, so a sentence that is dropped
+// from it is dropped for good — and the sentence is the whole point: the model
+// has to know that calling `continuum_apply` while a restart is queued JOINS
+// that restart, that READING the state does not, and that `youWillBeResumed`
+// is the field that says whether it will be woken up.
+//
+// The two keywords are pinned here so nobody can quietly shorten them away.
+// ------------------------------------------------------------------ */
+
+test('the tool descriptions keep the join and the wake-up guidance', () => {
+  const { tools } = mountPlugin('descriptions')
+  const applyTool = tools.find((tool) => tool.name === 'continuum_apply')
+  const statusTool = tools.find((tool) => tool.name === 'continuum_status')
+  assert.ok(applyTool, 'continuum_apply must be registered')
+  assert.ok(statusTool, 'continuum_status must be registered')
+  const applyDescription = String(applyTool.description || '')
+  const statusDescription = String(statusTool.description || '')
+  // THE JOIN (the apply tool): calling it while a restart is queued REGISTERS
+  // this session for that restart — so the model knows it will be woken up.
+  assert.match(applyDescription, /join/i, 'the apply tool says that it joins a queued restart')
+  // THE WAKE-UP (the status tool): `youWillBeResumed` is the field that says
+  // whether this session will be woken up.
+  assert.match(statusDescription, /youWillBeResumed/, 'the status tool names `youWillBeResumed`')
+  // AND THE DIFFERENCE THE MODEL KEEPS GETTING WRONG IS SAID IN BOTH: waiting
+  // for a restart is not the same as being woken by it.
+  assert.match(applyDescription, /waiting for a restart is not the same as being woken by it/i, 'the apply tool says it')
+  assert.match(statusDescription, /waiting for a restart is not the same as being woken by it/i, 'the status tool says it')
 })
 
 // ------------------------------------------------------------------ *
@@ -664,7 +871,7 @@ function mountPlugin(label) {
   assert.ok(applyTool, 'the continuum_apply tool must be registered')
   assert.ok(cancelRoute, `the cancel route must be registered: ${routes.map((r) => r.path).join(', ')}`)
   const restart = (reason, exec) => applyTool.execute({ mode: 'restart', note: reason }, exec)
-  return { file, routes, restart, cancelRoute }
+  return { file, routes, restart, cancelRoute, tools: fake.tools }
 }
 
 /** Call the cancel route with a body. */

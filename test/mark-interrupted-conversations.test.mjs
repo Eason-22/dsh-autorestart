@@ -120,6 +120,15 @@ const agent = (sessionId, extra = {}) => ({
 })
 
 /**
+ * THE CALLER AS THE HOST DELIVERS IT (2026-12-13).
+ *
+ * A caller is an AGENT, not an id: a delegated child carries the session
+ * header that says it is a child. A plain id is accepted as well, for the
+ * callers that are ordinary conversations.
+ */
+const agentOf = (caller) => (typeof caller === 'string' ? { id: caller } : caller)
+
+/**
  * A subagent as the host reports it.
  *
  * `subagentParentOf()` decides this from `origin === 'subagent'` plus a parent
@@ -128,6 +137,15 @@ const agent = (sessionId, extra = {}) => ({
  */
 const subagent = (sessionId, parentId) =>
   agent(sessionId, { origin: 'subagent', parentId, parentSessionId: parentId })
+
+/**
+ * A delegated child as the host reports it in its SESSION HEADER (2026-12-13).
+ *
+ * The header is where the host writes the origin down: a child session carries
+ * `origin: 'subagent'` and the session that created it.
+ */
+const child = (sessionId, parentId) =>
+  agent(sessionId, { session: { header: { id: sessionId, origin: 'subagent', parentSession: parentId } } })
 
 /** Apply the plugin against a fresh state file and return the restart tool. */
 async function bootPlugin(label, agents) {
@@ -150,14 +168,14 @@ async function bootPlugin(label, agents) {
   // The caller's identity reaches the handler through `exec.agent`, not through
   // the arguments — this mirrors the host. `restart(...)` takes the session id
   // separately so a test cannot accidentally omit it.
-  const restart = (args, callerId) => tool.execute({ mode: 'restart', note: args.reason }, { agent: { id: callerId } })
+  const restart = (args, callerId) => tool.execute({ mode: 'restart', note: args.reason }, { agent: agentOf(callerId) })
   // THE HANDLER BEHIND THAT DOOR (2026-12-06): the model door always takes
   // the default path, but the handler itself still accepts `resume:false` and
   // `defer_seconds` - and a capability nobody can reach is a capability nobody
   // can keep alive. The runtime hands it back for exactly this reason.
   const internal = runtime.internalRestartTool
   assert.ok(internal, 'the internal restart handler is reachable through the runtime')
-  const restartInternal = (args, callerId) => internal.execute(args, { agent: { id: callerId } })
+  const restartInternal = (args, caller) => internal.execute(args, { agent: agentOf(caller) })
   return { setup, tools: harness.tools, tool, restart, internal, restartInternal, restore: harness.restore, harness }
 }
 
@@ -234,6 +252,30 @@ test('a subagent is not marked: it has no inbox to continue', async () => {
     sub === undefined ? undefined : sub.pendingResume,
     true,
     'a subagent is NOT queued for recovery — resolveAgent would refuse it and it would retry forever',
+  )
+})
+
+test('a delegated child without a readable parent is not a conversation either', async () => {
+  // The origin alone decides (2026-12-13, restart cycle, step 1). The old rule
+  // asked "which session created it?" and answered "it is a conversation" when
+  // that question could not be read — so a child without a readable parent was
+  // recorded as a conversation that the restart had interrupted.
+  const { setup, restart, restore } = await bootPlugin('orphan-child', [
+    agent('sess-caller'),
+    agent('sess-orphan', { session: { header: { id: 'sess-orphan', origin: 'subagent' } } }),
+  ])
+  try {
+    await restart({ reason: 'a child is not a conversation' }, 'sess-caller')
+  } finally {
+    restore()
+  }
+
+  const state = readState(setup.file)
+  const orphan = sessionEntry(state, 'sess-orphan')
+  assert.notEqual(
+    orphan === undefined ? undefined : orphan.interrupted,
+    true,
+    'a delegated child is not recorded as an interrupted conversation',
   )
 })
 
@@ -347,6 +389,94 @@ test('a bystander queued by an earlier build is taken out of the queue on the ne
   const { state: next } = beginBoot(state, { pid: 222, now: 5000 })
   assert.equal(next.sessions['sess-caller'].pendingResume, true, 'the requester of the old build still wakes')
   assert.equal(next.sessions['sess-other'].pendingResume, false, 'the legacy bystander mark is cleared')
+})
+
+/**
+ * THE REQUESTER IS THE ROOT CONVERSATION (2026-12-13, restart cycle, step 1).
+ *
+ * A delegated child has no inbox of its own: the host refuses it with
+ * `session/agent-busy: session "<id>" is owned by subagent routing`, and it
+ * refuses it for ever. So the request a child makes belongs to the ROOT
+ * conversation the child descends from — the child id must never appear in the
+ * requesters of the pending restart, nor in the resume list.
+ *
+ * THE CASE IS "RED WHEN BROKEN": `rootSessionIdOf` is the ONE function that
+ * answers this. If it ever answers with the child's own id again, the
+ * requesters below name the child and this case fails.
+ */
+test('a delegated child that asks for the restart registers its ROOT conversation, not itself', async () => {
+  const { setup, restartInternal, restore } = await bootPlugin('child-requester', [
+    agent('sess-root'),
+    child('sess-child', 'sess-root'),
+  ])
+  try {
+    await restartInternal({ reason: 'the child asks for the restart' }, child('sess-child', 'sess-root'))
+  } finally {
+    restore()
+  }
+
+  const state = readState(setup.file)
+  assert.ok(state.restart, 'the restart is queued')
+  assert.deepEqual(
+    state.restart.requesters.map((entry) => entry.sessionId),
+    ['sess-root'],
+    'the ROOT conversation is the requester — never the child',
+  )
+  assert.equal(state.restart.bySessionId, 'sess-root', 'the request names the root conversation')
+  const childEntry = sessionEntry(state, 'sess-child')
+  assert.notEqual(
+    childEntry === undefined ? undefined : childEntry.pendingResume,
+    true,
+    'the child is never queued for recovery: the host would refuse it for ever',
+  )
+  const rootEntry = sessionEntry(state, 'sess-root')
+  assert.ok(rootEntry, 'the root conversation is checkpointed')
+  assert.equal(rootEntry.pendingResume, true, 'the root conversation continues after the restart')
+})
+
+test('a child whose root cannot be told registers nobody', async () => {
+  // The parent of this child cannot be read. "I do not know who this is" must
+  // NOT fall back to the child's own id: the host would refuse that session
+  // for ever, so it must not become a requester.
+  const orphan = agent('sess-orphan', { session: { header: { id: 'sess-orphan', origin: 'subagent' } } })
+  const { setup, restartInternal, restore } = await bootPlugin('orphan-requester', [orphan])
+  try {
+    await restartInternal({ reason: 'the child asks for the restart' }, orphan)
+  } finally {
+    restore()
+  }
+
+  const state = readState(setup.file)
+  assert.ok(state.restart, 'the restart is still queued')
+  assert.deepEqual(state.restart.requesters, [], 'nobody is registered: the root cannot be told')
+  assert.equal(state.restart.bySessionId, null, 'and the request names nobody')
+  const orphanEntry = sessionEntry(state, 'sess-orphan')
+  assert.notEqual(
+    orphanEntry === undefined ? undefined : orphanEntry.pendingResume,
+    true,
+    'the child is not queued for recovery',
+  )
+})
+
+test('a delegated child withdraws the request of its ROOT conversation', async () => {
+  const { setup, tools, restartInternal, restore } = await bootPlugin('child-cancel', [
+    agent('sess-root'),
+    child('sess-child', 'sess-root'),
+  ])
+  const cancel = tools.find((entry) => entry.name === 'continuum_cancel_restart')
+  assert.ok(cancel, 'the continuum_cancel_restart tool is registered')
+  try {
+    await restartInternal({ reason: 'the root asks for the restart' }, 'sess-root')
+    const answer = cancel.execute({ scope: 'mine' }, { agent: child('sess-child', 'sess-root') })
+    assert.equal(answer.ok, true, 'the child may withdraw the request of its root conversation')
+    assert.equal(answer.cancelled, true, 'and the request really is withdrawn')
+    assert.equal(answer.sessionId, 'sess-root', 'the request that was withdrawn is the one of the root')
+  } finally {
+    restore()
+  }
+
+  const state = readState(setup.file)
+  assert.equal(state.restart, null, 'the pending restart is gone')
 })
 
 

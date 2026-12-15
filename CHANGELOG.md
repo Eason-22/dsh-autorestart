@@ -1,5 +1,121 @@
 中文 / English
 
+## 1.2.5 — 2026-12-13
+
+### 一、子代理发起的重启，现在算在它所属的那条会话头上
+
+以前：一个子代理（队员、子助手）请求重启，插件把**它自己**写进「重启后会被唤醒」的名单。重启之后，要么去唤醒一个**已经干完活**的子代理，要么永远唤不醒（宿主的会话控制器不接受子代理名下的恢复），而真正该继续的主会话反而被当成旁观者、放着不管。
+
+现在：重启的参与者**只能是根会话**。子代理请求重启，登记的是它所属的那条主会话；重启之后由主会话决定要不要再派一次活。这也正是宿主自己的口径：**子代理的会话从不被标记恢复，因为它的父会话决定要不要重新委派**。
+
+顺带：历史上混进名单的子代理条目，在下次启动时被**自动剔出**，并记一行日志（剔掉了几个、清掉了多少条遗留），不再无限重试。
+
+### 二、登记过的才会被唤醒，「等」不再等于「会被唤醒」
+
+以前：某个会话看到队列里已经有一次重启，工具会回答「你的改动搭着这次重启一起生效，重启之后接着说」——**但它并没有真的登记**。重启之后那个会话不会被唤醒，用户得自己回来补一句「我刚才那个改动看下」。
+
+现在：一个重启周期只有**一份名单**，**登记者 = 会被唤醒者**。已有重启在排队时调用「应用」，会**真的加入**这一轮（登记 + 标记重启后继续）；加不进去（身份不明）就如实说「这次重启不是为你排的，本会话不会自动继续」。如果**根本没有可加入的重启**（已被取消或已经结束），这次调用**直接判失败**并明说「重启没有排上队，这次改动还没有生效」——不把失败说成成功。
+
+状态里每个会话都带 **`youWillBeResumed`**（这次重启会不会唤醒它）和 **`resumeHint`**（不会时下一步怎么办），一眼看出自己会不会醒。
+
+### 三、别人排的重启，不再把你的重载判成失败
+
+以前：A 会话排了一次重启，B 会话这时做重载——即使 B 的插件**真的被换掉了**，B 拿到的结论也是「失败 / 什么都没生效」。原因是宿主报告的那些「换不掉」的模块是 A 那次升级留下的，被算到了 B 头上。
+
+现在：一次调用的结论只说**这次调用做了什么**；整台机器还欠什么，单独记在「待处理」账上。别人的待办会作为一句附注出现（并标明「跟这次调用无关」），**不再改你的结论**。加入别人的重启周期也**不会**改掉那一轮的身份（发起者、时间、编号都不动）。
+
+### 四、连续两次「应用」不再有一次被扔掉；每次重载都留账
+
+以前：上一次重载还没结束时再点一次，第二次直接回「上一次还没结束，这一轮没开始」——**请求被扔掉**，用户只能再点一次。
+
+现在：重载走**一个队列**，第二次**排队**，等前一轮结束后自己跑，不丢请求。
+
+并且**每次尝试都落一条账**：什么时候、什么结果、换掉了哪些插件、为什么没换掉。账本带「哪个实例写的」标记，读到的如果是上一代实例写的记录，会被明确标成**陈旧**——G 盘那份文档里「诊断写着已注册、实际 404」的误导，就是因为分不清旧代次的快照。
+
+### 五、重启之后，别的插件也能跟着恢复——而且不必认识这个插件
+
+以前：主机重启之后，**只有**这个插件知道发生了什么。别的插件（带自己状态的那种：记忆、任务板、客户端缓存）要么自己猜「宿主是不是重启过」，要么就永远不知道该把自己理一遍。
+
+现在：恢复阶段结束后，插件**广播一次** `continuum/recovered`（带本次启动的编号、代次、被打断的会话、真正回来的会话）。**哪怕一个会话都没有，广播也照发**——「恢复阶段结束了」本身就是一件值得说的事，等它的人不该永远等下去。
+
+另外提供一个**可选服务** `continuumRecovery`：别的插件可以 `registerParticipant({name, order, recover})` 登记自己，宿主恢复完就按 `order` 叫它。**参与者抛错只是一条警告**：会话已经恢复了，参与者自己恢复不了不改变这件事；失败会被记进 `last-recovery.json`。
+
+开关 `recoveryParticipants.enabled`（默认关）**只决定「叫不叫参与者」**——服务和广播都不受它影响，免得「装了却没登记上」。
+
+**重启后的续跑消息会提示先恢复团队**：装了第三方插件 `@nanmicoder/dsh-agent-teams` 时，续跑消息多一段「团队可能已暂停，先调 `agent_teams_resume` 恢复再派活；用户手动停掉的不要恢复；恢复失败要写进回复」；没装时消息与原来逐字一致。
+
+**重启之后第三方插件 `@nanmicoder/dsh-agent-teams` 的团队会自动恢复**：默认只恢复**被这次重启打断**的那些（`agentTeamsResume: 'interrupted-only'`），只走 AgentTeams 自己的入口（它的 `agent_teams_resume` 工具，其次它的 HTTP 路由），**绝不改写 `team.json`**；用户手动叫停的（halted）和还没批准的计划（staged）不碰。
+
+### 六、重启的闸门可以点了，工具说明把「join」和「会被唤醒」讲清楚
+
+（第 6 步：界面与文案。重启周期机制改造的其余步骤另立条目。）
+
+**闸门可点**：待重启药丸的面板里，占用重启的会话**一条一个可点条目**（`data-session-id` 标着它打开的会话），点一下就跳到那个会话——用的是宿主自己的 `uiWorkspace.openSession`。条目的名字取**会话标题服务给的权威标题**，不取子代理自报的名字；**一个子代理不是一次对话**：它归到创建它的那个会话名下，点击打开的也是那个父会话。
+
+**文案说清楚三件事**（工具说明每一轮都会重发，所以这两句不能被改短）：
+
+- `continuum_apply`：**队列里已经有重启时，调用本工具会 join**——把调用方登记进这一轮重启，重启之后它会被唤醒来检查结果。
+- **只读状态不会 join**：`continuum_status` 只是读，等 ≠ 会被唤醒。
+- `continuum_status`：每个会话带 **`youWillBeResumed`**（这次重启会不会唤醒它）和 `resumeHint`（不会时下一步怎么办）。
+
+面板同时补一句**「重启后本会话会自动继续进度」**：药丸只对**这一轮的登记会话**显示，而这一轮的名单就是会被唤醒的名单（登记者 = 会被唤醒者），所以它在面板里说得准。
+
+### 七、重启之后，什么会被带回来：被这次打断的团队，和开着但被收起的目标
+
+以前：第三方插件 `@nanmicoder/dsh-agent-teams` 的团队要不要被恢复，看的是它**存下来的状态**。真机上那个值恒是「运行中」——因为「暂停」是运行时算出来的，从来不会写回存储文件。结果是这个功能**在现场永远不触发**：被打断的团队停在暂停状态，用户得自己回来点一下。
+
+现在：不再看那个存下来的状态，改问两件靠得住的事——**这个团队还有没有没干完的活**，以及**它的记录是不是早于这次启动**。于是每个被跳过的团队都会写明理由：「活已经干完了」（`settled`）、「不是这次打断的」（`not-interrupted`）；用户手动叫停的（`halted`）和还没批准的计划（`staged`）照旧不碰。恢复记录里逐个列出团队被跳过的理由。
+
+另外：**开着但被暂时收起的目标，会在重启后被重新武装**——不是把它关掉，是还回队列继续跑。这一条在真机上有样本：桌面端 40 条会话的恢复记录写着「目标又被武装起来了」，最新一条正好落在 2026-12-14 08:19:10 那次真机重启的恢复时刻。
+
+### 八、被宿主先救回来的会话，也会留下记录
+
+以前：请求重启的那条会话，如果宿主比恢复流程**快**——它先把这会话叫醒了——恢复流程再去看时，它已经不在「待恢复」的名单里，于是被记成「什么都没恢复」。用户手里明明握着续跑消息，记录却说什么都没发生。
+
+现在：属于这次重启的会话，恢复流程**必须给个说法**。宿主已经把它救活了，就记「已经活着」并**算进**「真正回来的会话」名单；确实找不到了，就记一条看得懂的失败。只有与这次重启无关的会话，才轮到「与这次无关」。
+
+### 九、重启时先暂停 `@nanmicoder/dsh-agent-teams` 的团队，回来再恢复；调度命令慢时不再误报「已撤销」
+
+装了第三方插件 `@nanmicoder/dsh-agent-teams` 时，它的调度器会一直派活，重启只能干等。现在重启排队后，**真正挡住重启的团队会被先软暂停**（不取消任务、不丢成员的对话），它当前这一轮跑完就停；重启回来再按「本轮被我们暂停过」的记录自动恢复。还没批准的计划、用户手动停掉的团队永远不碰；同一轮只暂停一次，暂停的请求先落盘，重启执行前等它落地（最多 3 秒）。
+
+修复：以前只要有一个没有目标的会话在跑，带目标的挡路会话就永远不被缴械，重启能卡一小时——现在按「谁在挡路」缴械。调度命令慢时也不再立刻写「已撤销」：先进 90 秒确认窗口，晚到的重启帮手成功了就记为「成功」，过了窗口还没起来才撤销并归还目标。
+
+---
+
+**A restart requested by a subagent now belongs to the conversation it was delegated from.** A subagent used to register *itself* as a participant, so the restart either woke a subagent whose work was already finished or could not restore anything at all (the host refuses to restore a session owned by subagent routing), while the conversation that should have continued was left quiet as a bystander. Participants are root conversations only now: a subagent's request is registered on the conversation that owns it, and the parent decides after the restart whether to delegate again — the host's own rule, since a subagent session is never marked for resumption. Entries left behind by earlier builds are dropped on the next start, with one log line reporting how many were dropped and cleared.
+
+**Only registered sessions are woken; waiting is no longer the same as being woken.** A session that saw a queued restart used to be told "your change rides along with it, continue after the restart" without being registered at all — so it was never woken and the user had to come back and ask again. One cycle has one list now, and registered = woken: calling apply while a restart is queued really joins that cycle, and a request whose identity cannot be established is told the truth ("this restart is not yours; this session will not continue automatically"). A call that finds **no cycle to join** (the restart was cancelled or already finished) is reported as a **failure** — "nothing was queued, the change is not applied" — never as a success. The state carries `youWillBeResumed` and `resumeHint` for every session.
+
+**Someone else's queued restart no longer turns your reload into a failure.** When session A had a restart queued, session B's reload was reported as `failed` / `nothing` even when B's plugin really was swapped, because the modules the host could not swap had been left behind by A. A call's verdict now says only what THAT call did; what the machine still owes is kept in a separate ledger, mentioned as one sentence that says it is unrelated to this call. Joining another cycle does not change that cycle's identity either.
+
+**A second "apply" is no longer dropped, and every reload leaves a record.** A second call made while a reload was running used to be answered "the previous reload has not finished, this round did not start" — the request was thrown away. Reloads go through one queue now: the second call waits its turn and runs when the one in front of it is done. Every attempt also writes a record — when, what happened, which plugins were swapped, why something was not — tagged with the instance that wrote it, so a record written by an earlier generation is reported as stale instead of being read as the current truth.
+
+**The continuation message now tells the model to resume its teams first**: when the third-party `@nanmicoder/dsh-agent-teams` plugin is installed, the message adds "a team may be paused — call `agent_teams_resume` before dispatching; never resume one the user halted; report a failed resume instead of pretending"; without AgentTeams the message is byte-for-byte unchanged.
+
+**Teams of the third-party `@nanmicoder/dsh-agent-teams` plugin come back automatically after a restart now**: by default only the teams **this restart interrupted** (`agentTeamsResume: 'interrupted-only'`), always through AgentTeams' own entry points (its `agent_teams_resume` tool, then its HTTP route) and **never by rewriting `team.json`**; a team the user halted and a plan that was never approved are left alone.
+
+The gate is clickable now, and the tool descriptions say what "join" and "being woken up" mean.
+
+**Other plugins can recover with the host now — without knowing this plugin.** After the recovery phase the plugin broadcasts `continuum/recovered` once, carrying the boot id, the generation, the sessions that were interrupted and the ones that really came back. The broadcast happens **even when there was nothing to recover**: "the phase is over" is a fact worth saying, and a listener that waits for it must not wait for ever. An optional service, `continuumRecovery`, lets a plugin register itself (`registerParticipant({name, order, recover})`); the participants are called in `order` after the broadcast. **A participant that throws is a warning** — the sessions are already back, and a participant that cannot restore its own state does not unmake that; the failure is recorded in `last-recovery.json`. The switch `recoveryParticipants.enabled` (off by default) says **whether the participants are called** and nothing else: the service and the broadcast happen either way, so a plugin that is installed can be ready before anybody turns it on.
+
+**The gate is clickable.** The panel of the pending-restart capsule lists every conversation that holds the restart as an item of its own — it carries the session it opens (`data-session-id`) and one click goes there, through the host's own `uiWorkspace.openSession`. The name of an item is the **authoritative title from the session title service**, never a name a subagent reports about itself. **A delegated child is not a conversation of its own**: it belongs to the session that created it, and the click opens that parent.
+
+**The descriptions say the three things that were being mixed up.** A tool description is re-sent on every turn, so the sentences stay put:
+
+- `continuum_apply`: **when a restart is already queued, calling it JOINS that restart** — the caller is registered as one of the sessions it will wake, and it is woken up after the restart to check the result.
+- **Reading the state does not join**: `continuum_status` only reads, and waiting for a restart is not the same as being woken by it.
+- `continuum_status`: every session carries **`youWillBeResumed`** (will the pending restart wake it?) and `resumeHint` (what to do when it will not).
+
+The panel also says **"This session resumes its progress automatically after the restart"**: the capsule only shows for a session that is REGISTERED in the pending cycle, and that list is the list of the sessions it wakes (a registrant IS a session that gets woken), so the line is true.
+
+**What comes back after a restart: the `@nanmicoder/dsh-agent-teams` teams this restart interrupted, and the goals that were parked.** Which teams get resumed used to be decided by their **stored status** — and on a real machine that value is always "running", because "paused" is worked out at runtime and never written back to the file. The feature therefore **never fired in the field**: an interrupted team stayed paused and the user had to resume it by hand. It now asks two questions that hold up: **does the team still have unfinished work**, and **is its record older than this boot**. Every team it leaves alone says why — "the work is finished" (`settled`), "this restart did not interrupt it" (`not-interrupted`) — while a team the user halted (`halted`) and a plan that was never approved (`staged`) are still left alone, and the recovery record lists the reason for each team.
+
+**A goal that was parked comes back too**: it is **re-armed** after the restart — not closed, handed back to the queue so it keeps running. That one has a real-machine sample: 40 conversations on the desktop carry a recovery record saying the goal was armed again, and the newest one lands exactly on the recovery moment of the real restart at 2026-12-14 08:19:10.
+
+**When the third-party `@nanmicoder/dsh-agent-teams` plugin is installed, a restart first softly pauses the teams that hold it up and brings them back afterwards.** Its scheduler keeps dispatching, so the restart would otherwise wait for ever: the blocking teams are paused without cancelling tasks or losing member conversations, their current round finishes and the host goes quiet, and after the restart they are resumed through the plugin's own entry points (its `agent_teams_resume` tool, or its HTTP route authenticated with the host's login cookie) — never by rewriting `team.json`. A plan that was never approved and a team the user halted are never touched, and one cycle pauses a team at most once; the pause request is written to disk first and waited for (at most 3 seconds) before the restart runs. Fixed too: a restart no longer deadlocks behind a running goal (the blockers are disarmed, whatever goal-less conversations are doing), and a slow scheduling command no longer reports "cancelled" when the late helper still brings the host back — there is a 90-second confirm window, and the request becomes "succeeded" when the new instance comes up.
+
+**A session the host revived first now leaves a record too.** When the host was quicker than the recovery pass — it woke the requesting conversation first — the pass used to find it no longer pending and record "nothing was recovered", even though the user was holding the continuation message. The sessions this restart is about now always get an answer: if the host had already revived the session, that is recorded and **counted among the sessions that really came back**; if it is nowhere to be found, a readable failure is recorded; only a session that had nothing to do with this restart falls through to "not related".
+
 ## 1.2.4 — 2026-12-12
 
 ### 一、根会话的判定不再调用已经没了的 `ctx.agents.roots()`

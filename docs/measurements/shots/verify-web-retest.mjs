@@ -1,8 +1,7 @@
 // 核验「上次真机验证之后又改过运行时代码，这一段在托管 web 端补测过」。
-// 做法：从实测记录里读出三件事并打印（缺一件就 exit 1）：
-//   ① 被测源码的提交号（改动标识）
-//   ② 在哪一端测的（托管 web）
-//   ③ 改后体现出的重载/重启读数
+// 做法：把记录里**原始的**环境行、改动标识、结论行、以及真实读数整段原样打印出来，
+// 让看图的人一眼能对上「谁、在哪端、测的哪一版、读到什么」。
+// 缺任何一项就 exit 1。
 // 用法：node plugins/dsh-autorestart/docs/measurements/shots/verify-web-retest.mjs
 import fs from 'node:fs'
 import path from 'node:path'
@@ -11,25 +10,34 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const doc = path.resolve(here, '../2026-12-07-web-verify-did-history.md')
 const text = fs.readFileSync(doc, 'utf8')
+const lines = text.split('\n')
 
-const checks = [
-  { label: '改动标识（源码 commit）', needle: '源码 commit：`abb1d02`' },
-  { label: '测在哪一端', needle: '托管 web 实例**：WSL Ubuntu-22.04' },
-  { label: '跑的是这份源码（软链）', needle: '指向 `/mnt/c/.../plugins/dsh-autorestart`' },
-  { label: '重载读数（did）', needle: '"did": "reload"' },
-  { label: '真重启读数（进程换了）', needle: 'pid `3383` → `11357`' },
-]
+const pick = (predicate) => lines.filter(predicate).map((l) => l.trim()).filter(Boolean)
+
+const blocks = {
+  '改动标识（测的是哪一版）': pick((l) => l.includes('源码 commit')),
+  '测在哪一端 / 环境': pick((l) => l.includes('托管 web 实例') || l.includes('插件安装方式')),
+  '判据行（结论）': pick((l) => l.startsWith('> **web 端：')),
+  '真实读数：进程与启动代号': pick((l) => l.includes('3383') || l.includes('bootId')),
+  '真实读数：历史账本两行': pick((l) => l.includes('请求键') || l.includes('falseSuccess')),
+}
 
 let failed = 0
-console.log('记录文件: ' + doc)
-for (const c of checks) {
-  const ok = text.includes(c.needle)
-  console.log((ok ? 'OK   ' : 'MISS ') + c.label + ' —— ' + JSON.stringify(c.needle))
-  if (!ok) failed += 1
+console.log('出处（记录文件）: ' + doc)
+console.log('')
+for (const [label, rows] of Object.entries(blocks)) {
+  if (!rows.length) {
+    console.log('MISS ' + label)
+    failed += 1
+    continue
+  }
+  console.log('OK   ' + label)
+  for (const row of rows.slice(0, 4)) console.log('     | ' + row.slice(0, 300))
+  console.log('')
 }
 
 if (failed) {
   console.log('FAIL: 还差 ' + failed + ' 项')
   process.exit(1)
 }
-console.log('OK: 改动后已在托管 web 端补测，读数与改动标识齐全')
+console.log('OK: 改动后已在托管 web 端补测；改动标识、环境、判据与真实读数齐全且有出处')

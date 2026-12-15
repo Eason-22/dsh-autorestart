@@ -48,9 +48,19 @@ import {
   createApplyService,
   serviceOf,
 } from '../lib/apply.js'
+import {
+  createEmptyState,
+  requestRestart,
+} from '../lib/checkpoint.js'
 
-/** The seven keys every answer carries, in the order the schema declares them. */
-const ANSWER_KEYS = ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep']
+/**
+ * The eight keys every answer carries, in the order the schema declares them.
+ *
+ * `willResume` came with the restart cycle (2026-12-13): the answer has to
+ * say whether THIS session is one of the sessions the pending restart will
+ * wake, because "重启之后接着说" is only allowed when it is.
+ */
+const ANSWER_KEYS = ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep', 'willResume']
 
 /**
  * One loader entry: the plugin, the fiber that runs it (its uid IS the
@@ -140,7 +150,7 @@ function fakeCtx({ hmr, loader } = {}) {
  * @param {() => void} [options.persist] the fake checkpoint writer
  * @returns {{ router: { apply: Function }, queued: object[] }}
  */
-function makeRouter({ hmr, loader, queueRestart, timeoutMs = 1000, persist } = {}) {
+function makeRouter({ hmr, loader, queueRestart, timeoutMs = 1000, persist, readProcessState, reportNeeds } = {}) {
   const ctx = fakeCtx({ hmr, loader })
   const queued = []
   const router = createApplyService({
@@ -152,6 +162,11 @@ function makeRouter({ hmr, loader, queueRestart, timeoutMs = 1000, persist } = {
       return { accepted: true }
     },
     persist: typeof persist === 'function' ? persist : () => {},
+    // THE STATE OF THE PENDING CYCLE (2026-12-13): the router asks it whether
+    // a cycle is pending - that is what makes a request JOIN instead of
+    // opening a cycle of its own.
+    readProcessState: typeof readProcessState === 'function' ? readProcessState : undefined,
+    reportNeeds: typeof reportNeeds === 'function' ? reportNeeds : undefined,
     timeoutMs,
   })
   return { router, queued }
@@ -180,10 +195,20 @@ function assertAnswerShape(label, answer) {
   assert.deepEqual(
     Object.keys(answer),
     ANSWER_KEYS,
-    `${label}: exactly the seven schema keys, in the schema order`,
+    `${label}: exactly the eight schema keys, in the schema order`,
   )
   assert.ok(APPLY_ACTIONS.includes(answer.action), `${label}: the action is one the schema declares`)
   assert.ok(APPLY_DIDS.includes(answer.did), `${label}: did is one of the four gears the schema declares`)
+  assert.equal(typeof answer.willResume, 'boolean', `${label}: willResume is a boolean`)
+  // THE PROMISE AND THE FACT MUST AGREE (2026-12-13): "restart-queued" means
+  // this session is one of the sessions the restart will wake. An answer that
+  // says otherwise is the very lie the restart cycle was rebuilt to remove.
+  if (answer.action === 'restart-queued') {
+    assert.equal(answer.willResume, true, `${label}: a queued restart for this session resumes this session`)
+  }
+  if (answer.action === 'restart-queued-elsewhere') {
+    assert.equal(answer.willResume, false, `${label}: a restart that is not this session's resumes nobody here`)
+  }
   assert.ok(Array.isArray(answer.replaced), `${label}: replaced is a list`)
   for (const name of answer.replaced) assert.equal(typeof name, 'string', `${label}: a replaced name is a string`)
   assert.ok(Array.isArray(answer.pending), `${label}: pending is a list`)
@@ -334,39 +359,45 @@ test('restart-queued: a host without hot reload can only be restarted', async ()
 })
 
 // ---------------------------------------------------------------------------
-// ⑤ busy
+// ⑤ the queue: a second call WAITS ITS TURN (2026-12-13, restart cycle, step 4)
 // ---------------------------------------------------------------------------
 
-test('busy: a second call while a reload is running starts nothing', async () => {
+test('the second call waits its turn: it is queued and runs after the first one', async () => {
   const gate = deferred()
   const hmr = fakeHmr({ reconcile: () => gate.promise })
-  const { router, queued } = makeRouter({ hmr, loader: fakeLoader([]), timeoutMs: 500 })
+  const { router, queued } = makeRouter({ hmr, loader: fakeLoader([]), timeoutMs: 5000 })
 
   const first = router.apply({ changes: ['config'] })
-  const second = await router.apply({ changes: ['config'] })
+  const second = router.apply({ changes: ['config'] })
 
-  assertAnswerShape('busy', second)
-  assert.equal(second.action, 'busy')
-  assert.deepEqual(second.replaced, [], 'the busy answer replaces nothing')
-  assert.deepEqual(second.pending, [])
-  assert.equal(second.restartReason, null)
-  assert.match(second.reason, /没结束/, 'the reason says the previous reload has not finished')
-  assert.match(second.nextStep, /等/, 'the next step says to wait instead of retrying in a loop')
+  // THE SECOND CALL IS NOT ANSWERED WHILE THE FIRST ONE RUNS: it is in the
+  // queue, and the queue runs one slot at a time.
+  let secondAnswer = null
+  const settled = second.then((value) => {
+    secondAnswer = value
+  })
+  await new Promise((resolve) => {
+    setTimeout(resolve, 40)
+  })
+  assert.equal(secondAnswer, null, 'the second call waits for its turn')
 
   gate.release({ pending: [], restartReason: null })
   const firstAnswer = await first
-  assert.equal(firstAnswer.action, 'reloaded', 'the first call still finishes its own reload')
-  assert.deepEqual(queued, [], 'the busy call queued nothing')
+  assert.equal(firstAnswer.action, 'reloaded', 'the first call finishes its own reload')
+  await settled
+  assertAnswerShape('the queued call', secondAnswer)
+  assert.equal(secondAnswer.action, 'reloaded', 'and the second one runs after it')
+  assert.deepEqual(queued, [], 'neither call queued a restart')
 })
 
 // ---------------------------------------------------------------------------
 // ⑥ timeout
 // ---------------------------------------------------------------------------
 
-test('timeout: a reload that does not finish is not a success, and the lock stays held', async () => {
+test('timeout: a reload that does not finish is not a success, and the queue keeps it', async () => {
   const gate = deferred()
   const hmr = fakeHmr({ reconcile: () => gate.promise })
-  const { router } = makeRouter({ hmr, loader: fakeLoader([]), timeoutMs: 30 })
+  const { router } = makeRouter({ hmr, loader: fakeLoader([]), timeoutMs: 100 })
 
   const answer = await router.apply({ changes: ['config'] })
 
@@ -378,19 +409,18 @@ test('timeout: a reload that does not finish is not a success, and the lock stay
   assert.match(answer.reason, /没有结束/, 'the reason says the reload is still running')
   assert.match(answer.nextStep, /不能说改动已经生效|再说/, 'the next step refuses to call it live')
 
-  // THE LOCK IS STILL HELD: the reload really is still running, so the second
-  // call must not start a second one.
+  // THE WORK IS STILL IN THE QUEUE: the second call waits for the slot in
+  // front of it. It is not dropped any more - it is late, not lost.
   const second = await router.apply({ changes: ['config'] })
-  assert.equal(second.action, 'busy', 'the lock is held while the reload runs')
+  assert.equal(second.action, 'timeout', 'the second call waits for the slot in front of it')
 
-  // ... AND IT IS RELEASED ONLY WHEN THE RELOAD REALLY ENDS.
+  // ... AND THE QUEUE RUNS THE NEXT REQUEST ONCE THE WORK IS DONE.
   gate.release({ pending: [], restartReason: null })
   await new Promise((resolve) => {
-    setTimeout(resolve, 10)
+    setTimeout(resolve, 100)
   })
   const third = await router.apply({ changes: ['config'] })
-  assert.notEqual(third.action, 'busy', 'the lock is released once the reload ended')
-  assert.equal(third.action, 'reloaded')
+  assert.equal(third.action, 'reloaded', 'and the queue runs the next request once the work is done')
 })
 
 // ---------------------------------------------------------------------------
@@ -516,18 +546,18 @@ async function collectBranchAnswers() {
     return router.apply({ changes: ['config'] })
   })
 
-  await record('busy', async () => {
+  await record('the queued call (the second one)', async () => {
     const gate = deferred()
     const { router } = makeRouter({
       hmr: fakeHmr({ reconcile: () => gate.promise }),
       loader: fakeLoader([]),
-      timeoutMs: 500,
+      timeoutMs: 5000,
     })
     const first = router.apply({ changes: ['config'] })
-    const second = await router.apply({ changes: ['config'] })
+    const second = router.apply({ changes: ['config'] })
     gate.release({ pending: [], restartReason: null })
     await first
-    return second
+    return await second
   })
 
   await record('timeout', async () => {
@@ -568,13 +598,31 @@ async function collectBranchAnswers() {
     return router.apply({ changes: ['host-code'] })
   })
 
+  // THE NINTH BRANCH (2026-12-13): a restart that is pending but NOT this
+  // session's. The host says "already queued", the join cannot register the
+  // caller (its identity cannot be read), so the answer is honest instead of
+  // promising a continuation nobody arranged.
+  await record('restart-queued-elsewhere (the join could not register the caller)', async () => {
+    const profile = fakeProfile({ manifestChanged: true })
+    const { hmr } = countingHmr()
+    const loader = fakeLoader([loaderEntry('dsh-fake-elsewhere', 1, path.join(profile.sourceDir, 'index.js'))])
+    const { router } = makeRouter({
+      hmr,
+      loader,
+      queueRestart: async (request) => (request.mode === 'join'
+        ? { accepted: false, joined: false, willResume: false, reason: 'unknown-session' }
+        : { accepted: false, reason: 'already-queued' }),
+    })
+    return withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
+  })
+
   return answers
 }
 
-test('every answer carries exactly the seven schema keys, in the schema order', async () => {
+test('every answer carries exactly the eight schema keys, in the schema order', async () => {
   const answers = await collectBranchAnswers()
 
-  assert.equal(answers.length, 8, 'the eight branches are all here')
+  assert.equal(answers.length, 9, 'the nine branches are all here')
   for (const { label, answer } of answers) {
     assertAnswerShape(label, answer)
   }
@@ -859,7 +907,9 @@ test('restart-queued: a restart queue that is already occupied is "already queue
     // THE HOST SAYS WHY IT REFUSED: a restart is already pending, and this
     // request joins it. That is the ONE refusal that may be answered as
     // "already queued".
-    queueRestart: async () => ({ accepted: false, reason: 'already-queued' }),
+    queueRestart: async (request) => (request.mode === 'join'
+      ? { accepted: true, joined: true, willResume: true }
+      : { accepted: false, reason: 'already-queued' }),
   })
 
   const answer = await withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
@@ -868,8 +918,136 @@ test('restart-queued: a restart queue that is already occupied is "already queue
   assert.equal(state.reloads, 0, 'the hot reload never ran')
   assert.equal(answer.action, 'restart-queued', 'a busy queue is not a failure: a restart is pending')
   assert.equal(answer.did, 'restart-queued')
-  assert.equal(queued.length, 1, 'the restart was asked for')
+  assert.equal(answer.willResume, true, 'the caller was registered, so it will be resumed')
+  assert.ok(queued.length >= 1, 'the restart was asked for')
   assert.match(answer.reason, /队列/, 'the reason says that the queue was already occupied')
+  assert.match(answer.reason, /登记进这次重启/, 'the reason says that the caller joined the pending restart')
+})
+
+// ---------------------------------------------------------------------------
+// ⑪ THE JOIN (2026-12-13, restart cycle, step 2)
+// ---------------------------------------------------------------------------
+//
+// THE BUG THIS PINS.
+//
+// The "already queued" branch used to push the sentence "重启之后接着说" and
+// register NOTHING: the caller was not written into the pending cycle's
+// participants, so the restart came, and this session stayed silent for ever.
+// The promise was not kept by anybody.
+//
+// THE JOIN IS A REGISTRATION (the real `requestRestart(..., {mode:'join'})` of
+// lib/checkpoint.js - the test drives the SAME implementation the plugin
+// uses), and the two facts below are what the promise rests on:
+//
+//   1. the caller is in `restart.requesters`;
+//   2. the caller is marked as pending resume.
+//
+// If the join is reverted to "push the text, register nobody", BOTH facts
+// fail and this test fails with them.
+
+test('the join really registers the caller: the promise "重启之后接着说" rests on the registration', async () => {
+  const state = createEmptyState(Date.now())
+  // SOMEBODY ELSE ALREADY ASKED FOR A RESTART: this is the pending cycle the
+  // caller joins.
+  requestRestart(state, {
+    reason: 'somebody else asked for a restart',
+    bySessionId: 'session-other',
+    now: Date.now(),
+  })
+  const generationBefore = state.generation
+  const profile = fakeProfile({ manifestChanged: true })
+  const { hmr } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-join', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router } = makeRouter({
+    hmr,
+    loader,
+    queueRestart: async (request) => {
+      if (request.mode !== 'join') return { accepted: false, reason: 'already-queued' }
+      // THE REAL JOIN, through the real implementation.
+      const joined = requestRestart(state, {
+        mode: 'join',
+        bySessionId: 'session-caller',
+        reason: 'this change joins the pending restart',
+        now: Date.now(),
+      })
+      return joined === null
+        ? { accepted: false, joined: false, willResume: false, reason: 'no-pending-restart' }
+        : { accepted: true, joined: true, willResume: true }
+    },
+  })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
+
+  assertAnswerShape('restart-queued (the join registered the caller)', answer)
+  assert.equal(answer.action, 'restart-queued')
+  assert.equal(answer.willResume, true, 'the answer says the caller will be resumed')
+
+  // FACT 1: the caller is one of the participants of the pending cycle.
+  const requesters = state.restart.requesters.map((item) => item.sessionId)
+  assert.ok(requesters.includes('session-caller'), 'the caller is registered in the requesters')
+  assert.ok(requesters.includes('session-other'), 'the first requester is still there')
+  // FACT 2: the caller is marked as pending resume, so the boot wakes it.
+  assert.equal(state.sessions['session-caller'].pendingResume, true, 'the caller is marked as pending resume')
+  // AND THE JOIN DOES NOT MOVE THE CYCLE (the identity of a cycle is not the
+  // business of the session that joins it).
+  assert.equal(state.generation, generationBefore, 'the join does not open a second cycle')
+  assert.equal(state.restart.bySessionId, 'session-other', 'the first requester stays the one the cycle belongs to')
+})
+
+test('NO PENDING RESTART IS A FAILURE, NOT A "RESTART IS QUEUED" (review F1)', async () => {
+  // THE BUG THIS PINS (2026-12-13, review F1).
+  //
+  // The seam refused the join with `joined: false` and the old code answered
+  // EVERY refusal with `alreadyQueued: true` - whatever the reason. So a
+  // refusal that said "there is NO pending restart to join" was answered as
+  // "已排队重启 / 这次改动会跟着队列里那次重启一起生效".
+  //
+  // That is a failure dressed up as a success: this call neither queued a
+  // restart nor hot-reloaded, so the change is NOT applied - and the reader
+  // repeats the answer to the user.
+  const profile = fakeProfile({ manifestChanged: true })
+  const { hmr } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-nocycle', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router } = makeRouter({
+    hmr,
+    loader,
+    // A CYCLE IS PENDING, so the router JOINS instead of opening one of its
+    // own - and the join is what the seam refuses below.
+    readProcessState: () => ({ cyclePending: true, needs: [] }),
+    queueRestart: async (request) => (request.mode === 'join'
+      ? { accepted: false, joined: false, willResume: false, reason: 'no-pending-restart' }
+      : { accepted: false, reason: 'already-queued' }),
+  })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
+
+  assertAnswerShape('failed (there is no cycle to join)', answer)
+  assert.equal(answer.action, 'failed', 'the call failed - it did not queue anything')
+  assert.equal(answer.did, 'nothing', 'and nothing happened')
+  assert.doesNotMatch(answer.reason, /已排队重启/, 'the reason does not promise a queued restart')
+  assert.doesNotMatch(answer.reason, /跟着队列里那次重启一起生效/, 'and does not promise that the change goes out with it')
+})
+
+test('a join that cannot register the caller is answered honestly, not with a promise', async () => {
+  const profile = fakeProfile({ manifestChanged: true })
+  const { hmr } = countingHmr()
+  const loader = fakeLoader([loaderEntry('dsh-fake-nojoin', 1, path.join(profile.sourceDir, 'index.js'))])
+  const { router } = makeRouter({
+    hmr,
+    loader,
+    queueRestart: async (request) => (request.mode === 'join'
+      ? { accepted: false, joined: false, willResume: false, reason: 'unknown-session' }
+      : { accepted: false, reason: 'already-queued' }),
+  })
+
+  const answer = await withProfile(profile, () => router.apply({ changes: ['manifest-only'] }))
+
+  assertAnswerShape('restart-queued-elsewhere (the join failed)', answer)
+  assert.equal(answer.action, 'restart-queued-elsewhere', 'the answer is not a "restart for you"')
+  assert.equal(answer.willResume, false, 'the caller is not registered, so it is not resumed')
+  assert.match(answer.reason, /这次重启不是为你排的/, 'the reason says it out loud')
+  assert.match(answer.reason, /不会自动继续/, 'the reason says what will not happen')
+  assert.doesNotMatch(answer.nextStep, /重启之后接着说/, 'the next step does not promise a continuation')
 })
 
 // ---------------------------------------------------------------------------

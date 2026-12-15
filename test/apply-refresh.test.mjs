@@ -43,8 +43,13 @@ import {
   readClientGraph,
 } from '../lib/apply.js'
 
-/** The seven keys every answer carries, in the order the schema declares them. */
-const ANSWER_KEYS = ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep']
+/**
+ * The eight keys every answer carries, in the order the schema declares them.
+ *
+ * `willResume` came with the restart cycle (2026-12-13): the answer says
+ * whether THIS session is one of the sessions the pending restart will wake.
+ */
+const ANSWER_KEYS = ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep', 'willResume']
 
 /**
  * The shape `readClientGraph` answers with when the graph CAN be read.

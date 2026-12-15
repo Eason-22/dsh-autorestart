@@ -242,10 +242,13 @@ test('the model-facing door is continuum_apply, and it takes the default path', 
     assert.ok(!properties.includes(forbidden), `continuum_apply does not expose ${forbidden}`)
   }
 
-  // THE ANSWER STILL HAS EXACTLY SEVEN KEYS (the schema is strict).
+  // THE ANSWER STILL HAS EXACTLY EIGHT KEYS (the schema is strict).
+  //
+  // `willResume` came with the restart cycle (2026-12-13): the answer says
+  // whether THIS session is one of the sessions the pending restart will wake.
   assert.deepEqual(
     Object.keys(applyTool.output.schema.properties).sort(),
-    ['action', 'did', 'nextStep', 'pending', 'reason', 'replaced', 'restartReason'],
+    ['action', 'did', 'nextStep', 'pending', 'reason', 'replaced', 'restartReason', 'willResume'],
   )
 
   const before = Date.now()

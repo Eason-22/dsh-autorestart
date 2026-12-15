@@ -35,14 +35,27 @@ import {
   sampleFingerprint,
 } from './lib/plugin-files.js'
 import { abortAgentSession } from './lib/agent-abort.js'
+import {
+  rootSessionIdOf,
+  sessionOriginOf,
+  subagentParentOf,
+} from './lib/identity.js'
 
 import {
   armSleep,
   beginBoot,
   bootRecoveryPlan,
+  withRequesterCandidates,
+  setBootWake,
+  snapshotBootHandover,
+  looksLikeSessionGone,
+  ZOMBIE_PENDING_ATTEMPTS,
+  SESSION_GONE_REASON,
+  pushReason,
   cancelOwnRestart,
   cancelRestart,
   clearSleep,
+  cycleParticipants,
   disarmedRecord,
   disarmedGoalEntry,
   entryFor,
@@ -59,11 +72,14 @@ import {
   parkedRecord,
   pendingSourceOf,
   pruneSessions,
+  processNeedsOf,
   readState,
   recordOnboarding,
+  recordProcessNeeds,
   RESTART_DISARM_REASONS,
   recoverableSessions,
   requestRestart,
+  resumedSessionIds,
   sessionEntry,
   setContextOverflow,
   setDisarmedGoal,
@@ -77,6 +93,7 @@ import {
   stalledBlockerDetails,
   stalledSummary,
   stampResumedGoal,
+  willBeResumed,
   writeState,
 } from './lib/checkpoint.js'
 import {
@@ -189,6 +206,7 @@ import {
   detectSupervisor,
   installSupervisor,
   planSupervisorInstall,
+  pickSupervisorEnv,
   readSupervisorConfig,
   requestSupervisorAction,
   supervisorPaths,
@@ -260,11 +278,35 @@ import {
   APPLY_MODES,
   createApplyService,
   describeRestartCapability,
+  pluginUidOf,
   readLoaderSnapshot,
   replacedPlugins,
   RESTART_QUEUED_TEXT,
   serviceOf,
 } from './lib/apply.js'
+import { readLastApply, staleSnapshotOf, writeApplyLedger } from './lib/apply-ledger.js'
+import {
+  createRecoveryBus,
+  RECOVERY_SERVICE,
+  RECOVERED_EVENT,
+  recoveredSessionIdsOf,
+  recoveryPayload,
+} from './lib/recovery-bus.js'
+import {
+  createAgentTeamsParticipant,
+  normalizeAgentTeamsResume,
+  resolveWorkspaceDirs,
+} from './lib/agent-teams-recovery.js'
+import { detectAgentTeams } from './lib/agent-teams-presence.js'
+import { pauseBlockingTeams, describeTeamShape, readTeamsUnder } from './lib/team-pause.js'
+import { createHostAuth, tokenFromAccessFile } from './lib/host-auth.js'
+import {
+  PAUSE_STATES,
+  convergePauseLedger,
+  pausedByThisRestart,
+  stampPausedTeam,
+  waitForPauseWork,
+} from './lib/pause-ledger.js'
 import {
   buildCustomCommand,
   buildWatchScript,
@@ -784,6 +826,7 @@ function subscribeSignedAccessUrl(ctx, runtime, origin, stateDir) {
           port: runtime.webPort,
           url,
           token,
+          pluginUid: runtime.pluginUid(),
         })
         if (!written.ok) return
         runtime.log.info('the instance record now carries the signed access link', {
@@ -854,6 +897,7 @@ function publishInstanceRecord(ctx, runtime, config, origin) {
       port: runtime.webPort,
       url,
       token,
+      pluginUid: runtime.pluginUid(),
     })
     if (!written.ok) {
       runtime.log.warn('could not publish the instance record:', written.error)
@@ -909,7 +953,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.2.4'
+const PLUGIN_VERSION_FALLBACK = '1.2.5'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -1159,6 +1203,14 @@ export const inject = ['agents', 'goals', 'tools', 'timer', 'sessionController']
 function buildConfigSchema() {
   if (schemastery === undefined) return undefined
   try {
+    // THE SWITCH OF THE RECOVERY PARTICIPANTS (2026-12-13, restart cycle,
+    // step 5).
+    //
+    // It is a schema of its own, so the switch carries a sentence of its own
+    // - and the outer key carries one too. (The switch is built here, inside
+    // the builder, because `schemastery` may be missing in a build without it.)
+    const recoveryParticipantsEnabled = schemastery.boolean().default(false)
+      .description('Call the plugins that registered as recovery participants after the recovery phase. Off by default: the registration and the broadcast happen either way, so a plugin that is installed can be ready before anybody turns this on.')
     return schemastery.object({
       enabled: schemastery.boolean().default(true)
         .description('Master switch: when false the plugin loads but does nothing.'),
@@ -1166,6 +1218,24 @@ function buildConfigSchema() {
         .description('Absolute path of the durable checkpoint file; empty means <DSH_HOME>/storages/dsh-autorestart/state.json.'),
       resumeOnBoot: schemastery.boolean().default(true)
         .description('Resume interrupted sessions automatically after the host starts again.'),
+      // THE RECOVERY PARTICIPANTS (2026-12-13, restart cycle, step 5).
+      //
+      // The switch says whether the participants are CALLED. The service and
+      // the broadcast are NOT affected by it: a plugin that is installed can
+      // register itself and be ready before the switch is turned on.
+      recoveryParticipants: schemastery.object({
+        enabled: recoveryParticipantsEnabled,
+      })
+        .default({ enabled: false })
+        .description('The optional recovery participants of other plugins: the switch says whether they are CALLED - the registration and the broadcast happen either way.'),
+      // THE BUILT IN AGENT-TEAMS RECOVERY (2026-12-13, t16).
+      //
+      // A paused team used to stay paused after a restart: step 5 built the
+      // socket and nobody plugged anything in. This switch is the ONE decision
+      // about it, and it is read when the recovery is announced, so an edited
+      // row works without a restart.
+      agentTeamsResume: schemastery.union(['off', 'interrupted-only', 'always']).default('interrupted-only')
+        .description('Resume AgentTeams teams that this restart interrupted: off = never, interrupted-only (default) = only the teams whose captain conversation this restart cut off, always = every paused team with unfinished work.'),
       recoveryDelayMs: schemastery.number().min(0).default(6000)
         .description('Milliseconds the plugin waits after boot before it recovers interrupted sessions.'),
       maxSessions: schemastery.number().step(1).min(1).default(4)
@@ -1438,6 +1508,19 @@ const DEFAULTS = {
   gateOnSleep: true,
   sleepCountdownSeconds: DEFAULT_COUNTDOWN_SECONDS,
   sleepCommand: '',
+  // THE RECOVERY PARTICIPANTS (2026-12-13, restart cycle, step 5).
+  //
+  // The switch says whether the participants are CALLED - and nothing else.
+  // The service (`continuumRecovery`) is registered and the broadcast
+  // (`continuum/recovered`) happens either way, so a plugin that is installed
+  // can register itself long before anybody turns the switch on. A switch
+  // that also unregistered the service would make "installed" mean
+  // "invisible".
+  recoveryParticipants: { enabled: false },
+  // THE BUILT-IN AGENT-TEAMS RECOVERY (2026-12-13, t16). The default is the
+  // middle mode: resume what the restart broke, and nothing else. `off` keeps
+  // the old manual behaviour; `always` would undo a pause the user asked for.
+  agentTeamsResume: 'interrupted-only',
 }
 
 /** Merge a loader row config over {@link DEFAULTS}, dropping wrong-typed values. */
@@ -1457,6 +1540,21 @@ function normalizeConfig(raw) {
   }
   if (config.deferPolicy !== 'auto' && config.deferPolicy !== 'wait') config.deferPolicy = 'auto'
   if (config.restartMode !== 'app' && config.restartMode !== 'command') config.restartMode = 'app'
+  // THE RECOVERY PARTICIPANTS (2026-12-13, step 5).
+  //
+  // The row may set the object as a whole or only its switch; a wrong shape
+  // falls back to the documented default (off) instead of breaking the boot.
+  const participants = raw.recoveryParticipants
+  config.recoveryParticipants = {
+    enabled: participants !== null
+      && typeof participants === 'object'
+      && participants.enabled === true,
+  }
+  // THE BUILT-IN AGENT-TEAMS RECOVERY (2026-12-13, t16). ONE normalizer
+  // (lib/agent-teams-recovery.js) decides what a value means; a typo falls back
+  // to the DEFAULT, not to `off` - a row that names the feature must not be
+  // read as "turn it off".
+  config.agentTeamsResume = normalizeAgentTeamsResume(raw.agentTeamsResume)
   // THE WINDOW MODE FALLS BACK, IT NEVER THROWS (user decision, 2026-11-09;
   // the fallback became BACKGROUND on 2026-11-11): only an explicitly stored
   // `foreground` keeps the visible window — anything else (a hand-edited row,
@@ -4171,10 +4269,15 @@ function createLogger(ctx) {
  * `AgentRegistry.roots()` was REMOVED from the host in DSH v0.2.1-rc.3, so the
  * root is recognized by its session header instead: a subagent session carries
  * `origin: 'subagent'`, a root session carries no origin (or another one).
+ *
+ * ONE RULE (2026-12-13, restart cycle, step 1): the header is read through
+ * `sessionOriginOf`, the one function that knows where the origin lives. Every
+ * place that asks "is this a conversation?" asks it, so the answer cannot be
+ * one thing here and another there.
  */
 function isRootAgent(ctx, agent) {
   try {
-    return agent?.session?.header?.origin !== 'subagent'
+    return sessionOriginOf(agent) !== 'subagent'
   } catch {
     // WHY TRUE: without the header we cannot tell a root from a subagent.
     // Restoring ONE session too many is harmless (the subagent resumes and
@@ -4274,7 +4377,29 @@ export const RESTART_REQUEST_STATES = Object.freeze({
   EXECUTING: 'executing',
   /** The request was withdrawn; `reason` + `by` + `at` say why, who, when. */
   CANCELLED: 'cancelled',
+  /**
+   * THE NEW INSTANCE CAME UP AND VERIFIED THE RESTART (2026-12-15, t44).
+   *
+   * A scheduling command that TIMED OUT was never proof that nothing was
+   * scheduled: the real machine showed `cancelled` at 08:19:52 and `verdict ok`
+   * at 08:21:50 for the same generation. Once the boot verifies itself, the
+   * request record says so — `cancelled` and `ok` must never coexist.
+   */
+  SUCCEEDED: 'succeeded',
 })
+
+/**
+ * HOW LONG A REQUEST WAITS FOR A LATE SCHEDULING HELPER BEFORE IT IS WITHDRAWN
+ * (2026-12-15, t44).
+ *
+ * A scheduling command that did not answer in twenty seconds was treated as
+ * "never ran" and the request was withdrawn on the second failure — while the
+ * command really had been dispatched and fired the restart two minutes later.
+ * The withdrawal is therefore HELD for this window: the request stays queued,
+ * nothing is scheduled again, and only when the window passes with this process
+ * still alive is the request really withdrawn.
+ */
+export const RESTART_SCHEDULE_CONFIRM_WINDOW_MS = 90_000
 
 /**
  * @param {string} stateDir
@@ -4295,6 +4420,27 @@ function isPlainObject(value) {
  * Every field is deliberately flat and nullable: this file is read by a human
  * with `cat`, by the health route and by `continuum_status`, and none of them
  * should have to know the internals of the checkpoint.
+ *
+ * WHAT ITS `requesters` IS — AND WHAT IT IS NOT (2026-12-13, t15).
+ *
+ * THIS RECORD IS A FROZEN SNAPSHOT OF ONE MOMENT, NOT A SECOND COPY OF THE
+ * REGISTER. `requesters` / `bySessionId` here say WHO WAS IN THE CYCLE WHEN ITS
+ * FATE WAS DECIDED (and `requestedAt` / `waitedMs` / `attempts` / `snapshotDir`
+ * say what the request was by then). The LIVE register is
+ * `state.restart.requesters`, and its one reading is `cycleParticipants()`.
+ *
+ * SO THE TWO ARE ALLOWED TO DISAGREE, AND THEY MUST:
+ *
+ *   - a cycle that is joined later lists the newcomer; this record does not
+ *     (it was written before the join), and rewriting it would destroy the
+ *     answer to "what happened to MY request?";
+ *   - a record written when the last requester withdrew names ONE session even
+ *     though the cycle had two a minute earlier — because the other one had
+ *     already withdrawn, and that is the truth of that moment.
+ *
+ * A record that followed the live list would be no record at all: it would
+ * change after the fact, and the next reader could never tell what was true
+ * when the decision was made. Do NOT sync it with `cycleParticipants`.
  *
  * @param {{
  *   result?: string,
@@ -4889,6 +5035,46 @@ export function createRuntime(ctx, config, options = {}) {
     log.warn(`checkpoint ${stateFile} needed repair; unknown or invalid fields were dropped`)
   }
   let state = loaded.state
+  // THE IDENTITY SEAM (2026-12-13, review F8).
+  //
+  // It is defined HERE, before the boot, because the boot has to ask it too:
+  // the checkpoint asks "is this session a delegated child?" through this
+  // resolver, and the answer comes from the host - not from the fact that
+  // somebody was refused once.
+  //
+  // `liveAgent` and `sessionIdentityOf` used to live further down; they are
+  // the same two functions, only earlier.
+  const liveAgent = (sessionId) => {
+    if (!sessionId) return undefined
+    try {
+      if (ctx.agents && typeof ctx.agents.get === 'function') {
+        const agent = ctx.agents.get(sessionId)
+        if (agent) return agent
+      }
+    } catch {}
+    return undefined
+  }
+
+  /**
+   * WHAT THE HOST KNOWS ABOUT A SESSION (2026-12-13, restart cycle, step 1).
+   *
+   * This is the resolver `rootSessionIdOf` walks the parent chain with: it
+   * answers "is this session a delegated child, and which session created
+   * it". A session that is not attached cannot be read, and the chain stops
+   * there.
+   *
+   * @param {string} sessionId
+   * @returns {{ origin: string|null, parentSession: string|null }|null}
+   */
+  const sessionIdentityOf = (sessionId) => {
+    const agent = liveAgent(sessionId)
+    if (!agent) return null
+    return {
+      origin: sessionOriginOf(agent),
+      parentSession: subagentParentOf(agent),
+    }
+  }
+
   // THE PID OF THE BOOT BEFORE THIS ONE (2026-12-08, review R1).
   //
   // It is read HERE, because `beginBoot` overwrites it with the pid of this
@@ -4912,9 +5098,25 @@ export function createRuntime(ctx, config, options = {}) {
   // `null` means "the checkpoint does not say" - NOT "pid 0" (which is what
   // `Number(null)` would say, and which would look like another process).
   const previousBootPid = Number.isFinite(numericBootPid) ? numericBootPid : null
-  const boot = beginBoot(state, { pid: process.pid, now: Date.now() })
+  const boot = beginBoot(state, { pid: process.pid, now: Date.now(), resolveSession: sessionIdentityOf })
   state = boot.state
   const bootId = state.bootId
+
+  // THE LEFTOVERS OF A BUILD THAT DID NOT KNOW THE RULE (2026-12-13, restart
+  // cycle, step 1). The checkpoint counts them; the log says how many there
+  // were, because a number nobody can see is a number nobody can check.
+  if (boot.droppedSubagentRequesters > 0) {
+    log.warn(
+      `dropped-subagent-requester: ${boot.droppedSubagentRequesters} requester(s) named a delegated child session; the host refuses those for ever, so they are not woken`,
+      { dropped: boot.droppedSubagentRequesters },
+    )
+  }
+  if (boot.clearedSubagentSessions > 0) {
+    log.warn(
+      `subagent-owner: ${boot.clearedSubagentSessions} pending session(s) were owned by subagent routing; they are cleared instead of being retried`,
+      { cleared: boot.clearedSubagentSessions },
+    )
+  }
 
   // THE INSTANCE RECORD exists from the first moment of this boot: it carries
   // the boot id (which tells the rollback watcher that this instance is the
@@ -4925,6 +5127,9 @@ export function createRuntime(ctx, config, options = {}) {
       stateDir: path.dirname(stateFile),
       bootId,
       pid: process.pid,
+      // THE SECOND GENERATION (2026-12-13, step 4): the boot id says which
+      // process, the uid says which instance of this plugin.
+      pluginUid: pluginUidOf(loadSnapshot, SELF_PACKAGE_NAME),
     })
   } catch (error) {
     log.warn('could not write the instance record:', String(error))
@@ -5188,36 +5393,6 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
   }
 
   /**
-   * Whether this agent is a subagent (a delegated child), and which session
-   * created it.
-   *
-   * The origin is the ONLY reliable marker: a forked session also carries a
-   * parent session, but it is a top-level conversation, not a subagent.
-   *
-   * @param {any} agent
-   * @returns {string|null} the parent session id, or null when this is not a
-   *   subagent
-   */
-  const subagentParentOf = (agent) => {
-    try {
-      if (!agent || typeof agent !== 'object') return null
-      const session = agent.session && typeof agent.session === 'object' ? agent.session : null
-      const header = session && session.header && typeof session.header === 'object' ? session.header : null
-      const origin = agent.origin != null ? agent.origin : (header ? header.origin : undefined)
-      if (origin !== 'subagent') return null
-      const parent = agent.parentId != null
-        ? agent.parentId
-        : agent.parentSessionId != null
-          ? agent.parentSessionId
-          : (header ? header.parentSession : undefined)
-      if (parent == null || parent === '') return null
-      return String(parent)
-    } catch {
-      return null
-    }
-  }
-
-  /**
    * The readable identity of one blocker: WHAT it is (a session or a
    * subagent) and HOW it is called.
    *
@@ -5230,8 +5405,14 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
    * @returns {{ kind: 'session'|'subagent', label: string|null, name: string, parentTitle: string|null, parentSessionId: string|null }}
    */
   const describeBlocker = (sessionId, agent) => {
+    // ONE 口径 for "is this a conversation" (2026-12-13): the session header
+    // the host writes down. A delegated child is a child even when its parent
+    // cannot be read -- the old rule (`subagentParentOf`) answered "it is a
+    // conversation" for a child without a readable parent, and a child was then
+    // treated as a conversation that could be woken.
+    const isRoot = agent ? isRootAgent(ctx, agent) : true
     const parent = agent ? subagentParentOf(agent) : null
-    if (parent === null) {
+    if (isRoot) {
       let title = null
       try { title = sessionTitle(sessionId) } catch { /* a missing title is not a problem */ }
       const label = title ? String(title) : null
@@ -5361,18 +5542,6 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
   const parkedGoalRecords = () => (
     state.parkedGoals && typeof state.parkedGoals === 'object' ? state.parkedGoals : {}
   )
-
-  /** The live agent of a session, or undefined when it is not attached. */
-  const liveAgent = (sessionId) => {
-    if (!sessionId) return undefined
-    try {
-      if (ctx.agents && typeof ctx.agents.get === 'function') {
-        const agent = ctx.agents.get(sessionId)
-        if (agent) return agent
-      }
-    } catch {}
-    return undefined
-  }
 
   /**
    * SESSIONS THAT STILL HAVE A GOAL TO FINISH (bug, 2026-11-11).
@@ -5739,6 +5908,71 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
     return isGoalTakenBackByUser(record, goal, { cycle })
   }
 
+  /**
+   * WHAT THIS RESTART CYCLE HAS ALREADY TAKEN AWAY (2026-12-14, t38).
+   *
+   * THE USER'S RULE: one session, one disarm, per cycle. The tick runs every
+   * three seconds; without this the same goal was taken away again and again,
+   * the record rewritten every time, and the notification fired on each poll.
+   *
+   * IT IS KEYED BY THE CYCLE'S GENERATION, never by "this session was disarmed
+   * once in the past" - that older rule (bug, 2026-12-07) made a SECOND request
+   * of the same session unable to disarm at all.
+   */
+  const disarmedForCycle = new Map()
+  /** THE SAME RULE FOR TEAMS (2026-12-14, t40): one pause per team per cycle. */
+  const pausedTeamsForCycle = new Map()
+  // THE ADMISSION (2026-12-14, t42): every call to AgentTeams' own routes carries
+  // the host's session cookie. The token comes from the runtime when it offers
+  // one and from this plugin's own access.json when it does not.
+  // BUILT ON FIRST USE, NOT AT CREATE TIME (2026-12-14, t42): the origin comes
+  // from `runtime.webPort`, and `runtime` is not assigned yet where this sits —
+  // reading it eagerly is a TDZ crash that takes the whole plugin down.
+  let hostAuthCache = null
+  const hostAuth = () => {
+    if (hostAuthCache !== null) return hostAuthCache
+    const port = Number(runtime.webPort)
+    hostAuthCache = createHostAuth({
+      origin: Number.isFinite(port) && port > 0 ? `http://127.0.0.1:${port}` : '',
+      tokenOf: () => {
+        const fromRuntime = (() => {
+          try {
+            const value = typeof runtime.token === 'string' ? runtime.token : ''
+            if (value !== '') return value
+          } catch {}
+          return ''
+        })()
+        return fromRuntime !== '' ? fromRuntime : tokenFromAccessFile(path.join(path.dirname(stateFile), 'access.json'))
+      },
+    })
+    return hostAuthCache
+  }
+  const hostPost = (routePath, body) => hostAuth().post(routePath, body)
+  /** THE IN-FLIGHT PAUSE (t41): awaited before the process is replaced. */
+  let pendingPauseWork = null
+  const readTeamsUnderAny = (blockingIds) => {
+    const blocking = new Set(blockingIds.map(String))
+    const found = []
+    for (const dir of resolveWorkspaceDirs(ctx)) {
+      for (const team of readTeamsUnder(dir)) {
+        const shape = describeTeamShape(team)
+        if (shape.teamId !== '' && blocking.has(shape.captainSessionId) && !shape.halted && shape.phase !== 'staged') found.push(shape.teamId)
+      }
+    }
+    return found
+  }
+  const cycleGeneration = () => (Number.isFinite(state.restart?.generation) ? state.restart.generation : null)
+  const alreadyDisarmedThisCycle = (sessionId) => {
+    const generation = cycleGeneration()
+    if (generation === null) return false
+    return disarmedForCycle.get(String(sessionId)) === generation
+  }
+  const noteDisarmedThisCycle = (sessionId) => {
+    const generation = cycleGeneration()
+    if (generation === null) return
+    disarmedForCycle.set(String(sessionId), generation)
+  }
+
   const disarmBlockingGoals = (busy) => {
     const restart = state.restart
     if (!restart) return { disarmed: [], reported: [] }
@@ -5759,8 +5993,12 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
     // disarm their OWN goal when they ask (reason `restart-queued`), and that
     // path is untouched.
     const requesterIds = new Set(
-      (Array.isArray(restart.requesters) ? restart.requesters : [])
-        .map((requester) => (requester && requester.sessionId != null ? String(requester.sessionId) : ''))
+      // THE PARTICIPANTS OF THE CYCLE (2026-12-13, review F7): ONE reading.
+      // The old code read `restart.requesters` on its own, which is the same
+      // second reading that step 2 removed elsewhere - and it could not see
+      // the legacy `bySessionId` at all.
+      cycleParticipants(state)
+        .map((participant) => (participant && participant.sessionId != null ? String(participant.sessionId) : ''))
         .filter((sessionId) => sessionId !== ''),
     )
     if (requesterIds.size > 0) {
@@ -5796,6 +6034,9 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
     const blockers = []
     for (const entry of list) {
       const sessionId = entry && entry.sessionId != null ? String(entry.sessionId) : ''
+      // ONE DISARM PER CYCLE (t38): the three-second tick must not take the same
+      // goal away twice, rewrite the record twice or notify twice.
+      if (sessionId !== '' && alreadyDisarmedThisCycle(sessionId)) continue
       if (sessionId !== '' && goalTakenBackByUser(sessionId)) {
         takenBack.push(sessionId)
         continue
@@ -5811,7 +6052,20 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
     for (const item of disarms) {
       try {
         const result = disarmGoal(item.sessionId, undefined, { reason: 'restart-blocking' })
-        if (result.disarmed) disarmed.push(result)
+        if (result.disarmed) {
+          disarmed.push(result)
+          noteDisarmedThisCycle(item.sessionId)
+          // THE TICK'S DISARMS ARE TRACKED TOO (2026-12-14, t38 — the other
+          // half of the field report: `session-89e492c7` was disarmed in cycle
+          // 1256, the cycle was superseded by 1257/1258, and the goal was never
+          // given back because this path never wrote the record).
+          queuedGoalDisarms.set(String(item.sessionId), {
+            goalId: result.goalId ?? null,
+            disarmedAt: Date.now(),
+            reason: 'restart-blocking',
+            cycle: cycleGeneration(),
+          })
+        }
         else log.warn(`could not disarm the goal of session ${item.sessionId}: ${result.reason}${result.error ? ` (${result.error})` : ''}`)
       } catch (error) {
         log.warn(`disarming the goal of session ${item.sessionId} failed:`, describeError(error))
@@ -5834,6 +6088,14 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
       log.info(`session ${sessionId} armed its goal again (the user restored it): the goal is not taken away a second time; the restart waits for it`)
     }
     if (takenBack.length > 0) persist()
+    // THE OTHER HALF OF THE LOG (t38): "waiting for the requesters" and "these
+    // are disarmed now" are two different states, and both are said out loud.
+    if (disarmed.length > 0) {
+      log.info('disarmed the goals that block this restart', {
+        disarmed: disarmed.map((item) => String(item.sessionId)),
+        generation: cycleGeneration(),
+      })
+    }
     return { disarmed, reported }
   }
 
@@ -6612,14 +6874,14 @@ const titleOfSummary = (item) => {
         if (typeof sessionId === 'string' && sessionId) ids.add(sessionId)
       }
     } else {
-      const restart = state.restart
-      if (!restart) return
-      if (Array.isArray(restart.requesters)) {
-        for (const requester of restart.requesters) {
-          if (requester && typeof requester.sessionId === 'string' && requester.sessionId) ids.add(requester.sessionId)
-        }
+      // THE PARTICIPANTS OF THE CYCLE (2026-12-13, review F7): ONE reading.
+      // The old code read `restart.requesters` AND added the legacy
+      // `bySessionId` on top - the same second reading that step 2 removed
+      // from `continuum_cancel_restart`. `cycleParticipants` already falls
+      // back to the legacy name when there is no requester list.
+      for (const participant of cycleParticipants(state)) {
+        if (participant && typeof participant.sessionId === 'string' && participant.sessionId) ids.add(participant.sessionId)
       }
-      if (typeof restart.bySessionId === 'string' && restart.bySessionId) ids.add(restart.bySessionId)
     }
     for (const sessionId of ids) {
       const entry = sessionEntry(state, sessionId)
@@ -6637,6 +6899,35 @@ const titleOfSummary = (item) => {
     if (!state.restart) return
     state.restart.failedAttempts = (Number(state.restart.failedAttempts) || 0) + 1
     if (state.restart.failedAttempts >= 2) {
+      // A TIMEOUT IS NOT A PROOF THAT NOTHING WAS SCHEDULED (2026-12-15, t44).
+      //
+      // The real machine: last-restart-request.json said `cancelled` at 08:19:52
+      // ("ETIMEDOUT" twice) and last-restart-verdict.json said `ok` with a new
+      // bootId at 08:21:50 — the command the timeout had written off fired the
+      // restart two minutes later. So the withdrawal WAITS: the request is kept,
+      // nothing is scheduled again, and a boot inside the window records
+      // `succeeded` instead.
+      const nowMs = Date.now()
+      const windowUntil = Number(state.restart.scheduleConfirmUntil)
+      if (!Number.isFinite(windowUntil) || nowMs >= windowUntil) {
+        state.restart.scheduleConfirmUntil = nowMs + RESTART_SCHEDULE_CONFIRM_WINDOW_MS
+        state.restart.scheduleFailureReason = String(reason)
+        state.restart.notBefore = nowMs + RESTART_SCHEDULE_CONFIRM_WINDOW_MS
+        deferRestartStage(String(reason))
+        recordRestartRequestFate(RESTART_REQUEST_STATES.DEFERRED, {
+          reason: 'the scheduling command timed out or failed; waiting for the late restart helper to confirm: ' + String(reason),
+          by: 'rollback',
+          extra: { failedAttempts: state.restart.failedAttempts, confirmUntil: state.restart.scheduleConfirmUntil },
+        })
+        setPhase(state, 'deferred')
+        persist()
+        startPolling()
+        log.warn('the scheduling command failed twice; the request is kept while the late helper is given time to confirm', {
+          confirmWindowMs: RESTART_SCHEDULE_CONFIRM_WINDOW_MS,
+          reason: String(reason),
+        })
+        return
+      }
       log.error('restart could not be scheduled twice; cancelling the pending restart instead of retrying forever:', reason)
       // THE REQUEST IS GONE, SO IT SAYS SO: reason + who + when go into
       // last-restart-request.json (this used to be a log line and nothing else).
@@ -7322,6 +7613,24 @@ const titleOfSummary = (item) => {
     const merged = buildRestartVerdict({ ...(current ?? {}), ...patch })
     const written = writeRestartVerdict(dir, merged)
     if (!written.ok) log.warn('could not write the restart record:', written.error)
+    // THE VERDICT IS FINAL, AND SO IS THE REQUEST (2026-12-15, t44).
+    //
+    // `last-restart-request.json` said `cancelled` while `last-restart-verdict.json`
+    // said `ok` for the same generation — two records of one restart telling
+    // opposite stories. When the verdict is OK the request record is rewritten
+    // as `succeeded`, whatever it said before: the new instance is the proof.
+    if (merged && merged.result === RESTART_RESULTS.OK) {
+      try {
+        const request = state.restart || lastRestartRequest || null
+        recordRestartRequestFate(RESTART_REQUEST_STATES.SUCCEEDED, {
+          reason: 'the new instance came up and verified the restart',
+          by: 'boot-recovery',
+          restart: request,
+        })
+      } catch (error) {
+        log.warn('could not record the restart request as succeeded:', String(error))
+      }
+    }
     return merged
   }
 
@@ -7688,6 +7997,8 @@ const titleOfSummary = (item) => {
       resume: false,
       skipBackup: true,
       now: Date.now(),
+      // THE IDENTITY SEAM (2026-12-13, review F8).
+      resolveSession: sessionIdentityOf,
     })
       markRestartStage('waiting')
       persist()
@@ -7823,28 +8134,22 @@ const titleOfSummary = (item) => {
   /**
    * The environment the supervisor hands to the host it starts.
    *
-   * Only a WHITELIST is inherited (the daemon does that too): the host's own
-   * internal variables must not leak into the next start, or the profile would
-   * drift.
+   * THE RULE LIVES IN `lib/supervisor.js` (`pickSupervisorEnv`) - the
+   * whitelist AND the "an unexpanded value is never handed to a child" rule
+   * are one decision with one implementation.
    *
    * @returns {Record<string, string>}
    */
-  const supervisorEnv = () => {
-    const env = {}
-    const source = process.env || {}
-    for (const key of [
-      'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'SystemRoot',
-      'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA', 'ProgramData',
-      'NUMBER_OF_PROCESSORS', 'WSLENV', 'WSL_DISTRO_NAME', 'WSL_INTEROP',
-    ]) {
-      const value = source[key]
-      if (typeof value === 'string' && value !== '') env[key] = value
-    }
+  const supervisorEnv = () => pickSupervisorEnv(process.env || {}, {
     // The two variables that say WHICH profile this host belongs to.
-    if (typeof source.DSH_HOME === 'string' && source.DSH_HOME !== '') env.DSH_HOME = source.DSH_HOME
-    if (typeof source.DSH_PROFILE === 'string' && source.DSH_PROFILE !== '') env.DSH_PROFILE = source.DSH_PROFILE
-    return env
-  }
+    extra: ['DSH_HOME', 'DSH_PROFILE'],
+    // A value that still carries a `%NAME%` is a TEMPLATE, not a path: a
+    // child that reads it as a path writes into its own working directory.
+    // The drop is reported once per key.
+    onDrop: (key, value) => {
+      log.warn(`the environment variable ${key} was not handed to the supervisor: its value is an unexpanded template`, { value })
+    },
+  })
 
   /**
    * Install the supervisor.
@@ -8418,6 +8723,24 @@ const titleOfSummary = (item) => {
   /** Execute the restart now; the detached helper survives our own death. */
   const executeRestart = async () => {
     stopPolling()
+    // THE PAUSE MUST BE ON DISK BEFORE THE PROCESS GOES (2026-12-14, t41).
+    //
+    // t40 fired the pause and moved on: the record was only in memory and went
+    // out with the next persist, so a restart in that window lost it — and the
+    // team came back "not interrupted", paused for ever. Here the in-flight work
+    // is given three seconds, then the state is written, THEN the restart goes.
+    // A pause that does not answer in time is a note, never a block.
+    const pauseSettled = await waitForPauseWork(pendingPauseWork, { timeoutMs: 3000 })
+    pendingPauseWork = null
+    if (pauseSettled.timedOut) {
+      state.lastPauseTimeout = { at: Date.now(), detail: pauseSettled.detail }
+      log.warn(pauseSettled.detail)
+    }
+    try {
+      persistSafely(runtime)
+    } catch (error) {
+      log.warn('could not persist before the restart:', describeError(error))
+    }
     // THE ONE PLACE THAT TAKES A SNAPSHOT (kept single on purpose — a text guard in
     // the tests asserts it, and two entry points once meant two different copies for
     // one restart). Everything that needs a copy goes through here.
@@ -9389,11 +9712,27 @@ const titleOfSummary = (item) => {
    */
   const adoptQueuedRestart = (info) => {
     const requestedAt = Number.isFinite(info && info.requestedAt) ? info.requestedAt : Date.now()
+    // THE ADOPTED CYCLE MUST NAME SOMEBODY (2026-12-13, t21 - review R3).
+    //
+    // This record used to carry neither requesters nor bySessionId, and the two
+    // sides of the boot disagreed about what that means: the OLD reading treated
+    // "no list" as "a crash" and woke everybody, the NEW one reads it as "a cycle
+    // with an empty list" and wakes NOBODY - so a restart adopted from the
+    // hand-over record could leave every conversation asleep.
+    //
+    // The record that produced the adoption KNOWS who asked: the hand-over is
+    // written by that session. Writing it back as bySessionId is the legal,
+    // long-standing shape of a cycle that names one session, so the boot reads
+    // it exactly like any other single-requester cycle.
+    const adoptedBy = typeof (info && info.sessionId) === 'string' && info.sessionId.trim() !== ''
+      ? info.sessionId.trim()
+      : null
     state.restart = {
       requestedAt,
       attempt: 0,
       notBefore: 0,
       adopted: true,
+      ...(adoptedBy === null ? {} : { bySessionId: adoptedBy }),
     }
     persist()
     log.warn(
@@ -9551,6 +9890,29 @@ const titleOfSummary = (item) => {
   }
 
   /**
+   * THE UID OF THIS INSTANCE (2026-12-13, restart cycle, step 4).
+   *
+   * The host gives every plugin instance a new uid, so the uid says WHICH
+   * INSTANCE is running. It is the second half of the two generations: the
+   * boot id says which process, the uid says which instance of this plugin.
+   *
+   * IT IS THE UID OF THE INSTANCE THAT IS WRITING - the one this instance was
+   * loaded with - and not the one the loader holds right now: a reload that
+   * replaces this very plugin hands the record to an instance that is gone,
+   * and the record has to say so.
+   *
+   * @returns {number|null}
+   */
+  const pluginUid = () => {
+    try {
+      return pluginUidOf(loadSnapshot, SELF_PACKAGE_NAME)
+    } catch (error) {
+      log.warn('could not read the uid of this instance:', String(error))
+      return null
+    }
+  }
+
+  /**
    * WAIT FOR THE HAND-OVER TO BE TAKEN OVER (three seconds at most).
    *
    * @param {number} timeoutMs
@@ -9577,15 +9939,22 @@ const titleOfSummary = (item) => {
    *   `null` when this instance is NOT the one that was replaced - the caller
    *   then does the normal thing.
    */
-  const handOverRestartToLiveInstance = async ({ reason = '', exec = null } = {}) => {
+  const handOverRestartToLiveInstance = async ({ reason = '', exec = null, needsProcess = null } = {}) => {
     if (!selfWasReplaced()) return null
     try {
-      const sessionId = exec && exec.agent && exec.agent.id ? String(exec.agent.id) : ''
+      // THE OWNER OF THE REQUEST IS THE ROOT CONVERSATION (2026-12-13): the
+      // instance that takes the request over registers the root, never a
+      // delegated child (the host would refuse that one for ever).
+      const sessionId = rootSessionIdOf(exec && exec.agent, sessionIdentityOf) || ''
       const record = buildApplyEscalationRecord({
         reason: typeof reason === 'string' ? reason : '',
         sessionId,
         at: Date.now(),
         writer: instanceId,
+        // THE LEDGER GOES WITH THE REQUEST (2026-12-13, restart cycle, step 3):
+        // the instance that takes the request over writes the needs into the
+        // cycle it opens, so the process' debt is not lost on the way.
+        extra: Array.isArray(needsProcess) && needsProcess.length > 0 ? { needsProcess } : {},
       })
       const written = writeApplyEscalationRecord(stateDirOf(), record, escalationIo)
       if (written.ok !== true) {
@@ -9635,9 +10004,13 @@ const titleOfSummary = (item) => {
       for (const blocker of Array.isArray(live) ? live : []) {
         const otherId = blocker && typeof blocker.sessionId === 'string' ? blocker.sessionId : null
         if (otherId === null || otherId === sessionId) continue
-        // A subagent is not a conversation: it has no inbox to continue and
-        // `sessionController.resolveAgent` refuses subagent-owned sessions.
-        if (blocker.kind === 'subagent' || blocker.isSubagent === true) continue
+        // A DELEGATED CHILD IS NOT A CONVERSATION (2026-12-13): it has no inbox
+        // to continue and `sessionController.resolveAgent` refuses
+        // subagent-owned sessions. The kind the blocker carries comes from the
+        // ONE rule (`isRootAgent`, the session header the host writes down), so
+        // a child is skipped here for the same reason it is named a child in
+        // the report.
+        if (blocker.kind !== 'session') continue
         const otherEntry = sessionEntry(state, otherId)
         if (otherEntry && otherEntry.handoff != null) continue
         recordInterruptedByRestart(state, {
@@ -9714,14 +10087,24 @@ const titleOfSummary = (item) => {
     // THE REQUEST IS QUEUED BY THE INSTANCE THAT IS STILL ALIVE - through the
     // same checkpoint the restart path uses, so the request JOINS the cycle
     // that is already pending instead of starting a second one.
+    //
+    // THE JOIN IS TRIED FIRST, AND THE CYCLE IS OPENED ONLY WHEN THERE IS
+    // NOTHING TO JOIN (2026-12-13, restart cycle, step 3): a join does not
+    // move the identity of the cycle it joins - its generation, the moment it
+    // was asked for and its first requester stay where they are.
     const now = Date.now()
-    requestRestart(state, {
+    const needs = Array.isArray(record.needsProcess) ? record.needsProcess : null
+    const request = {
       reason,
       bySessionId: sessionId === '' ? null : sessionId,
       resume: true,
       parkGoals: true,
       now,
-    })
+      needsProcess: needs,
+      reportedBy: sessionId === '' ? null : sessionId,
+    }
+    const joined = requestRestart(state, { ...request, mode: 'join', resolveSession: sessionIdentityOf })
+    if (joined === null) requestRestart(state, { ...request, mode: 'start', resolveSession: sessionIdentityOf })
     // A GOAL-DRIVEN SESSION WOULD KEEP THE RESTART WAITING FOR EVER (bug,
     // 2026-11-13): the requester is disarmed exactly the way the tool does
     // it, so the queue can move on.
@@ -9976,7 +10359,41 @@ const titleOfSummary = (item) => {
       }
       adoptQueuedRestart(queued)
     }
+    // A DISARM OF A CYCLE THAT IS GONE COMES BACK (2026-12-14, t38).
+    //
+    // A queued request can be superseded (a later request opens a new cycle) or
+    // withdrawn; either way the goals the OLD cycle took away must be given back,
+    // or the conversation stands still for ever. This asks once per tick and is
+    // keyed by the record's own cycle, so it covers withdraw, supersede and a
+    // join that merged into a new generation — one road, not three.
+    const currentGeneration = Number.isFinite(state.restart?.generation) ? state.restart.generation : null
+    const staleDisarms = [...queuedGoalDisarms.entries()].filter(([, entry]) => (
+      entry && entry.cycle != null && currentGeneration !== null && entry.cycle !== currentGeneration
+    ))
+    if (staleDisarms.length > 0) {
+      const rearmed = rearmQueuedRestartGoals({ reason: 'the restart cycle that took the goal is gone' })
+      if (rearmed.resumed.length > 0) log.info('gave back the goals of an earlier restart cycle', { resumed: rearmed.resumed.map((item) => String(item.sessionId)) })
+    }
     const now = Date.now()
+    // THE CONFIRMATION WINDOW (2026-12-15, t44): between the second failed
+    // scheduling attempt and the withdrawal, the request is kept and NOTHING is
+    // scheduled again — a late helper may already be on its way, and a second
+    // dispatch would restart the host twice.
+    {
+      const confirmUntil = Number(state.restart && state.restart.scheduleConfirmUntil)
+      if (Number.isFinite(confirmUntil) && confirmUntil > 0) {
+        if (now < confirmUntil) {
+          return { disarmed: [], reported: [], skipped: 'schedule-confirm-window' }
+        }
+        state.restart.scheduleConfirmUntil = 0
+        dropRestartRequest({
+          reason: 'the restart could not be scheduled twice: ' + String(state.restart.scheduleFailureReason || 'the scheduling command timed out'),
+          by: 'rollback',
+          extra: { failedAttempts: state.restart.failedAttempts, confirmWindowPassed: true },
+        })
+        return { disarmed: [], reported: [], skipped: 'schedule-confirm-window-expired' }
+      }
+    }
     const busy = busyAgents()
     // A goal-driven session blocks the restart forever: park its goal BEFORE the
     // gate decides that it is blocked, so the next poll sees an idle session.
@@ -9988,11 +10405,19 @@ const titleOfSummary = (item) => {
     // 2026-12-03）。提前缴械会让这些会话在重启还没开始时就被停掉，看起来
     // 像「被搞坏了」；等无目标会话都停了再缴械，只拿走续跑权限，不打断
     // 正在跑的那一轮。
-    const runningWithoutGoal = busy.filter((entry) => {
-      const sessionId = entry && entry.sessionId != null ? String(entry.sessionId) : ''
-      return sessionId !== '' && !goalFor(sessionId)
-    })
-    const disarmList = runningWithoutGoal.length > 0 ? runningWithoutGoal : mergeDisarmList(busy)
+    // THE DEADLOCK THIS REMOVED (2026-12-14, t38 — the real machine, one hour
+    // of a queued restart that never moved).
+    //
+    // The list used to be "the running sessions WITHOUT a goal" **whenever there
+    // were any** — and there always are some (a subagent, an ordinary turn). So
+    // the sessions that actually BLOCKED the restart (running, with an armed
+    // goal) were never disarmed, they kept running, and the restart waited for a
+    // quiet that could never come. The field screenshot: the requester idle, one
+    // other conversation running with a goal, the request one hour old.
+    //
+    // THE LIST IS NOW THE BLOCKERS, full stop. "A session without a goal is
+    // running" is not a reason to spare the ones that have one — it never was.
+    const disarmList = mergeDisarmList(busy)
     let disarmOutcome = { disarmed: [], reported: [] }
     if (disarmList.length > 0) {
       try {
@@ -10001,6 +10426,43 @@ const titleOfSummary = (item) => {
         log.warn('could not disarm the goals of the blocking sessions:', String(error))
       }
       warnAboutUndisarmedGoals(disarmOutcome, now)
+    }
+    // THE TEAMS THAT HOLD THE RESTART UP (2026-12-14, t40): the same chain, the
+    // same gate. Nothing is paused while a requester is still running - that is
+    // the state `disarmBlockingGoals` just reported.
+    if (disarmOutcome && disarmOutcome.skipped !== 'requesters-still-running' && disarmList.length > 0) {
+      const blockingIds = disarmList.map((entry) => String(entry && entry.sessionId != null ? entry.sessionId : '')).filter(Boolean)
+      // WRITTEN BEFORE IT IS ATTEMPTED (t41, answer B): if the process dies in the
+      // same instant, the disk already says which teams this cycle went after.
+      for (const team of readTeamsUnderAny(blockingIds)) {
+        stampPausedTeam(stateFile, team, { generation: Number.isFinite(state.restart?.generation) ? state.restart.generation : null, status: PAUSE_STATES.PAUSING })
+      }
+      pendingPauseWork = pauseBlockingTeams({
+        dirs: resolveWorkspaceDirs(ctx),
+        blockingSessionIds: blockingIds,
+        generation: Number.isFinite(state.restart?.generation) ? state.restart.generation : null,
+        pausedForCycle: pausedTeamsForCycle,
+        request: hostPost,
+        fetchImpl: typeof fetch === 'function' ? fetch : null,
+      }).then(({ paused, failed }) => {
+        pendingPauseWork = null
+        // THE RECORD IS WHAT MAKES THE RECOVERY WORK (t40): pausing refreshes the
+        // team record, so the time rule alone would say "not interrupted".
+        for (const item of paused) {
+          stampPausedTeam(stateFile, item.teamId, { generation: item.generation, at: item.pausedAt, status: PAUSE_STATES.PAUSED })
+          log.info('paused the team that was holding the restart up', { teamId: item.teamId })
+        }
+        for (const item of failed) {
+          // A FAILED PAUSE IS NOT AN INTERRUPTION (t41): the team was never
+          // stopped, so the boot must not resume it as if it had been.
+          stampPausedTeam(stateFile, item.teamId, { generation: item.generation, at: item.failedAt, status: PAUSE_STATES.FAILED, reason: item.reason, detail: item.detail })
+          log.warn(`could not pause team ${item.teamId}: ${item.reason} (${item.detail})`)
+        }
+        if (paused.length > 0 || failed.length > 0) persistSafely(runtime)
+      }).catch((error) => {
+        // A PAUSE NEVER HOLDS THE RESTART UP (t40).
+        log.warn('pausing the blocking teams failed:', describeError(error))
+      })
     }
     const decision = restartDecision(state, {
       anyAgentRunning: busy.length > 0,
@@ -10371,6 +10833,16 @@ const titleOfSummary = (item) => {
   // sessions, this map holds the fresh ones of everybody.
   const lastWorkAtBySession = new Map()
 
+  // A LEDGER THAT SAYS 'pausing' FOR EVER IS A LEDGER THAT LIES (2026-12-14, t42):
+  // converge it at boot, before anything reads it.
+  try {
+    const converged = convergePauseLedger(stateFile)
+    if (converged.converged.length > 0) {
+      log.warn('pause records that were never confirmed are now marked failed', {
+        teams: converged.converged.map((entry) => entry.teamId),
+      })
+    }
+  } catch {}
   const runtime = {
     get state() {
       return state
@@ -10979,6 +11451,8 @@ const titleOfSummary = (item) => {
       return { applied: result.applied, showSleepButton: showSleepButton === true }
     },
     toolErrors,
+    /** The authenticated poster to AgentTeams' own routes (boot recovery + pause). */
+    hostPost,
     /**
      * The routes of this plugin that the web server accepted, and the ones it
      * refused. The boot check reports them: a host that came up without its
@@ -11085,6 +11559,18 @@ const titleOfSummary = (item) => {
      */
     markBystanderConversations,
     /**
+     * WHAT THE HOST KNOWS ABOUT A SESSION (2026-12-13, restart cycle, step 1).
+     *
+     * The resolver `rootSessionIdOf` walks the parent chain with: it answers
+     * "is this session a delegated child, and which session created it". The
+     * tools ask the runtime for it, so every place that records a requester
+     * walks the same chain.
+     *
+     * @param {string} sessionId
+     * @returns {{ origin: string|null, parentSession: string|null }|null}
+     */
+    sessionIdentityOf,
+    /**
      * THE LEFTOVER OF AN EARLIER BOOT (2026-12-08, review F2a): a hand-over
      * record that is too old - or that belongs to a host that has restarted
      * since - is dropped instead of being carried out.
@@ -11101,6 +11587,13 @@ const titleOfSummary = (item) => {
      * @returns {boolean}
      */
     selfWasReplaced,
+    /**
+     * THE UID OF THIS INSTANCE (2026-12-13, restart cycle, step 4): the second
+     * generation of the instance record and of the apply ledger.
+     *
+     * @returns {number|null}
+     */
+    pluginUid,
     flushSessions,
     releaseRequesters,
     markDisposed: () => {
@@ -11546,6 +12039,8 @@ async function recoverSession(ctx, runtime, entry, config) {
         const text = continuationPrompt(entry, {
           reason: (Array.isArray(entry.reasons) && entry.reasons[entry.reasons.length - 1]) || 'host restart',
           override: config.continuationText,
+          // THE SECOND VERSION ONLY WHEN AGENTTEAMS IS REALLY HERE (t25).
+          agentTeams: continuationVariant(runtime),
         })
         try {
           await controller.prompt({
@@ -11607,6 +12102,35 @@ async function recoverSession(ctx, runtime, entry, config) {
       }
     }
     if (lastError) {
+      // T11-F2 (t20): "THE HOST DOES NOT HAVE THIS SESSION" IS A TERMINAL ANSWER.
+      //
+      // Keeping `pendingResume` for ever is right for a RETRYABLE failure (the
+      // agent is not up yet, the controller is busy): a later boot may well
+      // succeed. It is WRONG for a session the host says does not exist - that
+      // mark can never be honoured, and it kept `mnemon-run-v1-…` waking the
+      // recovery for weeks. The refusals are counted, and after
+      // {@link ZOMBIE_PENDING_ATTEMPTS} the mark is DROPPED with a reason, so
+      // the queue shrinks on its own and the reader is told why.
+      if (looksLikeSessionGone(lastError)) {
+        const refusals = (Number.isFinite(entry.resumeGoneAttempts) ? entry.resumeGoneAttempts : 0) + 1
+        entry.resumeGoneAttempts = refusals
+        if (refusals >= ZOMBIE_PENDING_ATTEMPTS) {
+          entry.pendingResume = false
+          entry.pendingSince = null
+          entry.resumeGoneAttempts = null
+          entry.lastResumeError = lastError
+          pushReason(entry, SESSION_GONE_REASON)
+          noteRecovery(state, sessionId, 'gone', `the host no longer has this session after ${refusals} refusals: dropped from the queue`)
+          runtime.persist()
+          log.warn(`dropped ${sessionId} from the recovery queue: the host no longer has it (${refusals} refusals)`)
+          return { sessionId, action: 'gone', detail: SESSION_GONE_REASON, error: lastError }
+        }
+        entry.lastResumeError = lastError
+        noteRecovery(state, sessionId, 'gone-pending', `${refusals}/${ZOMBIE_PENDING_ATTEMPTS}: the host does not have this session`)
+        runtime.persist()
+        log.warn(`could not resume ${sessionId} (${refusals}/${ZOMBIE_PENDING_ATTEMPTS}):`, lastError)
+        return { sessionId, action: 'gone-pending', detail: lastError, error: lastError }
+      }
       // Keep pendingResume: the session stays recoverable on a later boot (or a
       // later continuum_recover_now retry), but the failure is visible instead of
       // vanishing.
@@ -11618,7 +12142,20 @@ async function recoverSession(ctx, runtime, entry, config) {
     }
     agent = result && result.agent
     if (agent) {
+      // THE HOST HAD ALREADY WOKEN IT (2026-12-13, t26 — review F3).
+      //
+      // A live agent means the session is UP: the restart did what it promised,
+      // even if somebody else did it first. Leaving no record here is how a boot
+      // that really woke a conversation reported `recoveredSessions: []` — the
+      // user held the continuation message while the file said nothing happened.
+      const liveStatus = typeof agent.status === 'string' ? agent.status : ''
+      const alreadyRunning = liveStatus === 'running' || agent.idle === false
       noteRecovery(state, sessionId, 'resume-via-resolve-agent', `sessionController.resolveAgent (${controllerPath})`)
+      if (alreadyRunning) {
+        noteRecovery(state, sessionId, 'already-live', 'the host had already revived this session when the recovery looked')
+        runtime.persist()
+        return { sessionId, action: 'already-live', detail: 'the session was already live', controllerPath }
+      }
       runtime.persist()
     }
   }
@@ -11843,6 +12380,31 @@ async function recoverSession(ctx, runtime, entry, config) {
   }
 
   if (!entry.pendingResume && !entry.interrupted) {
+    // A REQUESTER ALWAYS GETS AN ANSWER (2026-12-14, t32).
+    //
+    // "It is not pending" is NOT "it has nothing to do with this restart". When
+    // the session was part of this boot's request, the pass must say what
+    // happened to it: `already-live` if the host had already revived it (a real
+    // wake, counted), or a readable failure if it is nowhere to be found. Only a
+    // session that was never involved may fall through to `nothing`.
+    if (wasInThisRestart(runtime, sessionId)) {
+      let live = null
+      try {
+        live = ctx && ctx.agents && typeof ctx.agents.get === 'function' ? ctx.agents.get(sessionId) : null
+      } catch {
+        live = null
+      }
+      if (live) {
+        noteRecovery(state, sessionId, 'already-live', 'the host had already revived this session before the recovery pass looked')
+        runtime.persist()
+        return { sessionId, action: 'already-live', detail: 'the session was already live' }
+      }
+      const why = resumeError || 'the session was part of this restart but is neither pending nor live any more'
+      entry.lastResumeError = why
+      noteRecovery(state, sessionId, 'gone-after-restart', why)
+      runtime.persist()
+      return { sessionId, action: 'gone-after-restart', detail: why, error: why }
+    }
     if (resumeError) {
       entry.lastResumeError = resumeError
       noteRecovery(state, sessionId, resumeAction || 'nothing', `resume failed: ${resumeError}`)
@@ -11881,6 +12443,8 @@ async function recoverSession(ctx, runtime, entry, config) {
   const text = continuationPrompt(entry, {
     reason: (Array.isArray(entry.reasons) && entry.reasons[entry.reasons.length - 1]) || 'host restart',
     override: config.continuationText,
+    // THE SECOND VERSION ONLY WHEN AGENTTEAMS IS REALLY HERE (t25).
+    agentTeams: continuationVariant(runtime),
   })
   try {
     agent.followup(createContinuationMessage(text))
@@ -11968,6 +12532,55 @@ function recordRestartRequestFateSafe(runtime, result, options = {}) {
 }
 
 /**
+ * WAS THIS SESSION PART OF THE RESTART THIS BOOT IS RECOVERING?
+ * (2026-12-14, t32 — the hosted/desktop split.)
+ *
+ * The same event was written two ways on the two machines: the desktop recorded
+ * "recovered", the hosted recorded `nothing / session-not-pending` — because the
+ * host had revived that conversation BEFORE the recovery pass looked, so it was
+ * no longer pending, and the "nothing to do" branch caught it.
+ *
+ * `nothing` MEANS "THIS SESSION HAS NOTHING TO DO WITH THIS BOOT". It must never
+ * mean "the restart did bring it back, but somebody else was quicker". The set of
+ * sessions this boot is about is built once, in `recoverAfterRestart`, and put
+ * here: the requester list of the cycle plus every candidate the plan named.
+ *
+ * @param {object} runtime
+ * @param {string} sessionId
+ * @returns {boolean}
+ */
+function wasInThisRestart(runtime, sessionId) {
+  try {
+    const involved = runtime && runtime.bootInvolved instanceof Set ? runtime.bootInvolved : null
+    return involved !== null && involved.has(String(sessionId))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * WHICH CONTINUATION MESSAGE THIS SESSION GETS (2026-12-13, t25).
+ *
+ * The detector lives on the runtime because `recoverSession` is a module-level
+ * function: it cannot see the closure of `apply()`, and a call to a name that is
+ * not in scope there is a ReferenceError inside the recovery — the one place
+ * that must never blow up. A runtime without the probe (a test double) answers
+ * "plain", which is the old message.
+ *
+ * @param {object} runtime
+ * @returns {boolean}
+ */
+function continuationVariant(runtime) {
+  try {
+    const probe = runtime && typeof runtime.agentTeamsPresence === 'function' ? runtime.agentTeamsPresence : null
+    if (probe === null) return false
+    return probe().present === true
+  } catch {
+    return false
+  }
+}
+
+/**
  * `dropRestartRequest` on the runtime, tolerating a runtime that lacks it.
  *
  * @param {object} runtime
@@ -12030,11 +12643,38 @@ async function recoverAfterRestart(ctx, runtime, config) {
   // before the adoption could ever run. So the adoption happens first, inside
   // `bootRecoveryPlan`, and a session whose only pending work was a disarmed
   // goal is recovered by the boot itself — no `recover_now` needed.
+  // THE THIRD SOURCE OF CANDIDATES (2026-12-13, t20 — review T11-F1): the
+  // request record on disk. The cycle inside the checkpoint and this record are
+  // written at different moments, and after the field report neither could be
+  // trusted alone: the two conversations that were waiting for THIS restart had
+  // no session entry left at all, and the boot reported "nothing to recover".
+  // The union is built in ONE place (withRequesterCandidates); this only reads
+  // the record.
+  const requestersOnDisk = () => {
+    try {
+      const record = runtime.restartRequestOutcome()
+      if (!record || typeof record !== 'object') return []
+      const raw = Array.isArray(record.requesters) ? record.requesters : []
+      const ids = []
+      for (const item of raw) {
+        const id = typeof item === 'string' ? item : (item && typeof item.sessionId === 'string' ? item.sessionId : '')
+        if (id !== '') ids.push(id)
+      }
+      return ids
+    } catch {
+      return []
+    }
+  }
+  // THE HANDOVER IS TAKEN BEFORE ANYTHING CAN SETTLE (t26 / F2): the settle later
+  // in this function is allowed to clear the live record — it must not be able to
+  // disarm the guard that protects the entries of the sessions it woke.
+  snapshotBootHandover(state, Date.now())
   const plan = bootRecoveryPlan(state, {
     resumeOnBoot: config.resumeOnBoot,
     limit: config.maxSessions,
     now: Date.now(),
     getGoal,
+    extraSessionIds: requestersOnDisk(),
   })
   if (!plan.recover) {
     setPhase(state, 'idle')
@@ -12043,8 +12683,35 @@ async function recoverAfterRestart(ctx, runtime, config) {
     settlePendingRestartOnBoot(runtime)
     persistSafely(runtime)
     log.info('no interrupted work to recover')
-    return { recovered: [], phase: 'idle' }
+    // THE RECOVERY PHASE IS OVER - with nothing to recover. The lists are
+    // empty, and the announcement still happens (2026-12-13, step 5).
+    return {
+      recovered: [],
+      phase: 'idle',
+      interruptedSessions: [],
+      recoveredSessions: [],
+    }
   }
+  // R3 (t20): THE WAKE RULE IS WRITTEN DOWN, not left in a return value.
+  // "Why did nobody come back?" was answerable only by reading the code; the
+  // rule that decided it now lives in the checkpoint and travels with the
+  // announcement into `last-recovery.json`.
+  setBootWake(state, {
+    rule: plan.bootWakeRule ?? 'unknown',
+    requestersAdded: plan.requestersAdded ?? [],
+    candidates: plan.sessions.map((entry) => String(entry.sessionId)),
+    now: Date.now(),
+  })
+  // WHO THIS BOOT IS ABOUT (2026-12-14, t32): the cycle's requesters plus every
+  // candidate the plan named. The recovery answers for each of them; `nothing` is
+  // reserved for sessions that are not in here.
+  runtime.bootInvolved = new Set(
+    [
+      ...plan.sessions.map((entry) => String(entry.sessionId)),
+      ...(Array.isArray(state?.restartHandover?.requesters) ? state.restartHandover.requesters.map(String) : []),
+      ...(Array.isArray(state?.bootHandover?.requesters) ? state.bootHandover.requesters.map(String) : []),
+    ].filter(Boolean),
+  )
   setPhase(state, 'recovering')
   persistSafely(runtime)
   log.info('recovering after restart:', {
@@ -12062,7 +12729,15 @@ async function recoverAfterRestart(ctx, runtime, config) {
   const batchDelayMs = Number.isFinite(config.recoveryBatchDelayMs) ? config.recoveryBatchDelayMs : 1200
   const attempted = new Set()
   for (let batch = 0; batch < maxBatches; batch += 1) {
-    const pending = recoverableSessions(state, { getGoal })
+    // THE SAME UNION AS THE PLAN (2026-12-13, t20). Reading the entries alone
+    // here would undo the plan one line later: the requester the plan added has
+    // an entry that is neither `running` nor `pendingResume` (it was CREATED
+    // for the attempt), so `recoverableSessions` would drop it again and the
+    // session would never be tried.
+    const pending = withRequesterCandidates(state, {
+      recover: true,
+      sessions: recoverableSessions(state, { getGoal }),
+    }, plan.requestersAdded ?? []).sessions
       .filter((entry) => !attempted.has(entry.sessionId))
       .slice(0, batchSize)
     if (pending.length === 0) break
@@ -12084,11 +12759,52 @@ async function recoverAfterRestart(ctx, runtime, config) {
     }
   }
 
+  // EVERY CANDIDATE MUST LEAVE A TRACE (2026-12-13, t24 — the field report).
+  //
+  // After the real restart the requester `session-89e492c7…` was woken (its
+  // continuation message carried this plugin's wording) but `recoveredSessions`
+  // did not name it and its entry had no `lastRecoveryAction` at all: it went
+  // through NONE of the branches, because the loop above selects at most
+  // `maxSessions` per batch for at most `maxBatches` waves, and a candidate that
+  // never made it into a wave simply vanished. A session that is woken by
+  // somebody else is fine; a session nobody can account for is not.
+  //
+  // This is the safety net, not a second recovery: it only writes the fact down.
+  const handled = new Set(results.map((result) => result && result.sessionId).filter(Boolean))
+  for (const entry of plan.sessions) {
+    const sessionId = String(entry.sessionId)
+    if (handled.has(sessionId)) continue
+    // ALREADY LIVE IS A WAKE, NOT A MISS (2026-12-14, t30 — the hosted reading).
+    //
+    // On the hosted machine the requester was in `interruptedSessions` but not in
+    // `recoveredSessions`: the host had revived it before this pass looked, so the
+    // session was not queued any more and the loop above never produced a result
+    // for it. The desktop run reported it because the timing differed there. Two
+    // ends, two answers, one fact — so the fact is asked here, once: if the
+    // conversation is UP, that is what happened to it.
+    let live = null
+    try {
+      live = ctx && ctx.agents && typeof ctx.agents.get === 'function' ? ctx.agents.get(sessionId) : null
+    } catch {
+      live = null
+    }
+    if (live) {
+      noteRecovery(state, sessionId, 'already-live', 'the host had already revived this session when the recovery looked')
+      results.push({ sessionId, action: 'already-live', detail: 'the session was already live' })
+      continue
+    }
+    noteRecovery(state, sessionId, 'not-attempted', 'the recovery pass did not reach this session (its batch budget was used up)')
+    results.push({ sessionId, action: 'not-attempted', detail: 'the recovery pass did not reach this session' })
+  }
+  persistSafely(runtime)
+
   // The recovery of the sessions is over; the restart request of the earlier
   // instance gets the SAME treatment as in the "nothing to recover" branch: it is
   // kept when it was never executed and is still fresh, and dropped WITH a
   // record otherwise. It used to be cancelled here unconditionally and silently.
   settlePendingRestartOnBoot(runtime)
+  // The pass is over: the set is a fact about THIS recovery only.
+  runtime.bootInvolved = null
   setPhase(state, 'running')
   // Never cap away recoverable work: keep every pending entry, only expire
   // finished ones by age so an unfinished backlog still recovers next boot.
@@ -12107,7 +12823,15 @@ async function recoverAfterRestart(ctx, runtime, config) {
   }
   persistSafely(runtime)
   log.info('recovery finished:', results)
-  return { recovered: results, phase: 'running' }
+  // THE TWO LISTS OF THE ANNOUNCEMENT (2026-12-13, step 5): the sessions the
+  // recovery was ABOUT, and the ones it really brought back. The rule that
+  // decides which is which lives in `recoveredSessionIdsOf` - one place.
+  return {
+    recovered: results,
+    phase: 'running',
+    interruptedSessions: plan.sessions.map((entry) => entry.sessionId),
+    recoveredSessions: recoveredSessionIdsOf(results),
+  }
 }
 
 /**
@@ -12891,6 +13615,37 @@ export function buildLifecycleTools(runtime, config) {
   /** The goals this plugin parked, with the outcome of the resume. */
   const parkedGoalDetails = () => parkedGoalList(runtime)
 
+  /**
+   * THE LAST CONCLUSION OF THE APPLY TOOL, WITH THE DIAGNOSIS (2026-12-13,
+   * restart cycle, step 4).
+   *
+   * The record on the disk says what the last `continuum_apply` did. The
+   * diagnosis says whether that record is still about the RUNNING instance: a
+   * record whose plugin uid is not the running one was written by an instance
+   * that is gone, and reading it as "what just happened" would be reading
+   * somebody else's conclusion.
+   *
+   * @returns {object|null}
+   */
+  const lastApplyReport = () => {
+    try {
+      const stateDir = path.dirname(runtime.stateFile)
+      const read = readLastApply(stateDir)
+      // NOTHING TO REPORT IS AN EMPTY OBJECT, NOT NULL: the schema of this
+      // tool is strict, and `null` is not an object. An empty object says
+      // "there is no conclusion yet" just as well.
+      if (!read.ok || read.record === null) return {}
+      const stale = staleSnapshotOf(read.record, {
+        pluginUid: runtime.pluginUid(),
+        bootId: runtime.bootId,
+      })
+      return { ...read.record, stale: stale.stale, staleReason: stale.reason }
+    } catch (error) {
+      log.warn('the last apply conclusion could not be read:', String(error))
+      return {}
+    }
+  }
+
   // THE RESTART HANDLER IS NOT A TOOL ANY MORE (2026-12-06): the model asks
   // for a restart through `continuum_apply` (mode=restart, or the automatic
   // routing), so a separate `continuum_restart` tool would be a second door
@@ -12936,6 +13691,11 @@ export function buildLifecycleTools(runtime, config) {
         resume: { type: 'boolean', description: 'Resume this session after the restart (default true).' },
         defer_seconds: { type: 'number', description: 'Optional extra seconds to wait before the first idle check.' },
         parkGoals: { type: 'boolean', description: 'Disarm the goal of a goal-driven session before the restart (default true). Disarming keeps the durable goal active and lets the current round finish; after the restart the goal is re-armed and continues. With false no goal is disarmed, so a goal-driven session may keep the restart waiting.' },
+        // THE LEDGER OF THE CYCLE (2026-12-13, restart cycle, step 3): what the
+        // process still owes, in the ledger's shape. It is written into the
+        // cycle, so `continuum_status` can report it - and so the next call
+        // can tell this process' debt from the debt of another session.
+        needsProcess: { type: 'array', items: { type: 'object' }, description: 'What this process still owes (the ledger entries of the restart cycle).' },
       },
     },
     output: textOutput(
@@ -12979,7 +13739,15 @@ export function buildLifecycleTools(runtime, config) {
       const state = runtime.state
       const now = Date.now()
       const agent = exec && exec.agent
-      const sessionId = agent && agent.id ? String(agent.id) : undefined
+      // THE REQUESTER IS THE ROOT CONVERSATION (2026-12-13, restart cycle).
+      //
+      // A delegated child has no inbox of its own: the host refuses it with
+      // `session/agent-busy: ... is owned by subagent routing`, so a child id
+      // in the resume list is a session that can never be woken. The root
+      // conversation the child belongs to is the requester instead -- and when
+      // the root cannot be told, NOBODY is registered (the answer below says
+      // so: `willResume` is false).
+      const sessionId = rootSessionIdOf(agent, runtime.sessionIdentityOf)
       const resume = args.resume !== false
       const parkGoals = args.parkGoals !== false
       requestRestart(state, {
@@ -12988,6 +13756,13 @@ export function buildLifecycleTools(runtime, config) {
         resume,
         parkGoals,
         now,
+        // THE IDENTITY SEAM (2026-12-13, review F8): the checkpoint asks it
+        // whether a session is a delegated child.
+        resolveSession: runtime.sessionIdentityOf,
+        // THE LEDGER OF THE CYCLE (2026-12-13, restart cycle, step 3): what
+        // the process still owes, written into the cycle that is opened here.
+        needsProcess: Array.isArray(args.needsProcess) ? args.needsProcess : null,
+        reportedBy: sessionId,
       })
       // THE REQUESTER'S GOAL GOES NOW, not when the gate opens (2026-11-02).
       //
@@ -12999,21 +13774,46 @@ export function buildLifecycleTools(runtime, config) {
       //
       // Nothing happens for a session without a goal (the helper answers
       // `no-goal`), and `parkGoals: false` still means "do not touch goals".
+      // THE CYCLE IS ON THE RECORD NOW. EVERYTHING BELOW IS DECORATION
+      // (2026-12-13, t15 — review t14 F-B).
+      //
+      // Up to here the restart is TAKEN: `requestRestart` has written the cycle
+      // and moved the generation, so the restart WILL happen. Everything below
+      // that point is bookkeeping around it - a goal to disarm, a session to
+      // mark, a stage to draw, a record to write - and EVERY one of those used
+      // to be able to throw out of this body. A throw there did not undo the
+      // restart (it was already queued); it answered "the restart did not get
+      // queued", left the caller to retry, and the hosted instance showed the
+      // result: four failed answers, four generations, no explanation.
+      //
+      // So each step is fenced on its own: a failing step is logged and the
+      // next one still runs, and the answer below is ALWAYS `accepted: true`
+      // because the restart really was accepted.
+      const step = (what, run) => {
+        try {
+          return run()
+        } catch (error) {
+          log.warn(`the restart is queued, but "${what}" failed:`, String(error))
+          return undefined
+        }
+      }
       const queuedDisarm = parkGoals === true && sessionId
-        ? runtime.disarmQueuedRestartGoals([sessionId], { reason: 'restart-queued' })
+        ? (step('disarm the goal of the requester', () => runtime.disarmQueuedRestartGoals([sessionId], { reason: 'restart-queued' })) ?? { disarmed: [], reported: [] })
         : { disarmed: [], reported: [] }
-      if (queuedDisarm.disarmed.length > 0) {
+      if (Array.isArray(queuedDisarm.disarmed) && queuedDisarm.disarmed.length > 0) {
         for (const item of queuedDisarm.disarmed) {
           log.info(`goal ${item.goalId} of session ${item.sessionId} is disarmed while the restart waits: no new round starts, the running one still finishes`)
         }
       }
       if (sessionId && resume) {
-        const entry = sessionEntry(state, sessionId)
-        markPendingResume(state, {
-          sessionId,
-          reason: 'agent-requested restart',
-          goalId: entry && entry.goal ? entry.goal.goalId : undefined,
-          now,
+        step('mark the requester as pending resume', () => {
+          const entry = sessionEntry(state, sessionId)
+          markPendingResume(state, {
+            sessionId,
+            reason: 'agent-requested restart',
+            goalId: entry && entry.goal ? entry.goal.goalId : undefined,
+            now,
+          })
         })
       }
       // EVERY OTHER CONVERSATION RUNNING RIGHT NOW MUST BE MARKED TOO (incident
@@ -13045,29 +13845,39 @@ export function buildLifecycleTools(runtime, config) {
       // THE HAND-OVER PATH USES THE VERY SAME FUNCTION (2026-12-08, review
       // F4): it queues the same restart, so it has to record the same
       // bystanders - one implementation, so the two cannot drift apart.
-      runtime.markBystanderConversations(sessionId, now)
+      step('record the other running conversations', () => runtime.markBystanderConversations(sessionId, now))
       if (typeof args.defer_seconds === 'number' && Number.isFinite(args.defer_seconds) && args.defer_seconds > 0) {
-        state.restart.requestedAt = now + Math.min(args.defer_seconds, 3600) * 1000
+        step('apply the deferral', () => {
+          state.restart.requestedAt = now + Math.min(args.defer_seconds, 3600) * 1000
+        })
       }
       // THE FIRST STAGE, RIGHT NOW — not when the backup starts. The interface
       // polls this out of the state route, so the click produces a visible
       // answer in well under a second.
-      runtime.markRestartStage('waiting', { blocked: countBlockerTasks(runtime.gate().blockedBy) })
-      runtime.persist()
+      step('draw the first stage of the restart', () => {
+        runtime.markRestartStage('waiting', { blocked: countBlockerTasks(runtime.gate().blockedBy) })
+      })
+      step('write the checkpoint', () => runtime.persist())
       // The accepted request lands in the record at once (queued + the deadlines
       // of the gate), so the tool's answer and the file say the same thing.
-      runtime.recordRestartRequestFate(RESTART_REQUEST_STATES.QUEUED, {
+      step('record the fate of the request', () => runtime.recordRestartRequestFate(RESTART_REQUEST_STATES.QUEUED, {
         reason: typeof args.reason === 'string' && args.reason.trim() !== '' ? args.reason.trim() : 'agent requested restart',
         by: 'tool:restart',
         extra: { sessionId: sessionId || null },
-      })
-      runtime.startPolling()
+      }))
+      step('start polling for the idle gate', () => runtime.startPolling())
       log.info('restart requested', { generation: state.generation, sessionId, resume, parkGoals })
       return {
         accepted: true,
         generation: state.generation,
         phase: state.phase,
-        willResume: resume && Boolean(sessionId),
+        // WILL THIS SESSION COME BACK? (2026-12-13, restart cycle, step 2)
+        //
+        // THE ONE FUNCTION ANSWERS IT (`willBeResumed`): the requester list is
+        // the registry, and a session that is in it is a session the boot will
+        // wake. So this field and `continuum_status`'s `youWillBeResumed` are
+        // the same fact, read the same way - they cannot disagree.
+        willResume: willBeResumed(state, sessionId),
         // WHAT HAPPENS NEXT, in the words the record uses: a request is not a
         // restart yet — it is queued until the idle gate allows it.
         restartRequest: runtime.restartRequestInfo(),
@@ -13093,6 +13903,32 @@ export function buildLifecycleTools(runtime, config) {
   // plugin already calls.
   runtime.internalRestartTool = restartTool
 
+  /**
+   * THE TWO FACTS ABOUT A SESSION AND THE PENDING RESTART (2026-12-13, step 2).
+   *
+   * `youWillBeResumed` is the answer of the ONE function that knows
+   * (`willBeResumed`): this session is registered for the pending restart, so
+   * the boot recovery will wake it. `resumeHint` says what to do when the
+   * answer is no.
+   *
+   * THE SAME FUNCTION ANSWERS BOTH (the pill's waiters, the boot recovery and
+   * this report), so the report cannot contradict the boot.
+   *
+   * @param {object} state
+   * @param {object} entry the session entry
+   * @returns {{ youWillBeResumed: boolean, resumeHint: string }}
+   */
+  const resumeFacts = (state, entry) => {
+    const sessionId = entry && typeof entry.sessionId === 'string' ? entry.sessionId : ''
+    const youWillBeResumed = willBeResumed(state, sessionId)
+    return {
+      youWillBeResumed,
+      resumeHint: youWillBeResumed
+        ? '重启之后这个会话会自动继续。'
+        : '这次重启不会自动继续这个会话：重启之后要接着说，请重新发一条消息。',
+    }
+  }
+
   tool({
     name: 'continuum_status',
     description:
@@ -13105,7 +13941,14 @@ export function buildLifecycleTools(runtime, config) {
       + 'whether a session was handed off to a fresh session (target session id and time) or is over '
       + 'the model context window (such a session is never auto-resumed), whether the pre-restart '
       + 'backup also snapshots the installed plugins (backupIncludePlugins), the '
-      + 'resolved state-file path, and the detected restart environment. Read-only.',
+      + 'resolved state-file path, and the detected restart environment. '
+      // WHAT THE READER OWNS TO KNOW (2026-12-13, step 6): the answer says
+      // whether the pending restart will wake THIS session, so the reader does
+      // not have to guess it from the restart being pending.
+      + 'Per session it also says `youWillBeResumed` (whether the pending restart will wake that session) '
+      + 'and `resumeHint` (what to do when it will not) - read `youWillBeResumed` to know whether YOU '
+      + 'will be woken up; waiting for a restart is not the same as being woken by it. '
+      + 'Read-only.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -13200,6 +14043,24 @@ export function buildLifecycleTools(runtime, config) {
           // field is declared here because this schema is strict — an undeclared
           // key would refuse the whole tool.
           restartRequest: { type: 'object' },
+          // WHAT THE PROCESS STILL OWES (2026-12-13, restart cycle, step 3).
+          // The ledger of the pending cycle: the plugins whose manifest was
+          // written under this process, the modules the host cannot swap, and
+          // the installed copies that drifted - each with the kind of need, the
+          // reason, when it was first seen and who reported it.
+          //
+          // DECLARED HERE BECAUSE THE SCHEMA IS STRICT: an undeclared key
+          // makes the whole tool answer "invalid output".
+          processNeeds: { type: 'array', items: { type: 'object' } },
+          // THE LAST CONCLUSION OF THE APPLY TOOL (2026-12-13, restart cycle,
+          // step 4): what the last `continuum_apply` did, with the two
+          // generations that say WHO wrote it (the boot id says the process,
+          // the plugin uid says the instance) - and the diagnosis that says
+          // whether the record is still about the running instance.
+          //
+          // DECLARED HERE BECAUSE THE SCHEMA IS STRICT: an undeclared key
+          // makes the whole tool answer "invalid output".
+          lastApply: { type: 'object' },
         // THE QUEUED RESTART AS A STANDING STATE (2026-11-02): pending, waitedMs,
         // overThreshold, blockedBy, quietResetBy, summary. Declared here because
         // this route answers with a STRICT schema: an undeclared key is a test
@@ -13237,6 +14098,17 @@ export function buildLifecycleTools(runtime, config) {
         // reason, who ended it and when). This is the answer to "I asked for a
         // restart and nothing happened, and nothing said why".
         restartRequest: runtime.restartRequestInfo(),
+        // WHAT THE PROCESS STILL OWES (2026-12-13, restart cycle, step 3):
+        // the ledger of the pending cycle. It is the answer to "what is left
+        // over", and it is NOT the verdict of the call that found it.
+        processNeeds: processNeedsOf(state),
+        // THE LAST CONCLUSION OF THE APPLY TOOL (2026-12-13, restart cycle,
+        // step 4): what the last `continuum_apply` did, and the diagnosis that
+        // says whether the record is still about the RUNNING instance. A record
+        // whose plugin uid is not the running one was written by an instance
+        // that is gone - it is a STALE SNAPSHOT, and the reader is told so
+        // instead of reading somebody else's conclusion as its own.
+        lastApply: lastApplyReport(),
         // THE STANDING STATE OF THE QUEUE (user decision, 2026-11-02): pending,
         // for how long, what the gate decided, who holds it and what keeps
         // resetting the quiet window - re-derived on every read, so the page can
@@ -13311,10 +14183,15 @@ export function buildLifecycleTools(runtime, config) {
                   lastResumeError: entry.lastResumeError ?? null,
                   handedOff: false,
                   overContextLimit: false,
+                  // WILL THE PENDING RESTART WAKE THIS SESSION? (2026-12-13)
+                  ...resumeFacts(state, entry),
                 })),
                 // A handed-off or over-limit session is out of the automatic resume
                 // path, so it is listed here instead of vanishing from the report.
-                ...diagnosticSessions(state, { limit: 50 }),
+                ...diagnosticSessions(state, { limit: 50 }).map((entry) => ({
+                  ...entry,
+                  ...resumeFacts(state, entry),
+                })),
               ],
             }
           : {}),
@@ -13521,22 +14398,27 @@ export function buildLifecycleTools(runtime, config) {
       const now = Date.now()
       const scope = args.scope === 'all' ? 'all' : 'mine'
       const agent = exec && exec.agent
-      const sessionId = agent && agent.id ? String(agent.id) : ''
+      // THE REQUEST IS WITHDRAWN BY THE CONVERSATION THAT OWNS IT (2026-12-13,
+      // restart cycle): a delegated child belongs to its root conversation, so
+      // it withdraws the root's request -- the one that was written down under
+      // the root's id.
+      const sessionId = rootSessionIdOf(agent, runtime.sessionIdentityOf) || ''
       const reason = typeof args.reason === 'string' && args.reason.trim() !== '' ? args.reason.trim() : ''
 
       // How many sessions are waiting for the pending restart.
-      const requesterCount = () => {
-        const restart = state.restart
-        if (!restart) return 0
-        const ids = new Set()
-        if (Array.isArray(restart.requesters)) {
-          for (const requester of restart.requesters) {
-            if (requester && typeof requester.sessionId === 'string' && requester.sessionId) ids.add(requester.sessionId)
-          }
-        }
-        if (typeof restart.bySessionId === 'string' && restart.bySessionId) ids.add(restart.bySessionId)
-        return ids.size
-      }
+      //
+      // THE SAME LIST THE PILL WAITS FOR (2026-12-13, step 2): "who is
+      // waiting for this restart" has ONE answer in this plugin
+      // ({@link resumedSessionIds}), and this counter used to read the
+      // requesters a second time - and to count the legacy `bySessionId` on
+      // top of them, so the number it reported was not the number the user
+      // could see.
+      // THE SAME ROSTER (2026-12-13, t21 - review R2). "How many requests are
+      // still standing" is a question about the REQUEST, so it reads the
+      // registered list, not the wake-up filter: a requester with
+      // resume:false still has a request out, and reporting 0 told the user
+      // nobody was waiting when one of them was.
+      const requesterCount = () => cycleParticipants(state).length
 
       if (scope === 'all') {
         // The explicit "nobody restarts any more": the whole request goes.
@@ -13856,6 +14738,78 @@ export function buildLifecycleTools(runtime, config) {
     },
   })
 
+  /**
+   * JOIN THE RESTART CYCLE THAT IS ALREADY PENDING (2026-12-13, step 2).
+   *
+   * THE JOIN IS A REGISTRATION, NOT A NEW REQUEST: the caller is written into
+   * `restart.requesters` and marked as pending resume, and the cycle keeps
+   * its identity - its generation, the moment it was asked for and its first
+   * requester do not move. Only a request that OPENS a cycle moves them.
+   *
+   * WHY IT MATTERS: the answer may only say "重启之后接着说" when the caller
+   * is one of the sessions the restart will wake. Without this registration
+   * the pending restart would come, and this session would stay silent for
+   * ever - the promise would be a lie.
+   *
+   * @param {{ reason?: string, exec?: any, needsProcess?: object[]|null }} input
+   * @returns {{ joined: boolean, willResume: boolean, reason: string }}
+   */
+  const joinPendingRestart = ({ reason = '', exec = null, needsProcess = null } = {}) => {
+    // AN INSTANCE THAT WAS REPLACED CANNOT JOIN: its checkpoint is a dead
+    // copy, and the cycle that is pending lives in the instance that is
+    // still running. The hand-over of the normal path is a different door
+    // (see `handOverRestartToLiveInstance`).
+    let replaced = false
+    try {
+      replaced = runtime.selfWasReplaced()
+    } catch (error) {
+      log.warn('could not tell whether this instance was replaced:', String(error))
+      replaced = false
+    }
+    if (replaced) {
+      return { joined: false, willResume: false, reason: 'replaced-instance' }
+    }
+    // THE REQUESTER IS THE ROOT CONVERSATION (2026-12-13, step 1): a
+    // delegated child has no inbox of its own, so the host would refuse it
+    // for ever.
+    const sessionId = rootSessionIdOf(exec && exec.agent, runtime.sessionIdentityOf)
+    if (!sessionId) {
+      log.warn('the join could not name the caller: nobody is registered for the pending restart')
+      return { joined: false, willResume: false, reason: 'unknown-session' }
+    }
+    const joined = requestRestart(runtime.state, {
+      mode: 'join',
+      bySessionId: sessionId,
+      // THE IDENTITY SEAM (2026-12-13, review F8).
+      resolveSession: runtime.sessionIdentityOf,
+      reason: typeof reason === 'string' && reason !== '' ? reason : 'this change joins the pending restart',
+      resume: true,
+      now: Date.now(),
+      // THE LEDGER OF THE CYCLE (2026-12-13, restart cycle, step 3): a join
+      // does not wipe what the cycle already owes, and what this join brings
+      // is added to it.
+      needsProcess: Array.isArray(needsProcess) ? needsProcess : null,
+      reportedBy: sessionId,
+    })
+    if (joined === null) {
+      log.warn('there is no restart cycle to join')
+      return { joined: false, willResume: false, reason: 'no-pending-restart' }
+    }
+    // A GOAL-DRIVEN SESSION KEEPS THE RESTART WAITING FOR EVER (bug,
+    // 2026-11-13): the joining session's goal is disarmed exactly the way
+    // the requester's is, or the restart it just joined would never land.
+    try {
+      const disarmed = runtime.disarmQueuedRestartGoals([sessionId], { reason: 'restart-queued' })
+      if (disarmed && Array.isArray(disarmed.disarmed) && disarmed.disarmed.length > 0) {
+        log.info(`the goal(s) of session ${sessionId} were disarmed while the joined restart waits`)
+      }
+    } catch (error) {
+      log.warn('the goal of the joining session could not be disarmed:', String(error))
+    }
+    runtime.persist()
+    return { joined: true, willResume: true }
+  }
+
   // THE APPLY ROUTER. One instance per plugin instance, so its serial lock is
   // the lock of THIS instance: two calls of the tool never overlap.
   //
@@ -13879,7 +14833,14 @@ export function buildLifecycleTools(runtime, config) {
     // EXCEPT WHEN THIS INSTANCE IS THE ONE THAT WAS REPLACED (2026-12-08):
     // then the restart is handed over to the instance that is still running,
     // because a replaced instance keeps nothing and the request would be lost.
-    queueRestart: ({ reason, exec }) => {
+    queueRestart: ({ reason, exec, mode, needsProcess = null }) => {
+      // THE JOIN (2026-12-13, step 2): a restart is already pending and this
+      // request wants to be part of it. The join REGISTERS the caller - it
+      // does not open a second cycle - so the answer may promise "重启之后
+      // 接着说" only when the registration really happened.
+      if (mode === 'join') {
+        return joinPendingRestart({ reason, exec, needsProcess })
+      }
       // THE HAND-OVER IS ONLY FOR AN INSTANCE THAT IS BEING REPLACED, and the
       // question is asked SYNCHRONOUSLY: the normal path writes the stage of
       // the restart BEFORE this call returns (the interface reads that stage
@@ -13894,24 +14855,33 @@ export function buildLifecycleTools(runtime, config) {
       }
       if (!replaced) {
         return restartTool.execute(
-          { reason, resume: true, parkGoals: true },
+          { reason, resume: true, parkGoals: true, needsProcess },
           exec,
         )
       }
       // THIS INSTANCE IS GOING AWAY: the request is left to the instance that
       // is still running.
-      return runtime.handOverRestartToLiveInstance({ reason, exec }).then((handOver) => {
+      return runtime.handOverRestartToLiveInstance({ reason, exec, needsProcess }).then((handOver) => {
         if (handOver === null) {
           // THE HAND-OVER DID NOT HAPPEN AFTER ALL (the record could not be
           // written): this instance queues the restart itself. It is not the
           // best answer, but it is an answer.
           return restartTool.execute(
-            { reason, resume: true, parkGoals: true },
+            { reason, resume: true, parkGoals: true, needsProcess },
             exec,
           )
         }
         lastEscalation = handOver
-        return { accepted: true, handedOver: true, consumed: handOver.consumed === true }
+        return {
+          accepted: true,
+          handedOver: true,
+          consumed: handOver.consumed === true,
+          // THE CALLER IS ONLY RESUMED IF THE HAND-OVER NAMED IT: the live
+          // instance registers the requester it is handed, so a hand-over
+          // without a session id registers nobody - and the answer must not
+          // promise a continuation that nobody arranged.
+          willResume: typeof handOver.sessionId === 'string' && handOver.sessionId !== '',
+        }
       })
     },
     // THE RESULT IS WRITTEN DOWN BEFORE IT IS ANSWERED: the reload may have
@@ -13929,6 +14899,45 @@ export function buildLifecycleTools(runtime, config) {
     // question is asked through THE SAME FUNCTION the execution-time check
     // uses, so the two cannot disagree.
     getRestartCapability: () => describeRestartCapability({ config, env: runtime.env }),
+    // THE LEDGER OF THE PENDING CYCLE (2026-12-13, restart cycle, step 3).
+    //
+    // The router asks two things through this one door: whether a cycle is
+    // pending, and what that cycle already owes. The ledger is what tells
+    // this process' debt from another session's debt - so the verdict of a
+    // call is about the call.
+    readProcessState: () => ({
+      cyclePending: runtime.state.restart !== null && runtime.state.restart !== undefined,
+      needs: processNeedsOf(runtime.state),
+    }),
+    // WRITE A NEED INTO THE LEDGER WITHOUT OPENING A CYCLE: the drift is
+    // settled by a reinstall, not by a new process, so it never queues a
+    // restart - but it is a debt of the process, and the ledger is where the
+    // process' debts are written down.
+    reportNeeds: (needs) => {
+      if (!Array.isArray(needs) || needs.length === 0) return
+      const added = recordProcessNeeds(runtime.state, {
+        entries: needs,
+        reportedBy: 'apply',
+        now: Date.now(),
+      })
+      if (added.length > 0) runtime.persist()
+    },
+    // THE LEDGER ON THE DISK (2026-12-13, restart cycle, step 4).
+    //
+    // The router writes the record; this is where the TWO GENERATIONS are
+    // added - the boot id (which process) and the plugin uid (which instance
+    // of this plugin) - and where the record is put on the disk, atomically.
+    recordApply: (record) => {
+      const stateDir = path.dirname(runtime.stateFile)
+      const written = writeApplyLedger({
+        stateDir,
+        // THE TWO GENERATIONS (2026-12-13, step 4): the boot id says which
+        // process, the plugin uid says which instance of this plugin wrote
+        // the record.
+        record: { ...record, bootId: runtime.bootId, pluginUid: runtime.pluginUid() },
+      })
+      if (!written.ok) log.warn('the apply ledger could not be written:', written.error)
+    },
   })
 
   tool({
@@ -13964,14 +14973,24 @@ export function buildLifecycleTools(runtime, config) {
       + 'tools - the restart fires as soon as the turn goes idle. Never restart the host by hand (that is '
       + 'blocked): this tool is the only door, and the host queues a restart only when one is genuinely '
       + 'required (for example to load an installed plugin update). '
+      // THE JOIN, AND THE DIFFERENCE BETWEEN WAITING AND BEING WOKEN (2026-12-13,
+      // step 6). The model has to know that calling this tool while a restart is
+      // already queued REGISTERS it - otherwise it waits for a restart that
+      // will never wake it, and the "restart-queued" answer reads like a
+      // promise the plugin did not make.
+      + 'If a restart is ALREADY queued, calling this tool JOINS it: the join registers this session as one '
+      + 'of the sessions the pending restart will wake, so you will be woken up after the restart to check '
+      + 'the result. Reading the state does NOT join: `continuum_status` only reads, and WAITING for a '
+      + 'restart is not the same as being WOKEN by it. '
       + 'To read the lifecycle state use `continuum_status`, and do not call this when nothing on disk '
       + 'changed (there is nothing to apply - say so instead). Judge the result by the ANSWER: '
       + '`replaced` = the plugins that now run new code, `pending` = what the host could not swap, '
       + '`reason` = why, `nextStep` = the sentence to say to the user next. If `action` is "timeout" the '
-      + 'reload is STILL RUNNING - never report that the change is live; if it is "busy" the previous '
-      + 'reload has not finished, so wait instead of calling it again in a loop; if it is '
+      + 'reload is STILL RUNNING - never report that the change is live; if it is '
       + '"restart-queued" the change only takes effect after that queued restart runs at the next idle '
-      + 'moment.',
+      + 'moment. Calling this tool again while a reload is still running is SAFE: the second call WAITS '
+      + 'its turn in the reload queue and runs when the one in front of it is done - the request is never '
+      + 'dropped, so do not write a loop that calls it again and again.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -14008,15 +15027,32 @@ export function buildLifecycleTools(runtime, config) {
         // key the schema does not name makes the WHOLE answer invalid, and
         // the host then tells the model "tool returned invalid output" while
         // the action itself already happened.
-        required: ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep'],
+        required: ['action', 'did', 'replaced', 'pending', 'restartReason', 'reason', 'nextStep', 'willResume'],
         properties: {
           action: { type: 'string', enum: [...APPLY_ACTIONS] },
           did: { type: 'string', enum: [...APPLY_DIDS] },
           replaced: { type: 'array', items: { type: 'string' } },
+          // THE HOST'S REPORT (2026-12-13, restart cycle, step 3): the modules
+          // it says cannot be swapped BY THIS CALL. A FACT, not a verdict.
+          //
+          // THIS CALL ONLY (2026-12-13, t21 - review D4). The comment used to say
+          // the list also carried "the debt the process was already carrying",
+          // and the field never did: the answer is `minePending`, because "what
+          // did THIS swap leave behind" is what the caller can act on. The other
+          // question - what the whole process still owes - has its own answer in
+          // `continuum_status`'s `processNeeds`, written where it is read.
+          // Two questions, two fields; the comment was the wrong half.
           pending: { type: 'array', items: { type: 'object' } },
           restartReason: { oneOf: [{ type: 'string' }, { type: 'null' }] },
           reason: { type: 'string' },
           nextStep: { type: 'string' },
+          // WILL THIS SESSION CONTINUE AFTER THE RESTART? (2026-12-13)
+          //
+          // `true` only when this session is REGISTERED as one of the sessions
+          // the pending restart will wake ("登记者 = 会被唤醒者"). A restart
+          // that somebody else queued does NOT carry this session, and the
+          // answer says so instead of promising a continuation.
+          willResume: { type: 'boolean' },
         },
       },
       (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
@@ -14735,6 +15771,8 @@ function buildParkRoute(ctx, runtime, config) {
             bySessionId: sessionId,
             resume: true,
             now: Date.now(),
+            // THE IDENTITY SEAM (2026-12-13, review F8).
+            resolveSession: runtime.sessionIdentityOf,
           })
           // The same rule as the tool: the goal of the session that asked is
           // taken away while the restart waits, so the round driver cannot keep
@@ -17150,24 +18188,11 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
           const live = runtime.state
           const restart = live.restart
           const pendingRestart = restart !== null
-          const waiters = []
-          const seen = new Set()
-          const addWaiter = (value) => {
-            if (value === null || value === undefined) return
-            const id = String(value)
-            if (!id || seen.has(id)) return
-            seen.add(id)
-            waiters.push(id)
-          }
-          if (restart && typeof restart === 'object') {
-            if (Array.isArray(restart.requesters)) {
-              for (const requester of restart.requesters) {
-                if (!requester || typeof requester !== 'object') continue
-                addWaiter(requester.sessionId)
-              }
-            }
-            addWaiter(restart.bySessionId)
-          }
+          // THE WAITERS ARE THE PARTICIPANTS OF THE PENDING RESTART (2026-12-13,
+          // step 2): ONE list, ONE function (`resumedSessionIds`), so the pill,
+          // the boot recovery and the status report cannot disagree about who
+          // the restart is waiting for.
+          //
           // A `pendingResume` SESSION IS **NOT** A WAITER (bug, 2026-11-22).
           //
           // This list used to also collect every session carrying `pendingResume`.
@@ -17187,6 +18212,17 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
           //
           // `waiters` is therefore the requesters ONLY. Resuming is unaffected: the
           // boot recovery reads `pendingResume` from the checkpoint, never this list.
+          // THE ROSTER, NOT THE WAKE-UP LIST (2026-12-13, t21 - review R1).
+  //
+  // Two questions, two answers, and they used to be one:
+  //   "who registered for this restart?"  -> the roster    -> the pill, the cancel
+  //   "who will actually be woken?"       -> willBeResumed -> the boot
+  // The pill and the cancel are about the REQUEST: a session that asked for the
+  // restart with resume:false is still a session that can withdraw it, and it
+  // still deserves to see that a restart is waiting. Reading the roster through
+  // the wake-up filter made that session invisible (waiters: []) and its
+  // cancel refused - the request was real, the answer said nobody made it.
+  const waiters = cycleParticipants(live).map((item) => String(item.sessionId))
           const verdict = runtime.gate()
           // The restart stage (waiting / snapshotting / restarting / back), the
           // real snapshot progress and the "is a cancel still honest" answer —
@@ -17671,6 +18707,9 @@ function trackAgents(ctx, runtime, config) {
         isSubagent: agent && agent.id ? isRootAgent(ctx, agent) === false : false,
       })
       if (!agent || !agent.id) return
+      // A DELEGATED CHILD IS NOT A CONVERSATION (2026-12-13, restart cycle): it
+      // has no inbox of its own and the host refuses it for ever, so it is not
+      // checkpointed at all -- it must never end up in the resume list.
       if (!isRootAgent(ctx, agent)) return
       const now = Date.now()
       if (status === 'running') {
@@ -17907,6 +18946,167 @@ export function apply(ctx, rawConfig, options = {}) {
     // factory, so it must be reached THROUGH the runtime and never by name.
     busyGoals: () => runtime.busyGoals(),
   })
+
+  // THE RECOVERY BUS (2026-12-13, restart cycle, step 5).
+  //
+  // The ONE door a recovery announcement goes through: the event
+  // `continuum/recovered` and the participants. It is created HERE - with the
+  // plugin - so the service exists from the first moment, and a plugin that
+  // loads later can register itself before the recovery phase is over.
+  //
+  // THE SERVICE IS PUBLISHED WITH `ctx.provide`, NOT WITH `ctx.set`:
+  // `ctx.set` only OVERWRITES a service that was provided before (it throws
+  // "cannot set property ... without provide" otherwise), so the name and the
+  // shape are the contract's, but the door is Cordis' own.
+  // THE LAZY PATH IS WIRED AT CREATION, AS AN OPTION (t26 / F1): the service
+  // keeps its one published method.
+  const registerAgentTeamsParticipantRef = { current: null }
+  const recoveryBus = createRecoveryBus({
+    ctx,
+    log,
+    stateDir,
+    prepare: () => {
+      if (typeof registerAgentTeamsParticipantRef.current === 'function') {
+        registerAgentTeamsParticipantRef.current('lazy')
+      }
+    },
+    // THE SWITCH IS READ AT BROADCAST TIME, so a row that is edited while the
+    // host runs is honoured without a restart.
+    enabled: () => config.recoveryParticipants.enabled === true,
+  })
+  try {
+    ctx.provide(RECOVERY_SERVICE, recoveryBus.service)
+  } catch (error) {
+    log.warn('the recovery service could not be registered:', String(error))
+  }
+
+  // THE BUILT-IN PARTICIPANT: AGENT-TEAMS (2026-12-13, t16).
+  //
+  // Step 5 built the socket and nothing was plugged into it, so a team this
+  // restart interrupted stayed paused until the user resumed it by hand. This
+  // is the plugin that plugs in, and it is BUILT IN on purpose: it imports
+  // nothing from AgentTeams, it needs no service from it, and it resumes a team
+  // only through AgentTeams' own entry points (its tool, then its route) -
+  // never by writing `team.json`.
+  //
+  // ITS ORDER IS THE LAST ONE (1000): a team is resumed through its captain
+  // conversation, so everything that brings that conversation (and the tools it
+  // needs) back must already have run. The broadcast itself is made AFTER the
+  // session recovery, so this participant only ever sees a host whose sessions
+  // are back.
+  //
+  // THE MODE IS READ AT RECOVERY TIME, so an edited row works without a
+  // restart - the same rule the participants switch follows.
+  // ONE REGISTRATION FUNCTION, TWO CALLERS (2026-12-13, t26 — review F1).
+  //
+  // The boot wires it here, AND the bus asks again before every broadcast. The
+  // second path is not belt-and-braces: the field report was a real boot whose
+  // record said `registered: []`, and the roster must be complete BY THE TIME
+  // anybody reads it — whatever the order of "apply() returned" and "the first
+  // announcement happened" was on that machine.
+  const registerAgentTeamsParticipant = (via = 'boot') => {
+    try {
+      const participant = createAgentTeamsParticipant({
+        ctx,
+        log,
+        mode: () => config.agentTeamsResume,
+        // WHEN THIS PROCESS STARTED (t30): the line between "cut off by the
+        // restart" and "written after it".
+        pausedTeams: () => pausedByThisRestart(stateFile).map((teamId) => ({ teamId })),
+        authPost: (routePath, body) => runtime.hostPost(routePath, body),
+        bootAt: () => {
+          try {
+            return Number(runtime.state.bootStartedAt) || null
+          } catch {
+            return null
+          }
+        },
+        origin: () => {
+          const port = Number(runtime.webPort)
+          return Number.isFinite(port) && port > 0 ? `http://127.0.0.1:${port}` : ''
+        },
+      })
+      return recoveryBus.service.registerParticipant(participant, via)
+    } catch (error) {
+      // A REGISTRATION THAT FAILS MUST BE READABLE FROM THE RECORD (t24/t26):
+      // the field report was `registered: []` with no way to tell "not
+      // registered" from "switched off". The PLACEHOLDER is registered under the
+      // same name, so it is called and reports its own failure in `called[]`.
+      log.warn('the built-in AgentTeams recovery participant could not be registered:', String(error))
+      try {
+        return recoveryBus.service.registerParticipant({
+          name: 'agent-teams',
+          order: 1000,
+          always: true,
+          recover: async () => ({ mode: 'unregistered', error: String(error), teamsConsidered: 0, resumed: 0 }),
+        }, 'placeholder')
+      } catch (fallbackError) {
+        log.warn('the placeholder participant could not be registered either:', String(fallbackError))
+        return null
+      }
+    }
+  }
+  // THE FIRST PATH IS THE BOOT ONE; the second is the bus's own prepare hook.
+  registerAgentTeamsParticipantRef.current = registerAgentTeamsParticipant
+  registerAgentTeamsParticipant('boot')
+
+  /**
+   * WHICH CONTINUATION MESSAGE THIS BOOT SENDS (2026-12-13, t25).
+   *
+   * ONE question, ONE answer, computed lazily and cached for the life of the
+   * process: "is AgentTeams here?" The answer decides whether the continuation
+   * message tells the model to resume its teams first.
+   *
+   * IT IS LOGGED THE FIRST TIME IT IS ASKED, with the signal that produced it,
+   * so "which version did this boot use?" can be answered from the log instead of
+   * from the code.
+   *
+   * @returns {{ present: boolean, via: string, detail: string }}
+   */
+  let agentTeamsPresenceCache = null
+  const agentTeamsPresence = () => {
+    if (agentTeamsPresenceCache !== null) return agentTeamsPresenceCache
+    const presence = detectAgentTeams({
+      tools: (() => { try { return ctx.tools } catch { return null } })(),
+      loader: (() => { try { return readLoaderSnapshot(ctx, config) } catch { return null } })(),
+    })
+    agentTeamsPresenceCache = presence
+    log.info(`continuation message variant: ${presence.present ? 'agent-teams' : 'plain'} (${presence.detail})`)
+    return presence
+  }
+  // THE MODULE-LEVEL READER NEEDS A DOOR (t25): see `continuationVariant`.
+  runtime.agentTeamsPresence = agentTeamsPresence
+  /**
+   * ANNOUNCE THE RECOVERY (2026-12-13, restart cycle, step 5).
+   *
+   * It happens EXACTLY ONCE per boot, AFTER the recovery phase is over - so
+   * the sessions are already back when a participant is called. And it
+   * happens even when there was nothing to recover: "the phase is over" is a
+   * fact worth saying, and a listener that waits for it must not wait for
+   * ever.
+   *
+   * @param {{ interruptedSessions?: string[], recoveredSessions?: string[] }} outcome
+   * @returns {Promise<object>} what the bus did
+   */
+  const announceRecovery = async (outcome = {}) => {
+    const payload = recoveryPayload({
+      bootId: runtime.bootId,
+      generation: runtime.state.generation,
+      at: Date.now(),
+      interruptedSessions: outcome.interruptedSessions ?? [],
+      recoveredSessions: outcome.recoveredSessions ?? [],
+    })
+    // R3 (t20): the boot's wake rule is part of "what happened this boot", so it
+    // is written next to the recovery lists instead of living only in the state
+    // file. `last-recovery.json` is what a reader opens first.
+    const wake = isPlainObject(runtime.state.bootWake) ? runtime.state.bootWake : null
+    try {
+      return await recoveryBus.broadcast(payload, { extra: wake === null ? {} : { bootWake: wake } })
+    } catch (error) {
+      log.warn('the recovery could not be announced:', String(error))
+      return null
+    }
+  }
 
   log.info('activated', {
     stateFile: runtime.stateFile,
@@ -18221,14 +19421,30 @@ export function apply(ctx, rawConfig, options = {}) {
   }
   if (runtime.isNewBoot && config.resumeOnBoot) {    runtime.recoverTimer = ctx.timeout(() => {
       recoverAfterRestart(ctx, runtime, config)
-        .then(() => {
+        .then(async (outcome) => {
           runtime.recovery = { ran: true, ok: true, detail: 'the boot recovery finished' }
+          // THE SHUTDOWN INTENT IS RESTORED FIRST, exactly where it was
+          // before the announcement existed: the machine goes off after
+          // everything is done, and the timing of that must not depend on
+          // how long the participants take.
           restoreSleepIntent()
+          // THE ANNOUNCEMENT (2026-12-13, restart cycle, step 5): AFTER the
+          // recovery, so the sessions are already back when a participant is
+          // called. A participant that throws never changes this verdict -
+          // the bus catches it and records it.
+          await announceRecovery(outcome)
         })
-        .catch((error) => {
+        .catch(async (error) => {
           log.warn('boot recovery failed:', String(error))
           runtime.recovery = { ran: true, ok: false, detail: 'the boot recovery failed: ' + String(error) }
           restoreSleepIntent()
+          // THE ANNOUNCEMENT HAPPENS EVEN WHEN THE RECOVERY FAILED (2026-12-13,
+          // review F5): the contract says the recovery phase is announced
+          // EXACTLY once per start - and a listener that waits for it must not
+          // wait for ever because the recovery threw. The phase is over either
+          // way; the payload says what came back (nothing, this time) and the
+          // failure itself is in `runtime.recovery`.
+          await announceRecovery({ interruptedSessions: [], recoveredSessions: [] })
         })
         // THE VERDICT OF THE RESTART. The instance that replaced the old one
         // checks itself (listener / routes / plugin / recovery) and writes the
@@ -18249,6 +19465,17 @@ export function apply(ctx, rawConfig, options = {}) {
       detail: runtime.isNewBoot
         ? 'the boot recovery is switched off'
         : 'this is not a new boot',
+    }
+    // THE HOST REALLY STARTED, AND THE RECOVERY WAS SWITCHED OFF (2026-12-13,
+    // step 5): the recovery phase is over - there was simply nothing to
+    // recover - and the announcement is still made. A listener that waits for
+    // it must not wait for ever.
+    //
+    // A HOT RELOAD (this is not a new boot) DOES NOT ANNOUNCE: the host did
+    // not start, nothing was interrupted, and a second announcement would only
+    // make a listener restore twice.
+    if (runtime.isNewBoot) {
+      void announceRecovery({ interruptedSessions: [], recoveredSessions: [] })
     }
     restoreSleepIntent()
   }

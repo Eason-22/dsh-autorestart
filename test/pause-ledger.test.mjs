@@ -18,6 +18,7 @@ import test from 'node:test'
 
 import {
   PAUSE_STATES,
+  ourPauseIntents,
   pauseLedgerPath,
   pausedByThisRestart,
   readPauseLedger,
@@ -180,4 +181,78 @@ test('the ledger is replaced atomically (no .tmp left behind)', (t) => {
   const dir = path.dirname(pauseLedgerPath(stateFile))
   const leftovers = fs.readdirSync(dir).filter((name) => name.includes('.tmp-'))
   assert.deepEqual(leftovers, [], 'the rename cleaned up after itself')
+})
+
+
+/* ------------------------------------------------------------------------- *
+ * C (t59): A CONFIRMED PAUSE OF THIS ROUND IS NOT TURNED BACK INTO 'pausing'
+ * BY LATER TICKS. (gen 1272 field: the ledger held lastConfirmed generation
+ * 1272 for mini-hr-n3-cleanup and goal-create-reminder, yet the top-level
+ * status was 'pausing' at a LATER tick time — the in-flight pause stamp of the
+ * same round overwrote the confirmation.)
+ * ------------------------------------------------------------------------- */
+
+test('C t59: after a pause of this round is confirmed, a later PAUSING stamp of the same round does not overwrite status or at', (t) => {
+  const stateFile = statePath(t)
+  stampPausedTeam(stateFile, 'mini-hr-n3-cleanup', { generation: 1272, at: 1797483899000, status: PAUSE_STATES.PAUSING, sessionId: 'session-captain' })
+  stampPausedTeam(stateFile, 'mini-hr-n3-cleanup', { generation: 1272, at: 1797483900522, status: PAUSE_STATES.PAUSED, sessionId: 'session-captain' })
+
+  // The next tick re-stamps the blocked team as PAUSING (the loop in tick).
+  stampPausedTeam(stateFile, 'mini-hr-n3-cleanup', { generation: 1272, at: 1797483906036, status: PAUSE_STATES.PAUSING, sessionId: 'session-captain' })
+  stampPausedTeam(stateFile, 'mini-hr-n3-cleanup', { generation: 1272, at: 1797483912333, status: PAUSE_STATES.PAUSING, sessionId: 'session-captain' })
+
+  const entry = readPauseLedger(stateFile)['mini-hr-n3-cleanup']
+  assert.equal(entry.status, PAUSE_STATES.PAUSED, 'the confirmation stands; the round is not in flight again')
+  assert.equal(entry.at, 1797483900522, 'and its time is still the time of the confirmation')
+  assert.equal(entry.lastConfirmed.generation, 1272)
+  assert.equal(entry.lastConfirmed.at, 1797483900522)
+  assert.deepEqual(pausedByThisRestart(stateFile), ['mini-hr-n3-cleanup'], 'the boot still sees the pause as this restart\'s')
+})
+
+test('C t59: a PAUSING stamp of a round that was never confirmed still refreshes the record (in-flight pause is visible)', (t) => {
+  const stateFile = statePath(t)
+  stampPausedTeam(stateFile, 'alpha', { generation: 1272, at: 1000, status: PAUSE_STATES.PAUSING })
+  stampPausedTeam(stateFile, 'alpha', { generation: 1272, at: 2500, status: PAUSE_STATES.PAUSING })
+  const entry = readPauseLedger(stateFile).alpha
+  assert.equal(entry.status, PAUSE_STATES.PAUSING)
+  assert.equal(entry.at, 2500)
+  assert.equal(entry.lastConfirmed, undefined, 'nothing was confirmed yet')
+})
+
+test('C t59: a NEW round may start with PAUSING — only the same round that already confirmed is protected', (t) => {
+  const stateFile = statePath(t)
+  stampPausedTeam(stateFile, 'alpha', { generation: 1272, at: 1000, status: PAUSE_STATES.PAUSING })
+  stampPausedTeam(stateFile, 'alpha', { generation: 1272, at: 2000, status: PAUSE_STATES.PAUSED })
+  // The previous confirmation (gen 1272) still stands until the new round confirms.
+  stampPausedTeam(stateFile, 'alpha', { generation: 1273, at: 5000, status: PAUSE_STATES.PAUSING })
+  const entry = readPauseLedger(stateFile).alpha
+  assert.equal(entry.status, PAUSE_STATES.PAUSING, 'a new round is in flight')
+  assert.equal(entry.at, 5000)
+  assert.equal(entry.generation, 1273)
+  assert.equal(entry.lastConfirmed.generation, 1272, 'the last confirmed pause is never erased by an attempt that did not land (t54)')
+})
+
+
+test('t61: ourPauseIntents carries an explicit confirmed boolean, independent of the top-level status', (t) => {
+  const stateFile = statePath(t)
+  // ① in flight only: pausing, never confirmed
+  stampPausedTeam(stateFile, 'alpha', { generation: 1272, at: 1000, status: PAUSE_STATES.PAUSING, sessionId: 'session-captain' })
+  let intents = ourPauseIntents(stateFile, { generation: 1272 })
+  assert.equal(intents.length, 1)
+  assert.equal(intents[0].teamId, 'alpha')
+  assert.equal(intents[0].status, 'pausing')
+  assert.equal(intents[0].confirmed, false, 'pausing without a confirmation is not confirmed')
+  // ② confirmed
+  stampPausedTeam(stateFile, 'alpha', { generation: 1272, at: 2000, status: PAUSE_STATES.PAUSED, sessionId: 'session-captain' })
+  intents = ourPauseIntents(stateFile, { generation: 1272 })
+  assert.equal(intents[0].status, 'paused')
+  assert.equal(intents[0].confirmed, true)
+  // ③ the top-level status is 'failed' (stale-pausing) while lastConfirmed still sits behind it:
+  //    status !== 'paused' but confirmed === true — the exact misreading t61 prevents.
+  stampPausedTeam(stateFile, 'alpha', { generation: 1272, at: 3000, status: PAUSE_STATES.FAILED, reason: 'stale-pausing', detail: 'the pause answer was lost' })
+  intents = ourPauseIntents(stateFile, { generation: 1272 })
+  assert.equal(intents.length, 1)
+  assert.equal(intents[0].status, 'failed')
+  assert.equal(intents[0].confirmed, true, 'the confirmation behind the failed top-level status is still reported')
+  assert.equal(intents[0].lastConfirmed.at, 2000)
 })

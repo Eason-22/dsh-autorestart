@@ -1,5 +1,37 @@
 中文 / English
 
+## 1.2.6 — 2026-12-17
+
+### 恢复归属、扫描范围与稳定性修复
+
+- **谁停的谁归还。** 重启后只归还这次重启自己拿走的东西：因本次重启被缴械、且变安静紧跟着插件自己暂停其队长团队的目标，以及插件自己暂停的团队。用户手动暂停或叫停的目标与团队（含已停用、暂存中的）一律保持原样。
+- **扫描范围覆盖所有工作区。** 插件记得有过团队的工作区，也会读桌面客户端登记的工作区——指向 WSL 的（UNC）项目即使没有活会话指向它也能被扫到；不可读的工作区安静跳过并列入名单。
+- **每个候选都留痕，发起者不再丢。** `last-recovery.json` 增加 `results[]`：每个候选一行（已活、续跑、重新武装目标、未处理、抛错等），会话记录被重建后仍在，恢复中途抛错时也照写已处理部分；发起重启的会话名单不再被清空；每行的时间是动作发生的时刻，而不是公告时刻。
+- **归属判定有证据、有边界。** 暂停发生时给队长目标拍快照（版本号）；带快照的记录按版本号判断用户是否又动过，`updatedAt` 漂移不算；没有快照的旧记录一律 15 分钟上界（不因宿主确认过而放宽），完全没有时间戳的不认领。恢复前重新核对本次启动的暂停账本，过期或越界就拒绝并记清原因（`pause-claim-expired`）。用户自己暂停的目标永远不恢复。
+- **团队侧只认宿主确认停成的暂停。** 没有回执的尝试（`pausing` / `stale-pausing`）只作为目标侧的线索，不再被当成「我们停过」而绕过用户自己暂停的团队；最近一次已确认的暂停保留为历史，后来的失败尝试不覆盖它。被我们暂停的团队靠正路回来：目标被归还 → 队长进入被打断名单 → 团队被选中恢复。
+- **被我们自己的暂停停下的目标会被真正恢复。** 采纳环节的归属结论带证据传递；恢复流程不再把它当成「用户停的」，而是经宿主 `goals.resume` 恢复暂停的目标并记 `resume-paused-by-us-goal`，成功后清 pending、关闭缴械记录；宿主拒绝时记 `goal-rearm-failed` 并保留重试资格。
+- **新启动先等启动恢复跑完，空闲闸不抢跑。** 新进程激活时不再拉起上一次留下的重启请求轮询；恢复流程从第一步起（计划还在计算）就挡住 tick，恢复期间不缴械、不暂停团队；恢复结束后空闲闸才重新决策。排队但从未执行、仍然新鲜的请求由启动恢复接管并继续执行；热重载仍激活即起轮询。
+- **恢复团队最多等 30 秒，超时不再误记成失败。** 恢复团队的请求单独申请 30 秒预算；超时或被中止后绝不重发，改为核对团队文件里宿主真正写下的「这次恢复落地」证据：状态回到运行中、版本号严格大于尝试前、恢复请求号是新的。时间戳不再作为证据（仅被刷新过会被误判成功）；等满仍无法确认才记失败。
+- **已确认的暂停不会再被显示回「暂停中」。** 同一轮里后续轮询的 `pausing` 记录不再覆盖已确认的状态与时刻；新一轮可以正常重新记录，不挡下一轮。
+- **恢复记录有界、计数有意义。** 恢复账本最多保留 200 条、超过 7 天丢弃；记录带启动标识，只有本次启动的恢复才保护会话条目不被清理。连续三次被宿主以「找不到该会话」拒绝的会话才被丢弃；任何一次成功恢复都会把计数清零（是连续三次，不是一辈子三次）。
+- **顺带修掉的老毛病。** 旧状态文件里多段恢复记录读不回来（缺括号导致只有带某字段的旧文件才执行）；启动记录的字段每次被当未知项丢掉并误报「需要 checkpoint 修复」；跳过原因的重复行合并为一条且不丢不同原因；子代理会话的「被打断」残留标记会被清理；「续跑消息已发出但目标查询失败」现在计入已恢复。
+- **`ourPauseIntents` 每行带 `confirmed` 布尔。** 它表示这一笔是否真的确认过暂停；与顶层状态（可能是之后的 `failed/stale-pausing`）分开看，调用方不再拿状态误读。
+
+### Recovery ownership, scan scope and stability
+
+- **Whoever stopped it gives it back.** After a restart the plugin returns only what the restart itself took: a goal disarmed for it whose quiet came right after the plugin paused its captain's team, and a team the plugin paused itself. Goals and teams the user paused or halted by hand (including halted and staged ones) stay exactly as the user left them.
+- **Every workspace is scanned.** The plugin remembers workspaces that ever held a team and also reads the workspaces registered by the desktop client — so a WSL (UNC) project is scanned even when no live conversation points at it. Unreadable roots are skipped quietly and listed.
+- **Every candidate leaves a trace, and requesters are no longer lost.** `last-recovery.json` gains `results[]`: one line per candidate (already live, continuation queued, goal re-armed, not attempted, threw, ...), kept even after a conversation's entry is rebuilt and written even when the pass fails half-way. The requester list is no longer wiped. Each line's time is the moment its action happened, not the time of the announcement.
+- **Ownership is decided on evidence and with bounds.** When a pause happens, the captain's goal is snapshotted (revision). Records with a snapshot use the revision to tell whether the user touched the goal again; a mere `updatedAt` drift does not count. Old records without a snapshot share one 15-minute bound (not widened for confirmed ones); a record with no timestamp at all is not claimed. Right before resuming, the pass re-checks this boot's pause ledger and refuses stale or out-of-scope evidence with a readable reason (`pause-claim-expired`). A goal the user paused is never resumed.
+- **The team side only counts pauses the host confirmed.** Unconfirmed attempts (`pausing` / `stale-pausing`) remain clues for the goal side only and no longer bypass a team the user paused. The most recent confirmed pause is kept as history and is not overwritten by later failed attempts. A team paused by us comes back through the regular path: its goal is given back, the captain enters the interrupted list, and the team is selected for resume.
+- **A goal paused by our own pause is really resumed.** The adoption verdict carries evidence forward; the recovery pass no longer treats such a goal as "stopped by the user" and resumes the paused goal through the host's `goals.resume`, recording `resume-paused-by-us-goal`; on success the pending flag is cleared and the disarm record closed. When the host refuses, the pass records `goal-rearm-failed` and keeps the retry.
+- **A new boot lets the boot recovery finish; the idle gate does not race ahead.** A new process no longer starts polling the restart request an earlier boot left behind; from the very first step of the recovery pass (while the plan is still being computed) a tick is held off — it does not disarm goals or pause teams — and the idle gate decides again only after the pass settles. A request queued but never executed and still fresh is taken over and carried on by the boot recovery; a hot reload still re-arms polling at activation.
+- **Resuming a team waits up to 30 seconds, and a timeout is not reported as failure.** The resume call asks for its own 30-second budget; after a timeout or abort it is never re-sent. Instead the pass checks what the host itself wrote to the team file to prove this resume landed: status back to running, revision strictly greater than before the attempt, and a new resume request id. Timestamps are no longer evidence (a mere refresh could make it a false success); only still-unconfirmed after the full wait is reported as failed.
+- **A confirmed pause is not shown as pausing again.** A later poll's `pausing` stamp in the same round no longer overwrites the confirmed state and time; a new round can still record freshly and is never blocked by the previous one.
+- **Bounded recovery history, meaningful counters.** The recovery ledger keeps at most 200 records and drops anything older than 7 days; records carry a boot id and only this boot's recovery protects a conversation's entry from housekeeping. A session is dropped only after three consecutive "not found" refusals from the host, and any successful recovery resets that count (three in a row, not three in a lifetime).
+- **Older bugs fixed along the way.** Several blocks of recovery records in older state files could not be read back (a missing brace made them run only for files carrying a certain field); boot-record fields were dropped as unknown on every boot with a false "checkpoint needs repair" warning; duplicate skip-reason lines are merged into one without losing different reasons; stale "interrupted" marks on subagent sessions are cleared; and "the continuation message went out but the goal lookup failed" now counts as recovered.
+- **Every `ourPauseIntents` row carries a `confirmed` boolean.** It says whether that pause was really confirmed, separate from the top-level status (which may since say `failed/stale-pausing`), so callers no longer misread the state.
+
 ## 1.2.5 — 2026-12-13
 
 ### 一、子代理发起的重启，现在算在它所属的那条会话头上

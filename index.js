@@ -69,7 +69,10 @@ import {
   RESTART_BYSTANDER_REASON,
   markRunning,
   noteSessionEvent,
+  bootInvolvedOf,
   parkedRecord,
+  pauseClaimOf,
+  pauseClaimStillValid,
   pendingSourceOf,
   pruneSessions,
   processNeedsOf,
@@ -92,6 +95,8 @@ import {
   clearRestartPhase,
   stalledBlockerDetails,
   stalledSummary,
+  SUBAGENT_OWNED_MARKER,
+  SUBAGENT_OWNER_REASON,
   stampResumedGoal,
   willBeResumed,
   writeState,
@@ -296,6 +301,10 @@ import {
   createAgentTeamsParticipant,
   normalizeAgentTeamsResume,
   resolveWorkspaceDirs,
+  workspaceKey,
+  knownTeamWorkspaces,
+  rememberTeamWorkspaces,
+  TEAM_WORKSPACES_FILE,
 } from './lib/agent-teams-recovery.js'
 import { detectAgentTeams } from './lib/agent-teams-presence.js'
 import { pauseBlockingTeams, describeTeamShape, readTeamsUnder } from './lib/team-pause.js'
@@ -303,6 +312,7 @@ import { createHostAuth, tokenFromAccessFile } from './lib/host-auth.js'
 import {
   PAUSE_STATES,
   convergePauseLedger,
+  ourPauseIntents,
   pausedByThisRestart,
   stampPausedTeam,
   waitForPauseWork,
@@ -953,7 +963,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.2.5'
+const PLUGIN_VERSION_FALLBACK = '1.2.6'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -5947,13 +5957,99 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
     })
     return hostAuthCache
   }
-  const hostPost = (routePath, body) => hostAuth().post(routePath, body)
+  // The third argument is the per-call budget of ONE route (t59, B): the team
+  // resume route can take longer than the 5 s default, and the caller says so.
+  const hostPost = (routePath, body, options) => hostAuth().post(routePath, body, options)
   /** THE IN-FLIGHT PAUSE (t41): awaited before the process is replaced. */
+  // THE TEAMS THIS PLUGIN PAUSED ITSELF, WITH THEIR CAPTAINS (2026-12-15, t46):
+  // a goal the host flipped to `paused` moments after OUR pause is ours to give
+  // back; a `paused` goal with no such pause behind it is the user's. One
+  // definition, shared by the boot recovery and the manual one.
+  const pausedTeamsForOwnership = () => {
+    try {
+      // THE ONE INTENT READER, SCOPED TO THIS BOOT (t53, M6): the intents of this
+      // boot's generation and of the one right before it (the cycle whose restart
+      // this boot performs - field: intent gen 1265, boot gen 1266). The goal side
+      // and the team side both read from here.
+      return ourPauseIntents(stateFile, { generation: Number.isFinite(runtime.state.generation) ? runtime.state.generation : null })
+        // OLD RECORDS CARRY NO CAPTAIN (t51, M4): the pausing stamp used to write
+        // only the team id. The team file still knows who its captain is - the
+        // ledger says WE paused it, the team says whose goal that pause flipped.
+        .map((item) => (item.sessionId !== '' ? item : { ...item, sessionId: captainOfTeamUnderAny(item.teamId) ?? '' }))
+        .filter((item) => item.sessionId !== '')
+    } catch {
+      return []
+    }
+  }
   let pendingPauseWork = null
+  // ALL THE WORKSPACES THIS PLUGIN KNOWS (2026-12-15, t45): the live sources —
+  // the workspace service's roots and the conversations that are running now —
+  // PLUS the workspaces a team file was ever found in (on disk, so it survives
+  // the restart that takes the conversations away). The scan is bounded by
+  // construction: one `<ws>/.agent-teams/*/team.json` read per root.
+  const teamWorkspaceFile = path.join(path.dirname(stateFile), TEAM_WORKSPACES_FILE)
+  const allWorkspaceDirs = () => {
+    const out = []
+    const seen = new Set()
+    for (const dir of [...resolveWorkspaceDirs(ctx), ...knownTeamWorkspaces(teamWorkspaceFile)]) {
+      const key = workspaceKey(dir)
+      if (key === '' || seen.has(key)) continue
+      seen.add(key)
+      out.push(dir)
+    }
+    return out
+  }
+  const rememberWorkspacesWithTeams = (dirs) => {
+    const found = []
+    for (const dir of Array.isArray(dirs) ? dirs : []) {
+      try {
+        if (readTeamsUnder(dir).length > 0) found.push(dir)
+      } catch {
+        /* a workspace that cannot be read now is not remembered now */
+      }
+    }
+    if (found.length > 0) rememberTeamWorkspaces(teamWorkspaceFile, found)
+  }
+  // WHO CAPTAINS THIS TEAM (t51, M4): readTeamsUnderAny returns ids only, and the
+  // pausing stamp needs the captain's session id (ownership of a paused goal).
+  const captainOfTeamUnderAny = (teamId) => {
+    for (const dir of allWorkspaceDirs()) {
+      for (const team of readTeamsUnder(dir)) {
+        const shape = describeTeamShape(team)
+        if (shape.teamId === String(teamId)) return shape.captainSessionId !== '' ? shape.captainSessionId : null
+      }
+    }
+    return null
+  }
+  // THE CAPTAIN'S GOAL AS IT IS RIGHT NOW, WHEN WE PAUSE ITS TEAM (t53, M8).
+  // The host's goal revision counts every durable mutation (dsh-goal GoalRef);
+  // this snapshot is what lets the boot later tell "the host refreshed the
+  // timestamp" (same revision) from "the user paused it again" (more revisions
+  // than our pause can explain).
+  const goalSnapshotFor = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return null
+    try {
+      const live = liveGoalOf(ctx, sessionId)
+      const recorded = state.sessions && state.sessions[sessionId] && state.sessions[sessionId].goal
+      const src = isPlainObject(live) && typeof live.phase === 'string' ? { goal: live, source: 'live' } : (isPlainObject(recorded) ? { goal: recorded, source: 'recorded' } : null)
+      if (src === null) return null
+      const g = src.goal
+      const goalId = typeof g.id === 'string' ? g.id : (typeof g.goalId === 'string' ? g.goalId : null)
+      const revision = Number.isFinite(Number(g.revision)) ? Number(g.revision) : (Number.isFinite(Number(g.goalRevision)) ? Number(g.goalRevision) : null)
+      const snap = { at: Date.now(), source: src.source }
+      if (goalId !== null) snap.goalId = goalId
+      if (typeof g.phase === 'string') snap.phase = g.phase
+      if (revision !== null) snap.revision = revision
+      if (Number.isFinite(Number(g.updatedAt))) snap.updatedAt = Number(g.updatedAt)
+      return snap
+    } catch {
+      return null
+    }
+  }
   const readTeamsUnderAny = (blockingIds) => {
     const blocking = new Set(blockingIds.map(String))
     const found = []
-    for (const dir of resolveWorkspaceDirs(ctx)) {
+    for (const dir of allWorkspaceDirs()) {
       for (const team of readTeamsUnder(dir)) {
         const shape = describeTeamShape(team)
         if (shape.teamId !== '' && blocking.has(shape.captainSessionId) && !shape.halted && shape.phase !== 'staged') found.push(shape.teamId)
@@ -7621,7 +7717,16 @@ const titleOfSummary = (item) => {
     // as `succeeded`, whatever it said before: the new instance is the proof.
     if (merged && merged.result === RESTART_RESULTS.OK) {
       try {
-        const request = state.restart || lastRestartRequest || null
+        const onDisk = (() => { try { return readRestartRequestRecord(stateDirOf()) } catch { return null } })()
+        const raw = state.restart || lastRestartRequest || onDisk || null
+        const request = isPlainObject(raw)
+          ? {
+              ...raw,
+              requesters: Array.isArray(raw.requesters)
+                ? raw.requesters.map((item) => (typeof item === 'string' ? { sessionId: item } : item)).filter((item) => isPlainObject(item) && typeof item.sessionId === 'string')
+                : [],
+            }
+          : null
         recordRestartRequestFate(RESTART_REQUEST_STATES.SUCCEEDED, {
           reason: 'the new instance came up and verified the restart',
           by: 'boot-recovery',
@@ -9762,8 +9867,47 @@ const titleOfSummary = (item) => {
    *
    * @returns {{ armed: boolean, why: string }}
    */
+  /**
+   * IS THE BOOT RECOVERY OF THIS NEW PROCESS STILL THE OWNER OF THE PERSISTED REQUEST?
+   * (t59, A — the gen 1272 field reading.)
+   *
+   * A new process inherits the checkpoint of the old one, including a
+   * `state.restart` that the old instance already began to carry out. The BOOT
+   * RECOVERY PASS owns that request now: it settles it at its end (keep → start
+   * polling; drop → nothing is left). Until it has reported — `runtime.recovery`
+   * is set by apply() when the pass ends, or when the recovery is switched off —
+   * the idle gate must not run: the field showed the poller disarm and pause the
+   * very team the recovery was bringing back, 11 s after bootStartedAt.
+   */
+  const bootRecoveryPending = () => {
+    if (runtime.isNewBoot !== true) return false
+    // The pass has reported (ran:true) or the recovery is switched off (ran:false).
+    if (runtime.recovery !== null && runtime.recovery !== undefined) return false
+    // Only a pass that was really SCHEDULED (apply() armed runtime.recoverTimer)
+    // owns the inherited request; a runtime built without the boot pass has none.
+    return runtime.recoverTimer !== undefined && runtime.recoverTimer !== null
+  }
+
+  /**
+   * The boot recovery pass of THIS new process is running right now (t59, A;
+   * widened in t61 to its very first moment).
+   *
+   * t59 read only `state.phase === 'recovering'`, which recoverAfterRestart
+   * sets AFTER bootRecoveryPlan. Before that setPhase the pass has already
+   * begun (the adoption and the plan are running) and the phase is still the
+   * persisted one — a tick landing in that window was not held back. So the
+   * pass raises `runtime.recoveryInFlight` at its entry, and the gate is shut
+   * from that instant until the pass has returned/settled.
+   */
+  const recoveryPassRunning = () => runtime.isNewBoot === true
+    && runtime.recovery == null
+    && (runtime.recoveryInFlight === true || state.phase === 'recovering')
+
   const rearmPendingRestart = () => {
     if (disposed) return { armed: false, why: 'disposed' }
+    // A NEW PROCESS: the boot recovery settles the persisted request (its keep
+    // branch starts this very poller; its drop branch leaves nothing to poll).
+    if (bootRecoveryPending()) return { armed: false, why: 'boot-recovery-takes-over' }
     if (state.restart) {
       startPolling()
       return { armed: true, why: 'request-pending' }
@@ -10331,6 +10475,13 @@ const titleOfSummary = (item) => {
   /** One decision tick while a restart is pending. */
   const tick = () => {
     if (disposed) return
+    // THE SECOND LINE OF DEFENCE (t59, A): while the boot recovery pass of THIS
+    // new process is RUNNING (state.phase === 'recovering', from the first step of
+    // recoverAfterRestart until it has settled the inherited request at its end),
+    // the idle gate does not run — no disarm, no team pause, no adoption of the
+    // old record. Without this the poller disarmed/re-paused the very team the
+    // recovery was bringing back (gen 1272, 11 s after bootStartedAt).
+    if (recoveryPassRunning()) return { disarmed: [], reported: [], skipped: 'boot-recovery-running' }
     // THE HAND-OVER (2026-12-08): the record an instance left behind when the
     // hot reload replaced it is taken over HERE - the tick is the check point
     // of the running instance.
@@ -10435,10 +10586,16 @@ const titleOfSummary = (item) => {
       // WRITTEN BEFORE IT IS ATTEMPTED (t41, answer B): if the process dies in the
       // same instant, the disk already says which teams this cycle went after.
       for (const team of readTeamsUnderAny(blockingIds)) {
-        stampPausedTeam(stateFile, team, { generation: Number.isFinite(state.restart?.generation) ? state.restart.generation : null, status: PAUSE_STATES.PAUSING })
+        // THE CAPTAIN IS WRITTEN ON THE VERY FIRST STAMP (t51, M4): the pausing
+        // record is often the only one left (the host never confirms), and
+        // without the captain nobody can tell whose goal our pause flipped.
+        const captain = captainOfTeamUnderAny(team)
+        const snapshot = captain !== null ? goalSnapshotFor(captain) : null
+        stampPausedTeam(stateFile, team, { generation: Number.isFinite(state.restart?.generation) ? state.restart.generation : null, status: PAUSE_STATES.PAUSING, ...(captain !== null ? { sessionId: captain } : {}), ...(snapshot !== null ? { goalSnapshot: snapshot } : {}) })
       }
+      const pauseDirs = allWorkspaceDirs()
       pendingPauseWork = pauseBlockingTeams({
-        dirs: resolveWorkspaceDirs(ctx),
+        dirs: pauseDirs,
         blockingSessionIds: blockingIds,
         generation: Number.isFinite(state.restart?.generation) ? state.restart.generation : null,
         pausedForCycle: pausedTeamsForCycle,
@@ -10446,10 +10603,18 @@ const titleOfSummary = (item) => {
         fetchImpl: typeof fetch === 'function' ? fetch : null,
       }).then(({ paused, failed }) => {
         pendingPauseWork = null
+        // WHICHEVER WORKSPACE HELD A TEAM IS NOW A KNOWN ONE (t45).
+        rememberWorkspacesWithTeams(pauseDirs)
         // THE RECORD IS WHAT MAKES THE RECOVERY WORK (t40): pausing refreshes the
         // team record, so the time rule alone would say "not interrupted".
         for (const item of paused) {
-          stampPausedTeam(stateFile, item.teamId, { generation: item.generation, at: item.pausedAt, status: PAUSE_STATES.PAUSED })
+          // THE SNAPSHOT IS RE-TAKEN AFTER THE PAUSE LANDED (t53, M8): the host
+          // usually flips the captain's goal to paused within the same second; if
+          // it already did, the snapshot records paused at its new revision. If
+          // not, the snapshot from the PAUSING stamp stays (active at R, which
+          // allows the one transition to R+1).
+          const fresh = goalSnapshotFor(item.sessionId)
+          stampPausedTeam(stateFile, item.teamId, { generation: item.generation, at: item.pausedAt, status: PAUSE_STATES.PAUSED, sessionId: item.sessionId, ...(fresh !== null ? { goalSnapshot: fresh } : {}) })
           log.info('paused the team that was holding the restart up', { teamId: item.teamId })
         }
         for (const item of failed) {
@@ -11466,6 +11631,13 @@ const titleOfSummary = (item) => {
      */
     recovery: null,
     /**
+     * THE BOOT RECOVERY PASS IS RUNNING RIGHT NOW (t61, A window): true from the
+     * first line of recoverAfterRestart (the plan is still being computed and
+     * state.phase is NOT yet 'recovering') until the pass has settled and
+     * returned. Cleared by the pass itself and by apply()'s then/catch.
+     */
+    recoveryInFlight: false,
+    /**
      * The durable record of the last restart (the snapshot that was taken and
      * the verdict of the instance that came up).
      */
@@ -11528,6 +11700,7 @@ const titleOfSummary = (item) => {
      */
     effectiveSettleMs,
     executeRestart,
+    pausedTeamsForOwnership,
     rearmPendingRestart,
     /**
      * THE HAND-OVER (2026-12-08): an instance that the hot reload replaced
@@ -11736,7 +11909,7 @@ const titleOfSummary = (item) => {
       // A MANUAL RECOVERY MUST NOT WAKE A STOPPED GOAL EITHER (2026-11-11):
       // the same guard as the boot adoption — a goal the user paused stays
       // paused, however the recovery was asked for.
-      const pending = recoverableSessions(state, { getGoal: (sessionId) => liveGoalOf(ctx, sessionId) }).filter((entry) => (
+      const pending = recoverableSessions(state, { getGoal: (sessionId) => liveGoalOf(ctx, sessionId), pausedTeams: runtime.pausedTeamsForOwnership() }).filter((entry) => (
         target === null ? true : String(entry.sessionId) === target
       ))
       if (pending.length === 0 && target !== null) {
@@ -12001,7 +12174,18 @@ async function recoverSession(ctx, runtime, entry, config) {
     // silently drops the message of a user whose turn was cut short. There is
     // no field evidence for which way to lean, so the snapshot is trusted and
     // the cost is paid on the visible side.
-    if (shouldStayQuiet({ goal: entry.goal, source: pendingSourceOf(state, sessionId) })) {
+    // THE ADOPTION'S VERDICT COMES FIRST (t54, H6): when the goal is quiet because
+    // OUR own team pause flipped it, the recorded phase is not "the user stopped
+    // it". This early gate runs for a session that is NOT live yet — the very
+    // state a captain is in at boot — so it must let the goal through to the
+    // resolveAgent → goals.resume path below, or it would silence it for ever.
+    // (t55, H8) the claim is an EVIDENCE object; its validity is re-checked below,
+    // against the live goal and the ledger as this boot reads it. Here it only
+    // lets the session reach that check instead of being silenced on its recorded
+    // phase alone.
+    const claimedPausedRecorded = pauseClaimOf(entry) !== null
+      && typeof (entry.goal && entry.goal.goalId) === 'string' && entry.goal.goalId !== ''
+    if (!claimedPausedRecorded && shouldStayQuiet({ goal: entry.goal, source: pendingSourceOf(state, sessionId) })) {
       entry.pendingResume = false
       entry.running = false
       entry.interrupted = false
@@ -12053,7 +12237,10 @@ async function recoverSession(ctx, runtime, entry, config) {
           entry.running = false
           entry.interrupted = false
           entry.lastResumeError = null
-          noteRecovery(state, sessionId, 'resume-via-prompt', `sessionController.prompt (${controllerPath})`)
+          // A SUCCESS ENDS THE RUN OF CONSECUTIVE REFUSALS (t57, F6): the zombie
+        // counter counts refusals IN A ROW; a session that came back starts at 0.
+        entry.resumeGoneAttempts = null
+        noteRecovery(state, sessionId, 'resume-via-prompt', `sessionController.prompt (${controllerPath})`)
           runtime.persist()
           log.info(`resumed ${sessionId} through sessionController.prompt (${controllerPath})`)
           return { sessionId, action: 'resume-via-prompt', detail: `sessionController.prompt (${controllerPath})`, controllerPath }
@@ -12115,8 +12302,12 @@ async function recoverSession(ctx, runtime, entry, config) {
         const refusals = (Number.isFinite(entry.resumeGoneAttempts) ? entry.resumeGoneAttempts : 0) + 1
         entry.resumeGoneAttempts = refusals
         if (refusals >= ZOMBIE_PENDING_ATTEMPTS) {
+          // TERMINAL (t56, F1): the session is dropped from the queue for good —
+          // not pending, not "interrupted", the refusal reason stays readable.
           entry.pendingResume = false
           entry.pendingSince = null
+          entry.interrupted = false
+          entry.interruptedAt = null
           entry.resumeGoneAttempts = null
           entry.lastResumeError = lastError
           pushReason(entry, SESSION_GONE_REASON)
@@ -12130,6 +12321,22 @@ async function recoverSession(ctx, runtime, entry, config) {
         runtime.persist()
         log.warn(`could not resume ${sessionId} (${refusals}/${ZOMBIE_PENDING_ATTEMPTS}):`, lastError)
         return { sessionId, action: 'gone-pending', detail: lastError, error: lastError }
+      }
+      // A SESSION THE HOST OWNS BY SUBAGENT ROUTING IS NEVER RESUMABLE (t56, F4):
+      // this is the abandon path. Giving up means giving up COMPLETELY — pending
+      // and the "interrupted" mark are cleared, and the permanent reason is kept
+      // so the next boot ignores it too (beginBoot does the same for leftovers).
+      if (typeof lastError === 'string' && lastError.includes(SUBAGENT_OWNED_MARKER)) {
+        entry.pendingResume = false
+        entry.pendingSince = null
+        entry.interrupted = false
+        entry.interruptedAt = null
+        entry.lastResumeError = lastError
+        pushReason(entry, SUBAGENT_OWNER_REASON)
+        noteRecovery(state, sessionId, 'agent-not-live', lastError)
+        runtime.persist()
+        log.warn(`could not resume ${sessionId} (owned by subagent routing; abandoned):`, lastError)
+        return { sessionId, action: 'agent-not-live', detail: lastError, error: lastError }
       }
       // Keep pendingResume: the session stays recoverable on a later boot (or a
       // later continuum_recover_now retry), but the failure is visible instead of
@@ -12152,6 +12359,7 @@ async function recoverSession(ctx, runtime, entry, config) {
       const alreadyRunning = liveStatus === 'running' || agent.idle === false
       noteRecovery(state, sessionId, 'resume-via-resolve-agent', `sessionController.resolveAgent (${controllerPath})`)
       if (alreadyRunning) {
+        entry.resumeGoneAttempts = null
         noteRecovery(state, sessionId, 'already-live', 'the host had already revived this session when the recovery looked')
         runtime.persist()
         return { sessionId, action: 'already-live', detail: 'the session was already live', controllerPath }
@@ -12161,6 +12369,15 @@ async function recoverSession(ctx, runtime, entry, config) {
   }
   if (!agent) {
     entry.lastResumeError = 'resolveAgent returned no agent'
+    // A KNOWN CHILD IS ABANDONED HERE TOO (t56, F4): no agent AND already owned by
+    // subagent routing -> not pending, not interrupted; the reason stays readable.
+    const knownChild = Array.isArray(entry.reasons) && entry.reasons.includes(SUBAGENT_OWNER_REASON)
+    if (knownChild) {
+      entry.pendingResume = false
+      entry.pendingSince = null
+      entry.interrupted = false
+      entry.interruptedAt = null
+    }
     noteRecovery(state, sessionId, 'agent-not-live', entry.lastResumeError)
     runtime.persist()
     return { sessionId, action: 'agent-not-live', detail: entry.lastResumeError, error: entry.lastResumeError }
@@ -12199,7 +12416,57 @@ async function recoverSession(ctx, runtime, entry, config) {
   const pendingSource = pendingSourceOf(state, sessionId)
   const disarmed = disarmedRecord(state, sessionId)
   const legacyParked = parkedRecord(state, sessionId)
-  if (shouldStayQuiet({ goal, source: pendingSource }) || shouldStayQuiet({ goal: entry.goal, source: pendingSource })) {
+  // A GOAL THE ADOPTION GAVE BACK BECAUSE *OUR* TEAM PAUSE PAUSED IT (t54, H6).
+  // The adoption already decided ownership ("this quiet is our own pause"); this
+  // pass must not reach the opposite verdict one step later ("the user stopped
+  // this goal") and must actually give the paused goal back through the host.
+  // THE CLAIM IS EVIDENCE AND IS RE-CHECKED RIGHT HERE (t55, H8): the adoption of
+  // THIS boot wrote { teamId, generation, at, goalId, goalRevision } into the
+  // entry. Before acting on it we ask the ledger again — as this boot reads it
+  // (ourPauseIntents of the current generation) — whether that team still is one
+  // of OUR pause intents in scope and still attributes this goal. A claim left
+  // over from an earlier boot (ledger gone / out of scope / disarm record expired)
+  // must never override the user's pause.
+  const pauseClaim = pauseClaimOf(entry)
+  const pauseClaimPresent = pauseClaim !== null || entry.goalPausedByUs === true || (entry.goalPausedByUs !== null && typeof entry.goalPausedByUs === 'object')
+  const pauseClaimIntact = pauseClaim !== null
+    && typeof (entry.goal && entry.goal.goalId) === 'string' && entry.goal.goalId !== ''
+    && goal !== null && typeof goal === 'object'
+    && goal.id === pauseClaim.goalId
+    && goal.phase === 'paused'
+  let pauseClaimValid = false
+  if (pauseClaimIntact) {
+    let intentsNow = []
+    try {
+      intentsNow = typeof runtime.pausedTeamsForOwnership === 'function' ? runtime.pausedTeamsForOwnership() : []
+    } catch {
+      intentsNow = []
+    }
+    pauseClaimValid = pauseClaimStillValid(pauseClaim, intentsNow, sessionId, goal, entry.goal, {
+      currentGeneration: Number.isFinite(state.generation) ? state.generation : null,
+    })
+  }
+  if (pauseClaimPresent && !pauseClaimValid) {
+    const livePhase = goal && typeof goal === 'object' ? goal.phase : undefined
+    const recordedPhase = entry.goal && typeof entry.goal === 'object' ? entry.goal.phase : undefined
+    const quiet = livePhase === 'paused' || recordedPhase === 'paused'
+    if (quiet) {
+      // THE EVIDENCE NO LONGER HOLDS: the goal stays exactly as it is — quiet.
+      // Not pending for ever: the claim is dropped and the reason is readable.
+      entry.goalPausedByUs = false
+      entry.pendingResume = false
+      entry.running = false
+      entry.interrupted = false
+      noteRecovery(state, sessionId, 'pause-claim-expired', 'the pause evidence is no longer in this boot\'s pause ledger (or names another goal): the goal stays quiet')
+      runtime.persist()
+      log.info(`session ${sessionId} keeps quiet: its pause claim did not survive the re-check`)
+      return { sessionId, action: 'pause-claim-expired', detail: 'the pause evidence is no longer in this boot\'s pause ledger (or names another goal): the goal stays quiet' }
+    }
+    // the goal is not quiet any more (e.g. active again) — just drop the stale claim
+    entry.goalPausedByUs = false
+  }
+  const ownedPaused = pauseClaimValid
+  if (!ownedPaused && (shouldStayQuiet({ goal, source: pendingSource }) || shouldStayQuiet({ goal: entry.goal, source: pendingSource }))) {
     // WHY THIS SESSION IS LEFT ALONE, IN FULL (2026-11-13).
     //
     // The old line said only "its goal was stopped on purpose" — which is
@@ -12290,6 +12557,17 @@ async function recoverSession(ctx, runtime, entry, config) {
     pluginOwnedResume = true
   }
 
+  // (0b) THE GOAL OUR OWN TEAM PAUSE FLIPPED TO `paused` (t54, H6): the adoption
+  // claimed it (`entry.goalPausedByUs`) because our pause is what stopped it. The
+  // host's goals.resume is the door back for a paused goal — dsh-goal resume:
+  // resumable phases are active|paused|blocked, and it commits active+armed (a
+  // stale revision, a complete goal or an exhausted round budget throws, which the
+  // catch below reports as goal-rearm-failed — never silently).
+  if (resumeAction === null && ownedPaused) {
+    resumeAction = 'resume-paused-by-us-goal'
+    pluginOwnedResume = true
+  }
+
   // (1) The goal THIS plugin disarmed before the restart: it is still durably
   // `active` and only its activation is `disarmed`, so re-arming it with its
   // current revision lets the goal round driver continue the work.
@@ -12326,7 +12604,9 @@ async function recoverSession(ctx, runtime, entry, config) {
       entry.running = false
       entry.interrupted = false
       entry.lastResumeError = null
+      entry.goalPausedByUs = false
       entry.goal = { goalId: goal.id, goalRevision: goal.revision + 1, phase: 'active' }
+      entry.resumeGoneAttempts = null
       noteRecovery(state, sessionId, resumeAction, `goal ${goal.id} is armed again`)
       runtime.persist()
       log.info(`${resumeAction}: goal ${goal.id} of session ${sessionId} is armed again; the goal round driver continues the work`)
@@ -12372,7 +12652,7 @@ async function recoverSession(ctx, runtime, entry, config) {
           const detail = `goal ${goal.id} could not be given back: ${resumeError}`
           noteRecovery(state, sessionId, 'goal-rearm-failed', detail)
           runtime.persist()
-          log.warn(`the goal ${goal.id} of session ${sessionId} was taken away by this plugin (${pluginDisarm.reason}) and could not be given back:`, resumeError)
+          log.warn(`the goal ${goal.id} of session ${sessionId} was taken away by this plugin (${(pluginDisarm && pluginDisarm.reason) || 'paused by our own team pause'}) and could not be given back:`, resumeError)
           return { sessionId, action: 'goal-rearm-failed', detail, error: resumeError }
         }
       }
@@ -12395,6 +12675,7 @@ async function recoverSession(ctx, runtime, entry, config) {
         live = null
       }
       if (live) {
+        entry.resumeGoneAttempts = null
         noteRecovery(state, sessionId, 'already-live', 'the host had already revived this session before the recovery pass looked')
         runtime.persist()
         return { sessionId, action: 'already-live', detail: 'the session was already live' }
@@ -12455,6 +12736,9 @@ async function recoverSession(ctx, runtime, entry, config) {
     runtime.persist()
     return { sessionId, action: 'prompt-failed', detail }
   }
+  // THE CONTINUATION MESSAGE WENT OUT: the session is back, the run of
+  // consecutive refusals is over (t57, F6).
+  entry.resumeGoneAttempts = null
   entry.pendingResume = false
   entry.running = false
   entry.interrupted = false
@@ -12630,6 +12914,10 @@ function liveGoalOf(ctx, sessionId) {
 async function recoverAfterRestart(ctx, runtime, config) {
   const log = runtime.log
   const state = runtime.state
+  // THE PASS HAS BEGUN (t61, A): from here on — including while the plan is
+  // still being computed and state.phase is not yet 'recovering' — the idle
+  // gate must stand back (recoveryPassRunning reads this flag).
+  runtime.recoveryInFlight = true
   // THE LIVE GOAL OF A SESSION, or undefined when it cannot be read.
   //
   // It is the freshest source of "did the user stop this goal?": the goal the
@@ -12670,6 +12958,7 @@ async function recoverAfterRestart(ctx, runtime, config) {
   // disarm the guard that protects the entries of the sessions it woke.
   snapshotBootHandover(state, Date.now())
   const plan = bootRecoveryPlan(state, {
+    pausedTeams: runtime.pausedTeamsForOwnership(),
     resumeOnBoot: config.resumeOnBoot,
     limit: config.maxSessions,
     now: Date.now(),
@@ -12678,6 +12967,7 @@ async function recoverAfterRestart(ctx, runtime, config) {
   })
   if (!plan.recover) {
     setPhase(state, 'idle')
+    runtime.recoveryInFlight = false
     // NOT "a pending restart was consumed by this boot": that is only true when
     // the old instance had started it. See settlePendingRestartOnBoot.
     settlePendingRestartOnBoot(runtime)
@@ -12705,13 +12995,11 @@ async function recoverAfterRestart(ctx, runtime, config) {
   // WHO THIS BOOT IS ABOUT (2026-12-14, t32): the cycle's requesters plus every
   // candidate the plan named. The recovery answers for each of them; `nothing` is
   // reserved for sessions that are not in here.
-  runtime.bootInvolved = new Set(
-    [
-      ...plan.sessions.map((entry) => String(entry.sessionId)),
-      ...(Array.isArray(state?.restartHandover?.requesters) ? state.restartHandover.requesters.map(String) : []),
-      ...(Array.isArray(state?.bootHandover?.requesters) ? state.bootHandover.requesters.map(String) : []),
-    ].filter(Boolean),
-  )
+  // WHO THIS BOOT IS ABOUT — ONE PLACE (t58, F9): the plan's candidates, the live
+  // requesters, and the boot's own handover snapshot (only when it was taken by
+  // THIS boot — bootHandover.bootId === state.bootId; a snapshot of an earlier
+  // boot names nobody here).
+  runtime.bootInvolved = bootInvolvedOf(state, plan.sessions.map((entry) => String(entry.sessionId)))
   setPhase(state, 'recovering')
   persistSafely(runtime)
   log.info('recovering after restart:', {
@@ -12724,6 +13012,9 @@ async function recoverAfterRestart(ctx, runtime, config) {
   // is left: one coalesced restart can leave more pending sessions than a single
   // batch, and every requester must be woken in THIS boot, not the next one.
   const results = []
+  // WHAT HAS BEEN PROCESSED SO FAR (t52, M3): if the pass throws half-way (or the
+  // process dies), the announcement must still be able to say what was done.
+  runtime.recoveryProgress = results
   const batchSize = Math.max(1, Number.isFinite(config.maxSessions) ? Math.trunc(config.maxSessions) : 4)
   const maxBatches = 5
   const batchDelayMs = Number.isFinite(config.recoveryBatchDelayMs) ? config.recoveryBatchDelayMs : 1200
@@ -12736,7 +13027,7 @@ async function recoverAfterRestart(ctx, runtime, config) {
     // session would never be tried.
     const pending = withRequesterCandidates(state, {
       recover: true,
-      sessions: recoverableSessions(state, { getGoal }),
+      sessions: recoverableSessions(state, { getGoal, pausedTeams: runtime.pausedTeamsForOwnership() }),
     }, plan.requestersAdded ?? []).sessions
       .filter((entry) => !attempted.has(entry.sessionId))
       .slice(0, batchSize)
@@ -12747,14 +13038,16 @@ async function recoverAfterRestart(ctx, runtime, config) {
     for (const entry of pending) {
       attempted.add(entry.sessionId)
       try {
-        results.push(await recoverSession(ctx, runtime, entry, config))
+        // THE ACTION TIME IS STAMPED HERE, WHEN THE ACTION IS OVER (t53, M10).
+        const item = await recoverSession(ctx, runtime, entry, config)
+        results.push(isPlainObject(item) ? { ...item, at: Date.now() } : item)
       } catch (error) {
         log.warn(`recovery failed for ${entry.sessionId}:`, String(error))
-        results.push({ sessionId: entry.sessionId, action: 'threw' })
+        results.push({ sessionId: entry.sessionId, action: 'threw', at: Date.now() })
       }
     }
     // Pause between batches so the resumed turns can start before the next wave.
-    if (batch + 1 < maxBatches && recoverableSessions(state, { getGoal }).some((entry) => !attempted.has(entry.sessionId))) {
+    if (batch + 1 < maxBatches && recoverableSessions(state, { getGoal, pausedTeams: runtime.pausedTeamsForOwnership() }).some((entry) => !attempted.has(entry.sessionId))) {
       await recoveryDelay(batchDelayMs)
     }
   }
@@ -12790,11 +13083,11 @@ async function recoverAfterRestart(ctx, runtime, config) {
     }
     if (live) {
       noteRecovery(state, sessionId, 'already-live', 'the host had already revived this session when the recovery looked')
-      results.push({ sessionId, action: 'already-live', detail: 'the session was already live' })
+      results.push({ sessionId, action: 'already-live', detail: 'the session was already live', at: Date.now() })
       continue
     }
     noteRecovery(state, sessionId, 'not-attempted', 'the recovery pass did not reach this session (its batch budget was used up)')
-    results.push({ sessionId, action: 'not-attempted', detail: 'the recovery pass did not reach this session' })
+    results.push({ sessionId, action: 'not-attempted', detail: 'the recovery pass did not reach this session', at: Date.now() })
   }
   persistSafely(runtime)
 
@@ -12813,7 +13106,7 @@ async function recoverAfterRestart(ctx, runtime, config) {
     now: Date.now(),
     maxAgeMs: 7 * 24 * 60 * 60 * 1000,
   })
-  const leftover = recoverableSessions(state, { getGoal })
+  const leftover = recoverableSessions(state, { getGoal, pausedTeams: runtime.pausedTeamsForOwnership() })
   if (leftover.length > 0) {
     log.warn('recovery left sessions pending after the batch cap; they stay checkpointed for the next boot', {
       pending: leftover.map((entry) => entry.sessionId),
@@ -12822,6 +13115,8 @@ async function recoverAfterRestart(ctx, runtime, config) {
     })
   }
   persistSafely(runtime)
+  // THE PASS IS OVER (t61, A): the gate may decide again.
+  runtime.recoveryInFlight = false
   log.info('recovery finished:', results)
   // THE TWO LISTS OF THE ANNOUNCEMENT (2026-12-13, step 5): the sessions the
   // recovery was ABOUT, and the ones it really brought back. The rule that
@@ -19012,8 +19307,14 @@ export function apply(ctx, rawConfig, options = {}) {
         mode: () => config.agentTeamsResume,
         // WHEN THIS PROCESS STARTED (t30): the line between "cut off by the
         // restart" and "written after it".
-        pausedTeams: () => pausedByThisRestart(stateFile).map((teamId) => ({ teamId })),
-        authPost: (routePath, body) => runtime.hostPost(routePath, body),
+        pausedTeams: () => pausedByThisRestart(runtime.stateFile, { generation: Number.isFinite(runtime.state.generation) ? runtime.state.generation : null }).map((teamId) => ({ teamId })),
+        // THE WORKSPACES THIS PLUGIN HAS SEEN TEAMS IN (t45): read from disk, so a
+        // restart that leaves only one conversation alive still looks in all of them.
+        // NOT a createRuntime local (t54): apply() has no `teamWorkspaceFile` in
+        // scope — read it from the RUNTIME, like every other runtime fact here.
+        knownWorkspaces: () => knownTeamWorkspaces(path.join(path.dirname(runtime.stateFile), TEAM_WORKSPACES_FILE)),
+        rememberWorkspaces: (dirs) => rememberTeamWorkspaces(path.join(path.dirname(runtime.stateFile), TEAM_WORKSPACES_FILE), dirs),
+        authPost: (routePath, body, options) => runtime.hostPost(routePath, body, options),
         bootAt: () => {
           try {
             return Number(runtime.state.bootStartedAt) || null
@@ -19101,7 +19402,33 @@ export function apply(ctx, rawConfig, options = {}) {
     // file. `last-recovery.json` is what a reader opens first.
     const wake = isPlainObject(runtime.state.bootWake) ? runtime.state.bootWake : null
     try {
-      return await recoveryBus.broadcast(payload, { extra: wake === null ? {} : { bootWake: wake } })
+      // EVERY CANDIDATE'S RESULT GOES INTO THE RECORD (t47): the recovery's
+      // evidence used to live only on the session entry, and the entry of the
+      // requester was rebuilt blank by the next turn - the boot then could not
+      // say what it had done with the very session that asked for the restart.
+      const processed = Array.isArray(outcome.recovered) && outcome.recovered.length > 0
+        ? outcome.recovered
+        : (Array.isArray(runtime.recoveryProgress) ? runtime.recoveryProgress : [])
+      // WHEN THE ACTION HAPPENED, NOT WHEN IT WAS ANNOUNCED (t53, M10): the result
+      // carries its own action time (set when recoverSession returned); when it
+      // does not, the recovery ledger's `at` for the SAME action is the moment
+      // noteRecovery wrote it; only then the announcement time.
+      const ledgerNow = isPlainObject(runtime.state.recoveryLedger) ? runtime.state.recoveryLedger : {}
+      const results = processed.map((item) => {
+        const sessionId = String((item && item.sessionId) || '')
+        const action = item && typeof item.action === 'string' ? item.action : null
+        const detail = item && typeof item.detail === 'string' ? item.detail : null
+        const itemAt = item && Number.isFinite(item.at) ? item.at : null
+        const rec = sessionId !== '' && Object.prototype.hasOwnProperty.call(ledgerNow, sessionId) ? ledgerNow[sessionId] : null
+        const ledgerAt = isPlainObject(rec) && rec.action === action && Number.isFinite(rec.at) ? rec.at : null
+        return { sessionId, action, detail, at: itemAt ?? ledgerAt ?? Date.now() }
+      }).filter((item) => item.sessionId !== '')
+      // THE FAILURE ITSELF IS A RESULT (t52, M3): a pass that threw after handling
+      // some sessions used to be announced with an EMPTY results list.
+      if (typeof outcome.threw === 'string' && outcome.threw !== '') {
+        results.push({ sessionId: '(recovery-pass)', action: 'threw', detail: outcome.threw.slice(0, 500), at: Date.now() })
+      }
+      return await recoveryBus.broadcast(payload, { extra: { ...(wake === null ? {} : { bootWake: wake }), results } })
     } catch (error) {
       log.warn('the recovery could not be announced:', String(error))
       return null
@@ -19423,6 +19750,7 @@ export function apply(ctx, rawConfig, options = {}) {
       recoverAfterRestart(ctx, runtime, config)
         .then(async (outcome) => {
           runtime.recovery = { ran: true, ok: true, detail: 'the boot recovery finished' }
+          runtime.recoveryInFlight = false
           // THE SHUTDOWN INTENT IS RESTORED FIRST, exactly where it was
           // before the announcement existed: the machine goes off after
           // everything is done, and the timing of that must not depend on
@@ -19437,6 +19765,14 @@ export function apply(ctx, rawConfig, options = {}) {
         .catch(async (error) => {
           log.warn('boot recovery failed:', String(error))
           runtime.recovery = { ran: true, ok: false, detail: 'the boot recovery failed: ' + String(error) }
+          runtime.recoveryInFlight = false
+          // THE REQUEST IS NOT LOST WHEN THE PASS THROWS (t59, A): the poller is
+          // no longer started at activation for a new process, so a pass that
+          // threw before settling the inherited request must hand it back to the
+          // idle gate here (runtime.recovery is already set, so tick may run).
+          try {
+            if (runtime.state && runtime.state.restart) runtime.startPolling()
+          } catch {}
           restoreSleepIntent()
           // THE ANNOUNCEMENT HAPPENS EVEN WHEN THE RECOVERY FAILED (2026-12-13,
           // review F5): the contract says the recovery phase is announced
@@ -19444,7 +19780,7 @@ export function apply(ctx, rawConfig, options = {}) {
           // wait for ever because the recovery threw. The phase is over either
           // way; the payload says what came back (nothing, this time) and the
           // failure itself is in `runtime.recovery`.
-          await announceRecovery({ interruptedSessions: [], recoveredSessions: [] })
+          await announceRecovery({ interruptedSessions: [], recoveredSessions: [], threw: String(error) })
         })
         // THE VERDICT OF THE RESTART. The instance that replaced the old one
         // checks itself (listener / routes / plugin / recovery) and writes the

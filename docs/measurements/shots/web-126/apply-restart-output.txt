@@ -1,0 +1,10 @@
+{
+  "action": "restart-queued",
+  "did": "restart-queued",
+  "replaced": [],
+  "pending": [],
+  "restartReason": null,
+  "reason": "档位：restart（你指定的）：跳过重载，直接排队重启。 没有做热重载：这一档就是直接排队重启。 已排队重启，将在所有会话空闲时执行。 你报告的改动：config（这一项不参与判断，只用来对照）。 备注：web 1.2.6 真机重启实测",
+  "nextStep": "已排队重启，将在所有会话空闲时执行；这一轮先把话说完，重启之后接着说。",
+  "willResume": true
+}

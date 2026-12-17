@@ -1,0 +1,599 @@
+{
+  "ok": true,
+  "summary": "phase=running generation=79 pending=1 [session-6a9a98d7-e168-4be0-bb20-93d3624dbcf0]",
+  "stateFile": "/home/fg/.dsh/storages/dsh-autorestart/state.json",
+  "phase": "running",
+  "generation": 79,
+  "pendingRestart": false,
+  "restartRequest": {
+    "state": "cancelled",
+    "pending": false,
+    "reason": "the boot settled this request: consumed-by-boot (the previous instance had already started this restart (attempts 1))",
+    "by": "boot-recovery",
+    "at": 1797212896031,
+    "atLocal": "2026-12-14T09:48:16+08:00",
+    "requestedAt": 1797212660233,
+    "requestedAtLocal": "2026-12-14T09:44:20+08:00",
+    "waitedMs": 235798,
+    "requesters": [
+      "session-02701133-1133-406d-a99e-be8b18715739"
+    ],
+    "note": "this restart request was withdrawn; reason, who and when are in this record"
+  },
+  "processNeeds": [],
+  "lastApply": {
+    "at": 1797212660246,
+    "action": "restart-queued",
+    "did": "restart-queued",
+    "reason": "档位：restart（你指定的）：跳过重载，直接排队重启。 没有做热重载：这一档就是直接排队重启。 已排队重启，将在所有会话空闲时执行。 你没有说明改了些什么（changes 是空的）。",
+    "target": "",
+    "replaced": [],
+    "pending": [],
+    "manifestChanged": [],
+    "kind": "code",
+    "bootId": "01bac03f-9075-426d-9bbc-44e86b5fe2c8",
+    "pluginUid": null,
+    "loaderEntries": [],
+    "status": "ok",
+    "error": "",
+    "stale": true,
+    "staleReason": "boot-id"
+  },
+  "restartQueue": {
+    "pending": false,
+    "since": 1797212660233,
+    "waitedMs": 289401914,
+    "overThreshold": false,
+    "thresholdMs": 60000,
+    "gateAction": "none",
+    "gateReason": null,
+    "waitingReason": "no-restart-pending",
+    "marketInstall": {
+      "installing": false,
+      "reason": "unknown",
+      "packageName": null,
+      "phase": null,
+      "cooldownUntil": null,
+      "cooldownRemainingMs": 0,
+      "cooldownMs": 15000,
+      "probedAt": null,
+      "url": "http://127.0.0.1:5601/dsh-market/status",
+      "lastError": "http-404"
+    },
+    "blockedBy": [],
+    "blockedByName": [],
+    "quietResetBy": "agent-status",
+    "quietResetAt": 1797502058953,
+    "quietForMs": 1,
+    "settleMs": 2000,
+    "canRestartNow": false,
+    "restartNowTool": "continuum_apply",
+    "summary": "no restart is queued"
+  },
+  "gateAllow": false,
+  "quietForMs": 0,
+  "restartGate": {
+    "at": 1797212889647,
+    "action": "wait",
+    "reason": "restart-already-in-progress",
+    "blockedBy": [],
+    "externalBlockers": [],
+    "quietForMs": 28629,
+    "settleMs": 2000,
+    "queueMs": 229414,
+    "attempts": 1,
+    "quietResetBy": "none",
+    "quietResetAt": 0,
+    "quietResetSessionId": null,
+    "quietResetIsSubagent": false
+  },
+  "quietResetBy": "agent-status",
+  "quietResetAt": 1797502058953,
+  "quietResetSessionId": "session-6a9a98d7-e168-4be0-bb20-93d3624dbcf0",
+  "quietResetIsSubagent": false,
+  "watcherHygiene": {
+    "skipped": false,
+    "reason": null,
+    "removed": [],
+    "kept": [],
+    "scanned": 0,
+    "error": null
+  },
+  "backupHygiene": {
+    "skipped": false,
+    "reason": null,
+    "removed": [],
+    "kept": [
+      "2026-12-14T01-45-00-083Z",
+      "2026-12-14T04-35-49-435Z"
+    ],
+    "scanned": 2,
+    "bytes": 0,
+    "error": null,
+    "failures": []
+  },
+  "graceMs": 0,
+  "effectiveSettleMs": 2000,
+  "queuedGraceMs": 60000,
+  "blockedBy": [
+    {
+      "sessionId": "session-6a9a98d7-e168-4be0-bb20-93d3624dbcf0",
+      "reason": "running",
+      "kind": "session",
+      "label": null,
+      "name": "",
+      "parentTitle": null,
+      "parentSessionId": null,
+      "lastEventAt": 1797502062128,
+      "silentMs": 18,
+      "stalled": false
+    }
+  ],
+  "stalled": {
+    "total": 1,
+    "stalledCount": 0,
+    "stalledSessionIds": [],
+    "lastEventAt": 1797502062128,
+    "silentMs": 18,
+    "stalled": false
+  },
+  "parkedGoals": [],
+  "recovery": [
+    {
+      "sessionId": "session-770f4fea-d62b-4a5e-9d2d-8ae476ac0e6b",
+      "action": "resume-disarmed-goal",
+      "detail": "goal goal-bece41e3-179e-4c3a-911a-e3ecf6c8e314 is armed again",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-2f05f733-6d11-4195-aac5-f2059b7df207",
+      "action": "rearm-goal",
+      "detail": "goal goal-61361cc8-6678-463c-986d-ca09522f2226 is armed again",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-dd7db12c-4f0d-4cb9-8159-e2a59d4ddcb5",
+      "action": "rearm-goal",
+      "detail": "goal goal-caec970d-0793-4ffc-9ed9-5bfc45d9a77e is armed again",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-f55200ba-01af-47bd-a202-90723c0e3df5",
+      "action": "nothing",
+      "detail": "session-not-pending",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-b0ac6791-9100-4bd8-9a67-31aa7877fd92",
+      "action": "nothing",
+      "detail": "session-not-pending",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-3ec7f4bb-af82-41a2-8d3b-7461d148d53d",
+      "action": "already-live",
+      "detail": "the host had already revived this session before the recovery pass looked",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-02701133-1133-406d-a99e-be8b18715739",
+      "action": "already-live",
+      "detail": "the host had already revived this session before the recovery pass looked",
+      "pending": false,
+      "attempts": 1,
+      "error": null
+    }
+  ],
+  "handoffs": [],
+  "profileDirSource": "remembered",
+  "profileCandidates": 1,
+  "profileDir": "/home/fg/.dsh/profiles/web",
+  "backupIncludePlugins": true,
+  "lastRestart": {
+    "result": "ok",
+    "mode": "command",
+    "generation": 79,
+    "requestedAt": 1797212660233,
+    "startedAt": 1797212846537,
+    "verifiedAt": 1797212896065,
+    "durationMs": 49528,
+    "bootId": "7ca3be8d-1861-4bbe-a4c2-8994e954e590",
+    "previousBootId": "01bac03f-9075-426d-9bbc-44e86b5fe2c8",
+    "snapshot": {
+      "requested": true,
+      "taken": true,
+      "dir": "/home/fg/.dsh/storages/dsh-autorestart/backups/2026-12-14T01-45-00-083Z",
+      "stamp": "2026-12-14T01-45-00-083Z",
+      "at": 1797212700083,
+      "atLocal": "2026-12-14T09:45:00+08:00",
+      "durationMs": 146446,
+      "bytes": 355276159,
+      "files": [
+        "config/cordis.patch.yml",
+        "config/package.json",
+        "config/pnpm-lock.yaml",
+        "node_modules-link/dsh-autorestart",
+        "node_modules-link/dsh-goal-contract",
+        "node_modules-link/dsh-release-board",
+        "node_modules-link/dsh-tool-visibility"
+      ],
+      "pruned": [
+        "2026-12-14T01-24-02-891Z"
+      ],
+      "profileDir": "/home/fg/.dsh/profiles/web",
+      "error": null
+    },
+    "checks": [
+      {
+        "name": "listener",
+        "ok": true,
+        "detail": "the host listens on port 5601"
+      },
+      {
+        "name": "routes",
+        "ok": true,
+        "detail": "16 route(s) registered"
+      },
+      {
+        "name": "plugin",
+        "ok": true,
+        "detail": "the plugin is alive (boot 7ca3be8d-1861-4bbe-a4c2-8994e954e590)"
+      },
+      {
+        "name": "recovery",
+        "ok": true,
+        "detail": "the boot recovery finished"
+      }
+    ],
+    "failedChecks": [],
+    "reason": "the new instance came up and every check passed",
+    "skipped": null,
+    "backupDir": "/home/fg/.dsh/storages/dsh-autorestart/backups/2026-12-14T01-45-00-083Z",
+    "compareReason": "too-slow",
+    "compareDifferences": [],
+    "branch": "changed-backed-up",
+    "branchReason": "the comparison found a difference and the copy was written",
+    "branchGeneration": 79,
+    "branchTrail": [
+      {
+        "branch": "comparing",
+        "reason": "config+plugins",
+        "generation": 79,
+        "at": "2026-12-14T01:44:35.915Z"
+      },
+      {
+        "branch": "changed-backed-up",
+        "reason": "the comparison found a difference and the copy was written",
+        "generation": 79,
+        "at": "2026-12-14T01:47:26.533Z"
+      }
+    ],
+    "branchWarning": null,
+    "executionEntered": true,
+    "settledBy": "boot-recovery",
+    "updatedAt": 1797502062148,
+    "skippedAtLocal": null
+  },
+  "accessUrl": "http://127.0.0.1:5601/?token=REDACTED-EXPIRED",
+  "environment": {
+    "platform": "linux",
+    "isDesktopApp": false,
+    "appExePath": null,
+    "pid": 40862,
+    "ppid": 40576,
+    "restartMode": "command"
+  }
+}
+
+---
+
+{
+  "ok": true,
+  "summary": "phase=running generation=79 pending=1 [session-6a9a98d7-e168-4be0-bb20-93d3624dbcf0]",
+  "stateFile": "/home/fg/.dsh/storages/dsh-autorestart/state.json",
+  "phase": "running",
+  "generation": 79,
+  "pendingRestart": false,
+  "restartRequest": {
+    "state": "cancelled",
+    "pending": false,
+    "reason": "the boot settled this request: consumed-by-boot (the previous instance had already started this restart (attempts 1))",
+    "by": "boot-recovery",
+    "at": 1797212896031,
+    "atLocal": "2026-12-14T09:48:16+08:00",
+    "requestedAt": 1797212660233,
+    "requestedAtLocal": "2026-12-14T09:44:20+08:00",
+    "waitedMs": 235798,
+    "requesters": [
+      "session-02701133-1133-406d-a99e-be8b18715739"
+    ],
+    "note": "this restart request was withdrawn; reason, who and when are in this record"
+  },
+  "processNeeds": [],
+  "lastApply": {
+    "at": 1797212660246,
+    "action": "restart-queued",
+    "did": "restart-queued",
+    "reason": "档位：restart（你指定的）：跳过重载，直接排队重启。 没有做热重载：这一档就是直接排队重启。 已排队重启，将在所有会话空闲时执行。 你没有说明改了些什么（changes 是空的）。",
+    "target": "",
+    "replaced": [],
+    "pending": [],
+    "manifestChanged": [],
+    "kind": "code",
+    "bootId": "01bac03f-9075-426d-9bbc-44e86b5fe2c8",
+    "pluginUid": null,
+    "loaderEntries": [],
+    "status": "ok",
+    "error": "",
+    "stale": true,
+    "staleReason": "boot-id"
+  },
+  "restartQueue": {
+    "pending": false,
+    "since": 1797212660233,
+    "waitedMs": 289401914,
+    "overThreshold": false,
+    "thresholdMs": 60000,
+    "gateAction": "none",
+    "gateReason": null,
+    "waitingReason": "no-restart-pending",
+    "marketInstall": {
+      "installing": false,
+      "reason": "unknown",
+      "packageName": null,
+      "phase": null,
+      "cooldownUntil": null,
+      "cooldownRemainingMs": 0,
+      "cooldownMs": 15000,
+      "probedAt": null,
+      "url": "http://127.0.0.1:5601/dsh-market/status",
+      "lastError": "http-404"
+    },
+    "blockedBy": [],
+    "blockedByName": [],
+    "quietResetBy": "agent-status",
+    "quietResetAt": 1797502058953,
+    "quietForMs": 1,
+    "settleMs": 2000,
+    "canRestartNow": false,
+    "restartNowTool": "continuum_apply",
+    "summary": "no restart is queued"
+  },
+  "gateAllow": false,
+  "quietForMs": 0,
+  "restartGate": {
+    "at": 1797212889647,
+    "action": "wait",
+    "reason": "restart-already-in-progress",
+    "blockedBy": [],
+    "externalBlockers": [],
+    "quietForMs": 28629,
+    "settleMs": 2000,
+    "queueMs": 229414,
+    "attempts": 1,
+    "quietResetBy": "none",
+    "quietResetAt": 0,
+    "quietResetSessionId": null,
+    "quietResetIsSubagent": false
+  },
+  "quietResetBy": "agent-status",
+  "quietResetAt": 1797502058953,
+  "quietResetSessionId": "session-6a9a98d7-e168-4be0-bb20-93d3624dbcf0",
+  "quietResetIsSubagent": false,
+  "watcherHygiene": {
+    "skipped": false,
+    "reason": null,
+    "removed": [],
+    "kept": [],
+    "scanned": 0,
+    "error": null
+  },
+  "backupHygiene": {
+    "skipped": false,
+    "reason": null,
+    "removed": [],
+    "kept": [
+      "2026-12-14T01-45-00-083Z",
+      "2026-12-14T04-35-49-435Z"
+    ],
+    "scanned": 2,
+    "bytes": 0,
+    "error": null,
+    "failures": []
+  },
+  "graceMs": 0,
+  "effectiveSettleMs": 2000,
+  "queuedGraceMs": 60000,
+  "blockedBy": [
+    {
+      "sessionId": "session-6a9a98d7-e168-4be0-bb20-93d3624dbcf0",
+      "reason": "running",
+      "kind": "session",
+      "label": null,
+      "name": "",
+      "parentTitle": null,
+      "parentSessionId": null,
+      "lastEventAt": 1797502062128,
+      "silentMs": 18,
+      "stalled": false
+    }
+  ],
+  "stalled": {
+    "total": 1,
+    "stalledCount": 0,
+    "stalledSessionIds": [],
+    "lastEventAt": 1797502062128,
+    "silentMs": 18,
+    "stalled": false
+  },
+  "parkedGoals": [],
+  "recovery": [
+    {
+      "sessionId": "session-770f4fea-d62b-4a5e-9d2d-8ae476ac0e6b",
+      "action": "resume-disarmed-goal",
+      "detail": "goal goal-bece41e3-179e-4c3a-911a-e3ecf6c8e314 is armed again",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-2f05f733-6d11-4195-aac5-f2059b7df207",
+      "action": "rearm-goal",
+      "detail": "goal goal-61361cc8-6678-463c-986d-ca09522f2226 is armed again",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-dd7db12c-4f0d-4cb9-8159-e2a59d4ddcb5",
+      "action": "rearm-goal",
+      "detail": "goal goal-caec970d-0793-4ffc-9ed9-5bfc45d9a77e is armed again",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-f55200ba-01af-47bd-a202-90723c0e3df5",
+      "action": "nothing",
+      "detail": "session-not-pending",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-b0ac6791-9100-4bd8-9a67-31aa7877fd92",
+      "action": "nothing",
+      "detail": "session-not-pending",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-3ec7f4bb-af82-41a2-8d3b-7461d148d53d",
+      "action": "already-live",
+      "detail": "the host had already revived this session before the recovery pass looked",
+      "pending": false,
+      "attempts": 0,
+      "error": null
+    },
+    {
+      "sessionId": "session-02701133-1133-406d-a99e-be8b18715739",
+      "action": "already-live",
+      "detail": "the host had already revived this session before the recovery pass looked",
+      "pending": false,
+      "attempts": 1,
+      "error": null
+    }
+  ],
+  "handoffs": [],
+  "profileDirSource": "remembered",
+  "profileCandidates": 1,
+  "profileDir": "/home/fg/.dsh/profiles/web",
+  "backupIncludePlugins": true,
+  "lastRestart": {
+    "result": "ok",
+    "mode": "command",
+    "generation": 79,
+    "requestedAt": 1797212660233,
+    "startedAt": 1797212846537,
+    "verifiedAt": 1797212896065,
+    "durationMs": 49528,
+    "bootId": "7ca3be8d-1861-4bbe-a4c2-8994e954e590",
+    "previousBootId": "01bac03f-9075-426d-9bbc-44e86b5fe2c8",
+    "snapshot": {
+      "requested": true,
+      "taken": true,
+      "dir": "/home/fg/.dsh/storages/dsh-autorestart/backups/2026-12-14T01-45-00-083Z",
+      "stamp": "2026-12-14T01-45-00-083Z",
+      "at": 1797212700083,
+      "atLocal": "2026-12-14T09:45:00+08:00",
+      "durationMs": 146446,
+      "bytes": 355276159,
+      "files": [
+        "config/cordis.patch.yml",
+        "config/package.json",
+        "config/pnpm-lock.yaml",
+        "node_modules-link/dsh-autorestart",
+        "node_modules-link/dsh-goal-contract",
+        "node_modules-link/dsh-release-board",
+        "node_modules-link/dsh-tool-visibility"
+      ],
+      "pruned": [
+        "2026-12-14T01-24-02-891Z"
+      ],
+      "profileDir": "/home/fg/.dsh/profiles/web",
+      "error": null
+    },
+    "checks": [
+      {
+        "name": "listener",
+        "ok": true,
+        "detail": "the host listens on port 5601"
+      },
+      {
+        "name": "routes",
+        "ok": true,
+        "detail": "16 route(s) registered"
+      },
+      {
+        "name": "plugin",
+        "ok": true,
+        "detail": "the plugin is alive (boot 7ca3be8d-1861-4bbe-a4c2-8994e954e590)"
+      },
+      {
+        "name": "recovery",
+        "ok": true,
+        "detail": "the boot recovery finished"
+      }
+    ],
+    "failedChecks": [],
+    "reason": "the new instance came up and every check passed",
+    "skipped": null,
+    "backupDir": "/home/fg/.dsh/storages/dsh-autorestart/backups/2026-12-14T01-45-00-083Z",
+    "compareReason": "too-slow",
+    "compareDifferences": [],
+    "branch": "changed-backed-up",
+    "branchReason": "the comparison found a difference and the copy was written",
+    "branchGeneration": 79,
+    "branchTrail": [
+      {
+        "branch": "comparing",
+        "reason": "config+plugins",
+        "generation": 79,
+        "at": "2026-12-14T01:44:35.915Z"
+      },
+      {
+        "branch": "changed-backed-up",
+        "reason": "the comparison found a difference and the copy was written",
+        "generation": 79,
+        "at": "2026-12-14T01:47:26.533Z"
+      }
+    ],
+    "branchWarning": null,
+    "executionEntered": true,
+    "settledBy": "boot-recovery",
+    "updatedAt": 1797502062148,
+    "skippedAtLocal": null
+  },
+  "accessUrl": "http://127.0.0.1:5601/?token=REDACTED-EXPIRED",
+  "environment": {
+    "platform": "linux",
+    "isDesktopApp": false,
+    "appExePath": null,
+    "pid": 40862,
+    "ppid": 40576,
+    "restartMode": "command"
+  }
+}

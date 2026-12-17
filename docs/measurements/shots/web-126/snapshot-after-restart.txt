@@ -1,0 +1,207 @@
+[p1 "单次调用状态工具并输出原始JSON — DeepSeek Harness"]
+root
+  container
+    container
+      button "打开侧边栏" [ref=35, loc=css:button[aria-label="打开侧边栏"]]
+        svg_root
+      button "新建会话" [ref=36, loc=css:button[aria-label="新建会话"]]
+        svg_root
+      container
+        container "全局面板"
+          button "插件" [ref=37, loc=css:button[aria-label="插件"]]
+            svg_root
+          button "dsh-superagent" [ref=38, loc=css:button[aria-label="dsh-superagent"]]
+            svg_root
+          button "自动化任务" [ref=39, loc=css:button[aria-label="自动化任务"]]
+            svg_root
+          button "更多" [ref=40, loc=css:button[aria-label="更多"]]
+            svg_root
+        container
+          button "添加工作区" [ref=41, loc=css:button[aria-label="添加工作区"]]
+            svg_root
+          button "搜索会话" [ref=42, loc=css:button[aria-label="搜索会话"]]
+            svg_root
+      container
+        button "收工关机：等所有会话收工后关机" [ref=43, loc=css:button[aria-label="收工关机：等所有会话收工后关机"]]
+          svg_root
+        button "账号菜单" [ref=44, loc=css:button[aria-label="账号菜单"]]
+          image
+    container
+      container
+        container
+          container
+            container "会话层级"
+              container [ref=45]
+                text "单次调用状态工具并输出原始JSON"
+            container "处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。"
+              svg_root
+              text "标准模式"
+          container
+            button "展开底部面板" [ref=46, loc=css:button[aria-label="展开底部面板"]]
+              svg_root
+            button "更多操作" [ref=47, loc=css:button[aria-label="更多操作"]]
+              svg_root
+          button "打开右侧边栏" [ref=48, loc=css:button[aria-label="打开右侧边栏"]]
+            svg_root
+        container
+          tablist
+            tab [ref=49, loc=role:tab[name="对话"]]
+              text "对话"
+            tab [ref=50, loc=role:tab[name="轨迹"]]
+              text "轨迹"
+            tab [ref=51, loc=role:tab[name="目标契约"]]
+              text "目标契约"
+          button "更多会话视图" [ref=52, loc=css:button[aria-label="更多会话视图"]]
+            svg_root
+      container [ref=53]
+        container
+          container
+            text "18:25"
+            button "复制" [ref=54]
+              svg_root
+          button [ref=55]
+            container
+              text "已完成，用时"
+              text "9"
+              text "秒"
+            svg_root
+          container
+            container
+              container
+                text "json"
+                container
+                  button "自动换行" [ref=56]
+                    svg_root
+                  button "复制" [ref=57]
+                    svg_root
+              container [ref=58]
+                text "{"
+                container
+                  text ""action""
+                  text ":"
+                  text ""restart-queued""
+                  text ","
+                container
+                  text ""did""
+                  text ":"
+                  text ""restart-queued""
+                  text ","
+                container
+                  text ""replaced""
+                  text ":"
+                  text "[]"
+                  text ","
+                container
+                  text ""pending""
+                  text ":"
+                  text "[]"
+                  text ","
+                container
+                  text ""restartReason""
+                  text ":"
+                  text "null"
+                  text ","
+                container
+                  text ""reason""
+                  text ":"
+                  text ""档位：restart（你指定的）：跳过重载，直接排队重启。 没有做热重载：这一档就是直接排队重启。 已排队重启，将在所有会话空闲时执行。 你报告的改动：config（这一项不参与判断，只用来对照）。 备注：web 1.2.6 真机重启实测""
+                  text ","
+                container
+                  text ""nextStep""
+                  text ":"
+                  text ""已排队重启，将在所有会话空闲时执行；这一轮先把话说完，重启之后接着说。""
+                  text ","
+                container
+                  text ""willResume""
+                  text ":"
+                  text "true"
+                text "}"
+            paragraph
+              text "重启已排队，待所有会话空闲时执行，重启后本轮会话会继续。"
+          container
+            button "复制" [ref=59]
+              svg_root
+            button "好的回答" [ref=60]
+              svg_root
+            button "有问题的回答" [ref=61]
+              svg_root
+            button "在新对话中分支" [ref=62]
+              svg_root
+            container
+              button [ref=63, loc=role:button[name="用量 58.7K tok"]]
+                svg_root
+                text "用量 58.7K tok"
+              text "18:25"
+          button [ref=64, loc=role:button[name="收到执行请求 18:27"]]
+            svg_root
+            text "收到执行请求"
+            text "18:27"
+            svg_root
+          button [ref=65]
+            container
+              text "已完成，用时"
+              text "12"
+              text "秒"
+            svg_root
+          paragraph
+            text "重启实测已通过：continuum_apply 的 restart 档位已排队并成功执行，代次从 79 升到 80，新实例的监听、路由、插件与恢复检查全部通过，本会话也被重新唤起并自动续接。"
+          container
+            button "复制" [ref=66]
+              svg_root
+            button "好的回答" [ref=67]
+              svg_root
+            button "有问题的回答" [ref=68]
+              svg_root
+            button "在新对话中分支" [ref=69]
+              svg_root
+            container
+              button [ref=70, loc=role:button[name="用量 63K tok"]]
+                svg_root
+                text "用量 63K tok"
+              text "18:28"
+        container
+          container
+            container
+              button "未创建目标：本会话还没有目标或里程碑，先在「目标契约」里声明目标，再回来开启同步" [ref=71]
+                svg_root
+                text "未创建目标"
+              text "本会话还没有目标：先在「目标契约」页签里声明目标和里程碑，再回来点这个按钮开启同步。"
+            button "待答问题（已全部回答）" [ref=72, loc=css:button[aria-label="待答问题（已全部回答）"]]
+              svg_root
+              text "提问"
+          container
+            container [ref=73]
+              container
+                textfield "发消息或创建任务, / 调用指令, @ 文件或对话" [ref=74, loc=role:textbox[name="发消息或创建任务, / 调用指令, @ 文件或对话"]]
+                text "发消息或创建任务, / 调用指令, @ 文件或对话"
+              container
+                container
+                  button "添加文件或调用指令" [ref=75, loc=css:button[aria-label="添加文件或调用指令"]]
+                    svg_root
+                  button "访问模式，当前：工作区内修改" [ref=76, loc=css:button[aria-label="访问模式，当前：工作区内修改"]]
+                    svg_root
+                    text "工作区内修改"
+                    svg_root
+                container
+                  button "选择模型，当前 DeepSeek V4.1 Flash，推理等级 Low" [ref=77, loc=css:button[aria-label="选择模型，当前 DeepSeek V4.1 Flash，推理等级 Low"]]
+                    text "DeepSeek V4.1 Flash"
+                    text "Low"
+                    svg_root
+                  button "发送消息" [ref=78, loc=css:button[aria-label="发送消息"]]
+                    svg_root
+            container
+              button "4 轮 8 步 · 121 tok/s" [ref=79, loc=css:button[aria-label="4 轮 8 步 · 121 tok/s"]]
+                svg_root
+                container
+                  text "4 轮 8 步"
+                  text "·"
+                  text "121 tok/s"
+              button "230K tok · 缓存命中 74%" [ref=80, loc=css:button[aria-label="230K tok · 缓存命中 74%"]]
+                svg_root
+                container
+                  text "230K tok"
+                  text "·"
+                  text "缓存命中 74%"
+              button "上下文已用 3%" [ref=81, loc=css:button[aria-label="上下文已用 3%"]]
+                svg_root
+                text "3%"

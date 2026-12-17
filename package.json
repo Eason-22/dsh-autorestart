@@ -1,6 +1,6 @@
 {
   "name": "dsh-autorestart",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "type": "module",
   "description": "DSH plugin for DeepSeek Harness: makes changes to your configuration or plugins take effect — hot reload, page refresh, or a graceful queued restart that brings you and your @nanmicoder/dsh-agent-teams teams back.",
   "license": "MIT",

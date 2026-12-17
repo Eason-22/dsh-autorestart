@@ -266,6 +266,7 @@ test('R3: a goal the user armed again is not taken away a second time', async (t
     forceRestartWhenBusy: false,
   })
 
+
   runtime.tick()
   const record = runtime.state.disarmedGoals['session-a']
   assert.equal(calls.disarm.length, 0, 'the goal of the user is not taken away')
@@ -321,6 +322,7 @@ test('R4: a goal the PLUGIN gave back may be disarmed again', async (t) => {
     settleMs: 10000,
     forceRestartWhenBusy: false,
   })
+
 
   runtime.tick()
   assert.equal(calls.disarm.length, 1, 'the goal the plugin gave back is disarmable again')
@@ -1354,6 +1356,7 @@ test('R9: a goal the USER restored by hand is not taken away again in the same c
     forceRestartWhenBusy: false,
   })
 
+
   // ① THE PLUGIN TAKES THE GOAL AWAY (the queued restart waits for it).
   runtime.tick()
   assert.equal(calls.disarm.length, 1, 'the plugin took the goal away')
@@ -1482,6 +1485,7 @@ test('R11: while the sessions that asked for the restart are still running, the 
     forceRestartWhenBusy: false,
   })
 
+
   const outcome = runtime.tick()
   assert.equal(calls.disarm.length, 0, 'no goal is taken away while the requesters are still running')
   assert.equal(outcome && outcome.skipped, 'requesters-still-running', 'and the tick says why it did nothing')
@@ -1502,6 +1506,7 @@ test('R12: once the requesters have stopped, the goals of the sessions that did 
     settleMs: 10000,
     forceRestartWhenBusy: false,
   })
+
 
   runtime.tick()
   assert.equal(calls.disarm.length, 1, 'the goal of the session that did NOT ask is taken away')

@@ -77,7 +77,7 @@ function workspaceWithTeam(t) {
   fs.writeFileSync(path.join(dir, 'team.json'), JSON.stringify({
     id: 'alpha',
     captainSessionId: 'session-captain',
-    runtimeControl: { status: 'paused' },
+    runtimeControl: { status: 'running' },
     tasks: [{ id: 't1', status: 'in_progress' }],
   }), 'utf8')
   t.after(() => {

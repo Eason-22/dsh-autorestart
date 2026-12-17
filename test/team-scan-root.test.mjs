@@ -71,7 +71,7 @@ function liveAgents(...agents) {
 // ---------------------------------------------------------------------------
 
 test('① a paused team in the CONVERSATION workspace is found and resumed', async (t) => {
-  const ws = workspaceWithTeam(t, 'found', 'alpha', { runtimeControl: { status: 'paused' } })
+  const ws = workspaceWithTeam(t, 'found', 'alpha', { runtimeControl: { status: 'running' } })
   const calls = []
   const participant = createAgentTeamsParticipant({
     // THE ONE THING THE REAL HOST HAS AND THE OLD CODE IGNORED: the live
@@ -102,7 +102,7 @@ test('① a paused team in the CONVERSATION workspace is found and resumed', asy
 
 test('② a team in a NON-default workspace is still found', async (t) => {
   // THE FIELD SHAPE: the workspace is not the host's cwd and not the profile.
-  const ws = workspaceWithTeam(t, 'elsewhere', 'beta', { runtimeControl: { status: 'paused' } })
+  const ws = workspaceWithTeam(t, 'elsewhere', 'beta', { runtimeControl: { status: 'running' } })
   const dirs = resolveWorkspaceDirs({ agents: liveAgents({ id: 'session-captain', cwd: ws }) })
   assert.ok(dirs.includes(ws), 'the agent cwd is one of the roots')
   // ONLY the conversation's workspace is scanned here, so the finding is exact.
@@ -111,7 +111,7 @@ test('② a team in a NON-default workspace is still found', async (t) => {
 })
 
 test('② the workspace is read through several agent shapes', async (t) => {
-  const ws = workspaceWithTeam(t, 'shapes', 'gamma', { runtimeControl: { status: 'paused' } })
+  const ws = workspaceWithTeam(t, 'shapes', 'gamma', { runtimeControl: { status: 'running' } })
   const shapes = [
     { id: 'a', cwd: ws },
     { id: 'b', workspace: ws },
@@ -149,7 +149,7 @@ test('③ a root that does not exist is still listed as scanned', () => {
 
 test('④ halted and staged teams in the found workspace are still excluded', async (t) => {
   const ws = workspaceWithTeam(t, 'excluded', 'halted-team', {
-    runtimeControl: { status: 'paused' },
+    runtimeControl: { status: 'running' },
     halted: true,
   })
   const stagedDir = path.join(ws, TEAM_DIR_NAME, 'staged-team')
@@ -158,7 +158,7 @@ test('④ halted and staged teams in the found workspace are still excluded', as
     id: 'staged-team',
     captainSessionId: 'session-captain',
     phase: 'staged',
-    runtimeControl: { status: 'paused' },
+    runtimeControl: { status: 'running' },
     tasks: [{ id: 't1', status: 'pending' }],
   }), 'utf8')
 

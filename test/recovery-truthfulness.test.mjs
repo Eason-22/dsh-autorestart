@@ -154,11 +154,16 @@ test('F3: the ordinary success action counts as recovered', () => {
   assert.equal(isRecoveredAction('already-live'), true, 'the host had already woken it')
   assert.equal(isRecoveredAction('rearm-goal'), true)
   assert.equal(isRecoveredAction('resume-via-prompt'), true)
+  // THE MESSAGE WENT OUT, ONLY goals.get() DID NOT ANSWER (t58, F10): the followup
+  // was accepted; the action name must not hide that from recoveredSessions.
+  assert.equal(isRecoveredAction('goal-lookup-failed'), true, 'the continuation message was sent even though the goal lookup failed')
   // AND THE ONES THAT MEAN "NOTHING HAPPENED" STILL DO NOT.
   assert.equal(isRecoveredAction('nothing'), false)
   assert.equal(isRecoveredAction('goal-stopped'), false)
   assert.equal(isRecoveredAction('agent-not-live'), false)
   assert.equal(isRecoveredAction('not-attempted'), false)
+  assert.equal(isRecoveredAction('prompt-failed'), false, 'the message was NOT accepted')
+  assert.equal(isRecoveredAction('goal-rearm-failed'), false)
 
   const ids = recoveredSessionIdsOf([
     { sessionId: 'session-a', action: 'prompt-continuation' },
@@ -166,4 +171,14 @@ test('F3: the ordinary success action counts as recovered', () => {
     { sessionId: 'session-c', action: 'nothing' },
   ])
   assert.deepEqual(ids, ['session-a', 'session-b'], 'exactly the sessions that were woken')
+})
+
+
+test('F10 t58: recoveredSessionIdsOf counts a goal-lookup-failed session (message sent) and still drops a prompt-failed one', () => {
+  const ids = recoveredSessionIdsOf([
+    { sessionId: 'session-g', action: 'goal-lookup-failed' },
+    { sessionId: 'session-f', action: 'prompt-failed' },
+    { sessionId: 'session-h', action: 'already-live' },
+  ])
+  assert.deepEqual(ids, ['session-g', 'session-h'])
 })

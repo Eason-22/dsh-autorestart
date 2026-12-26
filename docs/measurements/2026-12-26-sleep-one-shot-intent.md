@@ -6,8 +6,8 @@
 
 ## 版本与被测源码
 
-- **版本**：1.2.7（**未发布、未 commit、未 push、未推远端**）。`package.json` 的 `version` 与 `index.js` 的 `PLUGIN_VERSION_FALLBACK` 都是 `1.2.7`，本批只抬了一次补丁号。
-- **基线源码**：commit `f2eec2b`（当时的 `package.json` 是 1.2.6）。所有改动都在**未提交的工作树**上验证，没有为验证另开副本提交。
+- **版本**：1.2.7（发版前补记；代码已提交为 `b8b5120` 并合入主目录本地分支，随后由发布流程推远端、发版）。`package.json` 的 `version` 与 `index.js` 的 `PLUGIN_VERSION_FALLBACK` 都是 `1.2.7`，本批只抬了一次补丁号。
+- **基线源码**：commit `f2eec2b`（当时的 `package.json` 是 1.2.6）。所有代码改动先在未提交工作树上验证，集成后提交为 `b8b5120`；本记录在发版前补记真机验证结果。
 - **最终工作树**：相对 `f2eec2b` 共 **19 个路径**——12 个已跟踪文件修改 + 7 个新增文件，全部落在历次任务的授权写区内：
   - 插件主体与库：`index.js`、`lib/sleep.js`、`lib/checkpoint.js`、`lib/host-session.js`（新）、`lib/plugin-timer.js`（新）、`lib/agent-teams-recovery.js`；
   - 版本与说明：`package.json`、`CHANGELOG.md`、`README.md`、`docs/README.zh.md`；
@@ -183,7 +183,7 @@ dsh.cmd --profile web --no-open --port <isolated-port>
   - **为什么 verdict 不是 ok**：工具规则是「全部命中 allow 但变更总量 >200 条 ⇒ `verdict=truncated`、退出码 7、`passed=false`」，即使 `unexpected_count=0` 也不会给 ok。因此本记录**不写 verdict=ok**；如实结论是「**freshness=fresh、越界 0；但因总量 1059>200 的工具阈值，verdict=truncated（exit 7），未取得 ok 卡**」。这是工具体量阈值限制，不是发现了越界改动；run 结论一旦给出不可重算。
   - 工具附注：4 个改动文件不在 JS 图谱覆盖范围（`CHANGELOG.md`、`README.md`、`docs/README.zh.md`、`package.json`）——「图里没有」不等于没改，由文档核对与全量测试兜底；另有 4 条签名契约提示（不参与 verdict）：`index.registerHealthRoute` 的 1 个调用方 `index.apply` 已同步改动；`index.schemasteryCandidates` 无内部调用方；`lib.checkpoint.armSleep` 的 2 个调用方中 `index.createSleepService.arm` 已跟改；测试辅助 `applyPlugin` 签名变化只有同文件调用。
   - **工具超时说明**：`codekg_workflow` 工具层默认 120s，而手动计时的同一套完整 diff 耗时约 165s、finish 落盘耗时约 93s；因此先用同一 `kg_tools.py workflow --action finish`（同一 run_id、同一 allow、同一图谱与数据目录）以长超时执行并落盘结论，再调用 `codekg_workflow(action="finish", …)` 读取，返回 `already_finished:true` 与上述同一张卡。没有手改 run 记录。
-- **范围复核**：`git status --short` = 12 个修改 + 7 个新增（19 个路径，见「版本与被测源码」），全部是历次任务授权写区；没有 `client.js`、重启/备份/恢复/凭据/生成物等未授权改动；工作树无临时产物/草稿目录。`git diff --check` 退出码 0。HEAD 仍是 `f2eec2b`（未提交）。未发布、未推远端、未真重启桌面宿主、未执行真实关机命令。
+- **范围复核**：集成时 `git status --short` = 12 个修改 + 7 个新增（19 个路径，见「版本与被测源码」），全部是历次任务授权写区；没有 `client.js`、重启/备份/恢复/凭据/生成物等未授权改动；工作树无临时产物/草稿目录。`git diff --check` 退出码 0。集成交付时提交为 `b8b5120`；其后发版前只补记了实测文档与说明中的真机读数。
 - **版本一致性复核**：`package.json` `version=1.2.7`、`engines.dsh=>=0.2.2-rc.2 <0.4.0-0 || >=0.4.0-alpha.1 <=0.4.0-alpha.2`；`index.js` 的 `PLUGIN_VERSION_FALLBACK = '1.2.7'`；`CHANGELOG.md` 顶部 `## 1.2.7 — 2026-12-26`；`README.md` `Current version: **1.2.7**` 与 `docs/README.zh.md` `当前版本：**1.2.7**`，两处支持范围与 manifest 逐字一致。未新增 1.2.8，未再抬号。
 
 ## 结论
@@ -200,13 +200,25 @@ dsh.cmd --profile web --no-open --port <isolated-port>
 - 真实隔离 web 的截图、snapshot 原文、宿主 stdout 日志、探针脚本只存在于当次草稿目录，**实测后已整体清理（残留 0），未入库**；本文件是唯一的入库归档。
 - 隔离端口的 token/地址、本机用户名与私有路径、隔离 HOME 路径未写入本记录。CodeKG 的 allow.json、diff/finish 原始 JSON 在草稿区生成并用于收口，清理后不入库；结论数值已原文摘录于 D。
 
+## 补记：真实整机关机后重开验收（2026-12-27）
+
+在 `b8b5120` 合并到主目录本地分支、真实桌面宿主重启加载 1.2.7 之后，补做了真实关机再开机验收（Windows 桌面宿主 0.3.0-rc.5，同一份 1.2.7）：
+
+- 真实「收工关机」意愿在 2026-12-26 23:05:57 武装（`armedAt=1798297557041`，`countdownSeconds=20`，`hostSession="boot:1798247740307"`）。
+- 2026-12-26 23:48:19.498 Windows System Event 1074：`C:\Windows\system32\shutdown.exe` 发起正常关机一次；插件 `last-sleep.json` 于 23:48:19.501 写成 `phase:"final"`、`reason:"shutdown-completed"`、`confirmed:true`、`verdict:"executed"`、`exitCode:0`、`error:null`，并保留原 `armedAt` 与 `countdownSeconds`。
+- Windows 随后正常完成关机（23:48:28 EventLog 6006、23:48:29 Kernel-Power 109、23:48:31 Kernel-General 13），无 Kernel-Power 41 / 6008 异常关机记录。
+- 2026-12-27 07:15:26 Kernel-General 12 开机；07:21:01 DSH 启动，`boot-state.json` 为 `ok`，插件健康接口 200：版本 1.2.7、`pendingRestart:false`、`configSchema:true`。07:21:22 启动恢复记录 2 个中断会话均为 `already-live`、`failures=[]`。
+- 开机后 `state.json` 的 `sleep` 为 `null`，没有第二次关机事件；`last-sleep.json` 保持 23:48 的 `final/shutdown-completed`，未被改写成过期；状态目录没有残留 `last-sleep.json.tmp-*`；07:00–07:30 期间 Application 日志无 level-2 错误。
+
+结论：真实机只按预期关机一次，重新开机后没有二次关机；之前「没有真机整机关机后重开验收」的限制已由本轮补上（范围仅 Windows 桌面 0.3.0-rc.5；0.4.0-alpha.2 与其他平台未做真机关机验证）。
+
 ## 限制
 
-- **没有真机整机关机后重开的验收**：关机修复只做了自动化、故障注入（SIGKILL 子进程）与假 spawner 测试；没有让任何真实电脑执行关机/重启命令，也没有在真实整机断电/重启后再开验收。不能把「模拟被杀」说成「真实断电验证」。
-- **没有真实关机命令验证**：全程假 spawner，`runShutdown` 收到的是注入替身；`unknown` 分支（被信号杀 / 仍在跑 / 无事件）只按分类与记录验证，不代表真实系统关机行为。
+- **真机整机关机后重开已补测**：见上一节（Windows 桌面 0.3.0-rc.5，一次正常关机、次日开机未二次关机）；没有在其他平台或 0.4.0-alpha.2 上做真实整机关机验证。自动化与故障注入（SIGKILL 子进程）仍是发布前的主要验证，不能把「模拟被杀」说成「真实断电验证」。
+- **真实关机命令只在上述 Windows 桌面 0.3.0-rc.5 上验证过一次**：其余自动化仍用假 spawner，`unknown` 分支（被信号杀 / 仍在跑 / 无事件）只按分类与记录验证，不代表其他系统的真实关机行为。
 - **平台边界**：Linux/WSL 的 `boot_id` 精确比对、Windows/macOS 的开机时刻由 uptime 推算（±120s 容差 + `armedAt` 第二道）只在单元/注入测试里覆盖；Windows/macOS 的估算是近似值，不是精确 boot id，存在极窄的误判窗口；其他平台没有真机跑过。macOS/Linux 未做真实关机验证。
 - **真实宿主运行范围**：真实运行只在 **Windows 10 隔离托管 `dsh web`** 上做了 0.4.0-alpha.2 与 0.3.0-rc.5 两版只读实测；**没有把桌面客户端升级到 alpha.2 做真机验证**；**alpha.1 只有自动化覆盖，没有独立真实实例**；**0.2.2-rc.2 下界只做了包源码机制核实，没有在该版本真跑**。
 - **设置页未被实测核对**：隔离 profile 没有账号/API Key，宿主弹登录框，设置面板打不开；两版只核到侧栏关机按钮、欢迎卡片、只读路由与 health 中 `configSchema:true`/schemastery 来源，未逐项核对设置页字段渲染。
-- **真实实例仅只读 GET**：没有在真实宿主上点关机、arm、POST、重启或热重载；alpha.2 的「真实 v3 workspace 读回」是直接调用工作树导出函数读取隔离宿主真实写出的 `workspace.json`，不是启动了完整恢复流程。
-- **未发布**：版本号停在 1.2.7，未 commit、未 push、未推远端、未发布 npm/市场；本记录只归档在本地工作树。
+- **隔离 web 实例仅只读 GET**：alpha.2 与 0.3 的隔离 web 实例没有点关机、arm、POST、重启或热重载；真机关机验证是独立在 Windows 桌面 0.3.0-rc.5 上经真实「收工关机」完成的（见补记）。alpha.2 的「真实 v3 workspace 读回」是直接调用工作树导出函数读取隔离宿主真实写出的 `workspace.json`，不是启动了完整恢复流程。
+- **发布状态**：版本号 1.2.7，代码提交 `b8b5120` 已合入主目录本地分支；本记录在推远端与发布前补记，最终发布结果以 GitHub Release / npm 为准。
 - **CodeKG 结论限制**：如上，`verdict=truncated`（exit 7）不是 ok，工具只保证「全部变更在 allow 内」不等于没坏；行为正确性以测试退出码、真实 Web 只读实测与独立审查为准。

@@ -9,11 +9,39 @@ Restart DeepSeek Harness without losing the work that is currently running.
 
 Chinese version: [README.zh.md](docs/README.zh.md)
 
-Current version: **1.2.6**
+Current version: **1.2.7**
 
-Requires DSH **>=0.2.2-rc.2 <0.4.0-0**. The version gate lives in the manifest's `engines.dsh` (`>=0.2.2-rc.2 <0.4.0-0`) — there is no second place saying it. Both ends of that range were run for real: the desktop app on **0.3.0-rc.1** and a hosted `dsh web` on **0.2.2-rc.2**.
+Requires DSH **>=0.2.2-rc.2 <0.4.0-0 || >=0.4.0-alpha.1 <=0.4.0-alpha.2**. The version gate lives in the manifest's `engines.dsh` (`>=0.2.2-rc.2 <0.4.0-0 || >=0.4.0-alpha.1 <=0.4.0-alpha.2`) — there is no second place saying it. This one **1.2.7** build supports both the current 0.3 host line and the 0.4.0-alpha line (**0.4.0-alpha.1** / **0.4.0-alpha.2**). Earlier rounds ran for real on the desktop app **0.3.0-rc.1** and a hosted `dsh web` on **0.2.2-rc.2**; this round ran isolated `dsh web` instances on **0.4.0-alpha.2** and **0.3.0-rc.5**.
 
 Why the range looks like that: the two host generations differ in what they can do. **From 0.3.0-rc.1 the desktop host has no `connection.requestRejection` and no `connection.authenticatedUrl`** — it authenticates a route itself, from the `auth` field the plugin declares, and it hands the signed access link over through the `webserver/entry-url` event. **0.2.2-rc.2 (the hosted `dsh web`) still has both methods**, but its web server ignores the `auth` field of a route, so the plugin keeps an admission of its own there. The plugin asks the running host which of the two it is and behaves accordingly.
+
+On the 0.4.0-alpha line two more host contracts moved: the timer service key (`timer` on 0.3.x / 0.4.0-alpha.1, `std:timer` on 0.4.0-alpha.2) and workspace storage v3 (a workspace row names `defaultEnvironmentId`, and the directory lives among `tables.environments[id].resources`). 1.2.7 is compatible with both; see the next section.
+
+## Host compatibility: one 1.2.7 for current 0.3 and 0.4.0-alpha
+
+The version is still **1.2.7** — no new version was opened for host compatibility. `engines.dsh` now reads `>=0.2.2-rc.2 <0.4.0-0 || >=0.4.0-alpha.1 <=0.4.0-alpha.2`: the current 0.3 host line and 0.4.0-alpha.1 / 0.4.0-alpha.2 share this one 1.2.7 build. 0.4.0-alpha.3, 0.4.0 final and 0.5 are outside the declared range and are not claimed.
+
+- **The timer service key moved; both sides are handled.** On 0.3.x and 0.4.0-alpha.1 the timer service is registered as `timer`; on 0.4.0-alpha.2 it is `std:timer`. Cordis `inject` is a hard dependency: declaring a key the host does not provide leaves the plugin inactive. 1.2.7 injects no timer key at all. When the context exposes `interval` / `timeout` as functions they are used directly; when a new host refuses that access without an injection, the plugin runs its own timers (`unref`, owned by one plugin-lifecycle effect and cleared together on unload or hot reload). The plugin therefore activates on both timer-key generations instead of silently failing to load on one of them.
+- **Workspace storage v3 (environment-based) is read too.** Old `workspace.json` v2 rows carry the directory in `tables.workspaces[*].path`; 0.4.0-alpha v3 rows carry only `defaultEnvironmentId`, with the directory in the first `kind: "dir"` resource under `tables.environments[id].resources`. 1.2.7 reads both: a non-empty row `path` is used first, otherwise the environment id is resolved to its directory resource. `tables.workspaces` and `tables.environments` are accepted as object maps or arrays, and an unreadable row is skipped without hiding the other rows. Recovery after a restart therefore still finds the workspace directories registered by both the old and the new storage shape (including a WSL/UNC project no live conversation points at).
+- **Config schema on the 0.4.0-alpha.2 npm layout is resolved again.** An npm install of 0.4.0-alpha.2 puts `@deepseek-ai/schemastery` beside the host package rather than inside a desktop `app.asar`. 1.2.7 now derives a trusted candidate from the running host entry under `node_modules/@deepseek-ai/dsh/` (the nested or sibling `@deepseek-ai/schemastery`, with its entry read from that package's own `exports` / `main`), while the bare-import path and the desktop `app.asar` / `app.asar.unpacked` paths stay in place. Real isolated web health reports `configSchema:true`, `schemastery:"npm-fallback"` on 0.4.0-alpha.2 and `configSchema:true`, `schemastery:"asar-fallback"` on 0.3.0-rc.5; the "Config schema is unavailable" warning was absent from both hosts' logs.
+
+### What was actually run this round
+
+All real-instance readings below come from **isolated hosted `dsh web` instances on Windows** (their own isolated host home and profile, with 1.2.7 linked from the worktree). They were read-only GET checks: no arm, no real shutdown, no desktop host was restarted, and no real desktop production data was touched.
+
+| Isolated web instance | Readings |
+|---|---|
+| **0.4.0-alpha.2** | Plugin active. `GET /__dsh_autorestart/health` → 200 with `ok:true`, `plugin:"dsh-autorestart"`, `version:"1.2.7"`, `phase:"idle"`, `pageHeartbeat:true`, `indexTaps:1`, `configSchema:true`, `schemastery:"npm-fallback"`. Real page: title `DeepSeek Harness`; the accessibility snapshot contains the sidebar button 「收工关机：等所有会话收工后关机」; the plugin's welcome card rendered. Same-origin `GET /__dsh_autorestart/sleep` → 200 with `phase:"idle"`, `armed:false`, `showSleepButton:true`, `gateOnSleep:true`, `countdownSeconds:20`, `dryRun:false`. No engine/compatibility refusal, no timer-injection failure, and the host log contains no "Config schema is unavailable" warning. |
+| **0.3.0-rc.5** (current 0.3 line regression) | Plugin active. `health` → 200 with the same `ok:true`, `plugin:"dsh-autorestart"`, `version:"1.2.7"`, `phase:"idle"`, `pageHeartbeat:true`, `indexTaps:1`, plus `configSchema:true`, `schemastery:"asar-fallback"`. The page snapshot hits the same 「收工关机：等所有会话收工后关机」 button and the welcome card renders; `GET /__dsh_autorestart/sleep` → 200 with the same-shaped payload (`phase:"idle"`, `armed:false`, `countdownSeconds:20`, ...). |
+
+**Real workspace v3 reading.** The isolated 0.4.0-alpha.2 host actually wrote a `version: 3` `workspace.json` (`tables.workspaces` as an object map whose rows carry only `defaultEnvironmentId`; `tables.environments[id].resources` holds the `kind:"dir"` directory resource). The plugin's own `registeredWorkspaceDirs()` read that isolated host home and returned the test workspace's directory. The old v2 `path` shape is covered by automated tests; the live instance exercised the alpha.2 v3 shape.
+
+**Automated readings (after the schema-resolution fix).** Host compatibility + schema-resolution suites: `tests 36 / pass 36 / fail 0`. Sleep executor + sleep tests: `tests 99 / pass 99 / fail 0`. Ten existing sleep/checkpoint/grace files: `tests 206 / pass 206 / fail 0`. Full suite: `tests 2197 / pass 2197 / fail 0`, exit code 0. Automated mounts also point `DSH_HOME`, `DSH_PROFILE_DIR` and `TEMP` at their own scratch sandbox; after the run the production `profile-dir.json` is byte-for-byte unchanged.
+
+**Limits — what was not run or not verified:**
+- Real instances were **isolated hosted `dsh web` on Windows only** (0.4.0-alpha.2 and current 0.3.0-rc.5). The desktop client was **not** upgraded to 0.4.0-alpha.2 on a real machine here; 0.4.0-alpha.1 is covered by the automated compatibility suite only, with no separate live instance.
+- The isolated profiles had no account/API key, so the host showed its "get started" sign-in dialog and the account menu's Settings could not be opened: **the settings section's rendering was not checked on either host**. What was checked is the sidebar 「收工关机」 button, the plugin's welcome card and the read-only routes.
+- Real instances were read-only GETs only: no shutdown was clicked, no restart/hot reload was triggered, no real shutdown command was run, and this version is **not published** yet.
 
 ## What it does
 
@@ -41,7 +69,7 @@ The answer carries a **`did`** key naming the gear that was really used. **`rest
 
 The other half of that: on a host with **no way to restart at all**, the plugin used to promise "queued", discover only at execution time that there was no method, roll back, and do nothing. That check now happens **before** queueing — no method means no queue, an honest failure, and the missing setting named (a restart command, or a desktop program path).
 
-There is also a **countdown shutdown**: a moon button at the bottom of the sidebar waits for every conversation to finish, counts down on screen, and powers the machine off.
+There is also a **countdown shutdown**: a moon button at the bottom of the sidebar waits for every conversation to finish, counts down on screen, and powers the machine off. Its intent is a **one-shot ticket**: it is spent and confirmed on disk before the command goes out, it is never retried automatically once a command has started, and it is valid only within the same system boot. See [Countdown shutdown](#countdown-shutdown-a-one-shot-intent-valid-only-in-the-same-system-boot).
 
 **4. It stops asking you questions once you have gone.** While that countdown shutdown is armed, the tools that ask you to decide something are held back: the model is told you are away, that the question belongs in the reply body, and that it should carry on with what you already approved. Turn the switch off and nothing is held back. Only the ask-type tools are affected — writing files, running commands and delegating work pass untouched — and it adds nothing permanent to a conversation: the only text is the one line a blocked question gets back.
 
@@ -230,6 +258,20 @@ The four **market probe** keys — `marketStatusUrl`, `marketProbeTimeoutMs`, `m
 in the profile row or through the configuration API. The defaults in the table above are the ones the probe
 actually uses.
 
+## Countdown shutdown: a one-shot intent, valid only in the same system boot
+
+The moon button arms a **one-shot shutdown intent**. Since 1.2.7 the ticket is spent before the shutdown command is sent, and it only counts in the system boot in which it was armed.
+
+- **Spent and confirmed on disk before the command goes out.** Once the countdown is over, the gate allows the shutdown and this is not a dry run, the plugin first clears the intent and saves the state with the strict synchronous writer (write, flush, rename, then read back and compare field by field). Only after that succeeds is the shutdown command started. If the strict write fails, **no shutdown command is started at all**: the intent stays armed on disk, the in-memory state is rolled back to armed and waiting, no "cleared" or "completed" record is written, and the status says the shutdown intent could not be written to disk, that no shutdown command was executed, and that it will continue once writing recovers.
+- **Once a command has started, the ticket is gone.** Whether the command exits with code 0, is killed by a signal, is still running when the wait window ends, or gives no observable result at all, it counts as consumed: it is not sent again automatically, no fallback command is tried after a command has actually started, and no later DSH restart or reload brings it back. An unknown result is reported as "the shutdown command has been sent; the result is unknown; it will not shut down again automatically" — without telling you to press the button again. Only two cases count as failure: the command clearly could not be started (none of the primary or fallback commands started), or a shutdown command ran and was refused by the system (a non-zero exit code; a refusal stops the chain and wins over "not started"). Only these two say the machine is still on and you may press the moon button again — and they, too, never retry by themselves. A dry run sends nothing, reports only what would have run, and its ticket is spent by the controller with a `dry-run` record.
+- **Only valid within the same system boot.** The saved intent carries a format version and the identity of the system boot in which it was armed. Within the same boot, after a normal DSH restart or a hot reload, an intent that has not been spent yet is restored and keeps waiting for every conversation to finish, and then shuts the machine down once. After a full reboot or power cycle, when the boot identity differs, or when it cannot be read, the intent is not restored: it is cleared with an expired/old-record trace. On Linux/WSL the identity comes from the kernel boot id. On Windows and macOS there is no boot id to read directly, so the boot time is derived from the system uptime and compared with a two-minute tolerance, together with a check that the intent was armed no earlier than this boot — an estimate, not a precise identifier. At worst a record from the same boot is judged as belonging to a different boot and is not restored; it never causes an extra shutdown.
+- **Legacy records and bad values are never honoured.** An old armed record without a format version is never restored automatically, whatever it says: it is cleared and leaves an old-record trace. A record with an unrecognised version or invalid fields either is dropped outright or fails the restore check as unusable — it never arms anything.
+- **The record tells "submitted, result not confirmed" apart from final and stale.** `last-sleep.json` is now written in phases; the exact fields are listed under [What `last-sleep.json` records](#what-last-sleepjson-records). The trace is only a witness, not a gate: once the ticket has been spent with the strict write, failing to write the submitted or final trace only logs a warning and never changes the safety decision.
+- **Leftover temporary trace files of its own are cleaned up.** When the plugin activates, and before every new `last-sleep.json` record is written, it cleans only its own leftover temporary trace files at the top level of the state directory: plain files whose names match `last-sleep.json.tmp-` followed by exactly 12 lowercase hexadecimal digits. It does not recurse and never deletes directories, symbolic links, the official `last-sleep.json`, any `state.json.tmp-*`, or any other file. A cleanup that fails only logs a warning and does not affect the shutdown flow; when a trace write fails, its own just-created temporary file is removed on a best-effort basis.
+- **The gate before the command is unchanged.** A blocked shutdown (a busy conversation, a plugin install in progress, a pending restart, a goal still running) keeps the intent: the ticket is not spent, nothing is started and no final record is written.
+
+**What was verified this round.** Only automated tests and fault injection — fake spawners in an isolated sandbox, including killing the plugin process right after a fake command has started. No real machine was actually shut down or rebooted for this round, and no claim is made about real-host shutdown behaviour.
+
 ## What the restart waits for
 
 A restart is queued, not cut through. The gate waits for the work that is still going on — and the graceful
@@ -261,6 +303,8 @@ A plugin joins through the optional service `continuumRecovery`, with one method
 
 **The built-in recovery of the third-party `@nanmicoder/dsh-agent-teams` plugin is one of them.** By default it resumes only the teams **this** restart interrupted: a team you stopped by hand and a plan that was never approved are never touched.
 
+**Workspace discovery knows both registry shapes (1.2.7).** When the recovery scan reads the registered workspaces it accepts the old v2 rows (`tables.workspaces[*].path`) and the 0.4.0-alpha v3 rows, where a workspace names an environment (`defaultEnvironmentId`) and the directory is the first `kind: "dir"` resource under `tables.environments[id].resources`; object maps and arrays are both read, and a row that cannot be understood is skipped without hiding the others. In the isolated 0.4.0-alpha.2 web run, the real v3 `workspace.json` written by the host was read back to that workspace's directory by the plugin's own reader.
+
 ## Where it writes
 
 | Path | What |
@@ -269,7 +313,7 @@ A plugin joins through the optional service `continuumRecovery`, with one method
 | `~/.dsh/storages/dsh-autorestart/backups/<stamp>/` | `config/` + `node_modules-link/` of one snapshot |
 | `~/.dsh/storages/dsh-autorestart/last-cookie-clear.json` | How many credentials the last clear removed |
 | `~/.dsh/storages/dsh-autorestart/access.json` | The loopback port and token the plugin listens on |
-| `~/.dsh/storages/dsh-autorestart/last-sleep.json` | When and why the last shutdown intent was cleared (`at` / `reason` / `armedAt` / `countdownSeconds`) |
+| `~/.dsh/storages/dsh-autorestart/last-sleep.json` | **The trace of the last shutdown intent**: a record submitted before the command (sent, result not confirmed yet), a final record with the outcome, or a stale record for an intent that was not restored after a boot. Phases, reasons and fields are listed under [What `last-sleep.json` records](#what-last-sleepjson-records) |
 | `~/.dsh/storages/dsh-autorestart/last-restart-verdict.json` | The **most recent** restart verdict: whether it succeeded, how long it took, and whether the process changed (the `bootId` before and after) |
 | `~/.dsh/storages/dsh-autorestart/restart-history.jsonl` | **The restart ledger**: one line per restart event, keeping at most 200 entries / 1 MB. Each line carries whether the process actually changed and which request it settles |
 | `~/.dsh/storages/dsh-autorestart/desktop-window-state.json` | **The geometry of the desktop window**: position, size and maximized state (desktop client only) |
@@ -280,6 +324,20 @@ A plugin joins through the optional service `continuumRecovery`, with one method
 **Which of these may be deleted**: all three are runtime records, not state. `state.json` is the source of truth for the restart cycle — delete any of the three and the plugin simply recreates it (the next apply writes the conclusion again, the next boot writes the recovery again). What you lose is the history: `apply-history.jsonl` loses the record of the earlier calls, and the other two lose the conclusion of the last run. Nothing in the plugin decides on them — they exist to be READ by you.
 
 **How to use the ledger**: to find any run that claimed success while the process never changed, look at `falseSuccess` on each line — `true` means exactly that. The three answers are kept apart: changed (`true`) / **not changed** (`false`) / **cannot tell** (`null`, e.g. still queued, or the host reported no pid). **"Cannot tell" is deliberately not "not changed"**: turning "don't know" into "didn't happen" would just manufacture a new false conclusion.
+
+### What `last-sleep.json` records
+
+`last-sleep.json` is the trace of the last shutdown intent — a witness, not a gate. Since 1.2.7 it is written in phases:
+
+| Phase | When it is written | What it says |
+|---|---|---|
+| **`submitted`** — submitted, result not confirmed | Right after the strictly written clearance and before the shutdown command is started (best effort). | `reason: "shutdown-submitted"`, `at`, `armedAt`, `countdownSeconds`, `hostSession`, `command`, `args`, `confirmed: false`, `verdict: null`. It says the ticket has been spent and a command is about to be issued — never that it completed. If the process is killed now, the file stays at this phase: sent, result not confirmed. |
+| **`final`** — the outcome | When the run's answer arrives (or when an unspent intent is cancelled or dry-run). | `reason`: `shutdown-completed` (exit code 0), `shutdown-unknown` (sent but result unknown: killed by a signal, still running, or not observable), `shutdown-failed` (clearly never started, or refused by the system), `dry-run`, or `cancelled`; plus `verdict` (`executed` / `unknown` / `refused` / `not-started` / `dry-run` / `cancelled`), `confirmed`, `exitCode`, `error`, `finishedAt`, `at`, the intent metadata (`armedAt`, `countdownSeconds`, `hostSession`), and `command` / `args` when a command was involved. `stillRunning: true` or `observed: false` is kept when the run reported it. |
+| **`stale`** — not restored | When a recorded intent found at boot or reload is not honoured: another system boot, an unreadable identity, a legacy record, an unsupported version, a bad value. | `reason`: `expired-host-session` (a different boot, or the intent was not armed during this boot), `host-session-unknown` (no usable identity in the record or readable now), `legacy-version` (old record without a version), `unsupported-version`, or `bad-value`; plus the precise `cause` (`host-session-changed`, `missing-host-session`, `host-session-unknown`, `legacy-version`, `unsupported-version`, `bad-value`), `at`, `armedAt`, `countdownSeconds`, `hostSession`. It never says completed or cleared. |
+
+- A file at `phase: "submitted"` (or a `final` record with `verdict: "unknown"`) does **not** mean the machine is still on: it means a command was sent and its result was not confirmed. In both cases the ticket is spent and nothing is sent again automatically.
+- For an unspent intent (cancel or dry-run), a `final` record is written only after the clearance has been confirmed on disk; if that fails, the armed record stays and no cleared record is written.
+- Older versions wrote a single record with only `at` / `reason` / `armedAt` / `countdownSeconds` (`shutdown-completed`, `shutdown-failed`, `dry-run`, `cancelled`). Those old files are history; whether an intent is restored is decided from `state.json`, never from this trace.
 
 ### The window of the desktop client — position, size and maximized state
 
@@ -429,7 +487,7 @@ visible rather than implied.
 |---|---|
 | Windows desktop client (`restartMode: app`) | Verified on the real machine |
 | Hosted `dsh web` on WSL with systemd (`restartMode: command`) | Verified on a real instance |
-| Hosted `dsh web` on Windows | Not verified |
+| Hosted `dsh web` on Windows | Plugin activation, page entry and read-only plugin routes verified on isolated web instances (0.4.0-alpha.2 and 0.3.0-rc.5); restart/shutdown were not exercised there |
 | WSL without systemd, native Linux | Not verified |
 
 macOS, a remote SSH session without a graphical session and containers are **out of scope** — not
@@ -575,6 +633,16 @@ never presented as if it were in the repository.
 ## License
 
 MIT
+
+## Recently added (within 1.2.7)
+
+- **The countdown shutdown is a one-shot ticket.** The intent is cleared and strictly written to disk (read back and compared) before the command goes out; if that write fails nothing is started and the intent is kept. Once a command has started, the ticket is spent for good — exit code 0, killed by a signal, still running, or no observable result never cause another automatic shutdown or a fallback attempt. An unknown result says the command was sent and the outcome is unknown; only a command that never started or was refused by the system is reported as a failure.
+- **The intent is valid only within the same system boot.** A normal DSH restart or reload in the same boot restores an unspent intent and keeps waiting; a full reboot or power cycle, a changed boot identity, or an unreadable identity clears it and records why. Legacy armed records without a version marker are never restored automatically, and bad values are discarded.
+- **Records say which stage they are at.** `last-sleep.json` is written as a `submitted` stage record before the command (result not confirmed) and completed to `final` afterwards; records that are not restored are written as `stale`. [The shutdown section](#countdown-shutdown-a-one-shot-intent-valid-only-in-the-same-system-boot) has the details.
+- **One 1.2.7 runs on current 0.3 and 0.4.0-alpha.1 / 0.4.0-alpha.2.** The timer service key moved on the 0.4.0-alpha line, so the plugin injects no timer key: it uses the host's timer functions when offered and owns its timers otherwise. Workspace recovery reads both v2 rows and the 0.4.0-alpha v3 environment-based rows. `engines.dsh` now reads `>=0.2.2-rc.2 <0.4.0-0 || >=0.4.0-alpha.1 <=0.4.0-alpha.2`. [Host compatibility](#host-compatibility-one-127-for-current-03-and-0400-alpha) has the details.
+- **Real isolated web runs and their limits.** Isolated hosted `dsh web` instances on 0.4.0-alpha.2 and 0.3.0-rc.5 both activated 1.2.7, showed the sidebar sleep button and welcome card, and answered the read-only health/sleep routes with 200 (health: `configSchema:true` with `schemastery:"npm-fallback"` on alpha.2 and `"asar-fallback"` on 0.3.0-rc.5); alpha.2's real v3 workspace registry was read back to its workspace directory. Real runs were web-only and read-only: no desktop upgrade to alpha.2 was tested, alpha.1 has automated coverage only, the settings section could not be opened behind the sign-in dialog, and this version is not published. Automated: host compatibility + schema-resolution 36 passed; sleep executor + sleep 99 passed; full suite `tests 2197 / pass 2197 / fail 0`.
+- **Config schema works on the alpha.2 npm layout.** The resolver finds `@deepseek-ai/schemastery` beside the host package under `node_modules/@deepseek-ai/dsh/` through that package's own `exports` / `main`, while keeping the bare-import and desktop `app.asar` / `app.asar.unpacked` paths; neither host logs "Config schema is unavailable".
+- **Verification:** host compatibility ran on isolated hosted web instances; shutdown itself was checked with automated tests and fault injection only; no real machine was shut down for this round, and 1.2.7 is not published yet.
 
 ## Recently added (within 1.2.6)
 

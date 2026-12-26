@@ -146,9 +146,22 @@ function install() {
   fs.mkdirSync(profile, { recursive: true })
   const previousProfileDir = process.env.DSH_PROFILE_DIR
   process.env.DSH_PROFILE_DIR = profile
+  // THE HARNESS HOME IS PART OF THE SANDBOX TOO (F1, 2026-12-26). The plugin's
+  // runtime.persist() asks resolveProfileDirDetailed() for the profile and that
+  // resolver REMEMBERS the answer in `<DSH_HOME>/storages/dsh-autorestart/
+  // profile-dir.json` by default. Redirecting only DSH_PROFILE_DIR left DSH_HOME
+  // pointing at the real `~/.dsh`, so every mounted test rewrote the production
+  // memo with this sandbox profile. Point DSH_HOME at a directory under the
+  // same scratch base and restore the previous value when the process exits.
+  const dshHome = path.join(base, 'dsh-home')
+  fs.mkdirSync(dshHome, { recursive: true })
+  const previousDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dshHome
   process.on('exit', () => {
     if (previousProfileDir === undefined) delete process.env.DSH_PROFILE_DIR
     else process.env.DSH_PROFILE_DIR = previousProfileDir
+    if (previousDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousDshHome
   })
 
   // (2) THE MARKET'S STATUS ROUTE. `probeMarketStatus` reads it through

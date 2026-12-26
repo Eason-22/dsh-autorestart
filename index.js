@@ -23,7 +23,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { collectCapabilities, compareCapabilities, listDisappearances } from './lib/plugin-watch.js'
 import {
   PLUGIN_FILES_MAX_BLOCK_MS,
@@ -100,7 +100,13 @@ import {
   stampResumedGoal,
   willBeResumed,
   writeState,
+  writeStateStrict,
 } from './lib/checkpoint.js'
+import {
+  currentHostSession,
+  isRestorableSleepIntent,
+} from './lib/host-session.js'
+import { createPluginTimer } from './lib/plugin-timer.js'
 import {
   cancelRefusalReason,
   describeRestartPhase,
@@ -963,7 +969,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.2.6'
+const PLUGIN_VERSION_FALLBACK = '1.2.7'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -1095,6 +1101,10 @@ function isFeatureSeen(recorded, current) {
  */
 let schemastery
 let schemasterySource = 'unresolved'
+// Which trusted fallback family supplied the schema: the desktop asar bundle
+// (`app.asar` / `app.asar.unpacked`) or the npm-installed host's own
+// node_modules. The health route reports this coarse label, never a path.
+let schemasteryFallbackKind = 'asar-fallback'
 try {
   schemastery = (await import('@deepseek-ai/schemastery')).default
   schemasterySource = 'bare-specifier'
@@ -1102,40 +1112,183 @@ try {
   schemastery = undefined
 }
 if (schemastery === undefined) {
-  for (const candidate of schemasteryCandidates()) {
+  for (const candidate of schemasteryCandidateEntries()) {
     try {
-      const loaded = await import(candidate)
+      const loaded = await import(candidate.url)
       schemastery = loaded.default ?? loaded
-      schemasterySource = candidate
+      schemasterySource = candidate.url
+      schemasteryFallbackKind = candidate.kind
       break
     } catch {}
   }
 }
 
-/** Absolute file URLs where the running dsh installation keeps schemastery. */
-function schemasteryCandidates() {
-  const rel = ['dsh', 'node_modules', '@deepseek-ai', 'schemastery', 'lib', 'index.mjs']
+/**
+ * The trusted places where the running host keeps `@deepseek-ai/schemastery`,
+ * as `{ url, kind }` entries in the order they are tried. Nothing here throws:
+ * a missing or unreadable place simply contributes no candidate, and the
+ * caller's per-candidate `try/catch` keeps a failed load from breaking boot.
+ *
+ * 1. Desktop asar layout (unchanged since 1.2.x): the plugin lives under the
+ *    host's resources directory, so try
+ *      <resources>/app.asar/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs
+ *      <resources>/app.asar.unpacked/dsh/node_modules/@deepseek-ai/schemastery/lib/index.mjs
+ *    and the same path below any `app.asar` segment seen in argv.
+ * 2. npm-installed host (0.4.0-alpha.2 measured): the CLI main script is
+ *    <prefix>/node_modules/@deepseek-ai/dsh/lib/bin.js and npm hoists the
+ *    dependency to <prefix>/node_modules/@deepseek-ai/schemastery. From the
+ *    real main entry (process.argv[1], plus execPath if it ever lives in the
+ *    package) derive the host package and ask the sibling package's own
+ *    package.json (`exports` → `module` → `main`) for its ESM entry. Only the
+ *    two dependency locations of that host package are probed — first its
+ *    nested node_modules, then the hoisted sibling; no disk-wide scan.
+ */
+function schemasteryCandidateEntries({
+  resourcesPath = process.resourcesPath,
+  argv = process.argv,
+  execPath = process.execPath,
+} = {}) {
   const out = []
-  const push = (root) => {
-    if (typeof root !== 'string' || root.trim() === '') return
-    const file = path.join(root, ...rel)
-    try {
-      out.push(new URL(`file:///${file.replace(/\\/g, '/')}`).href)
-    } catch {}
+  const seen = new Set()
+  const add = (url, kind) => {
+    if (typeof url !== 'string' || url === '' || seen.has(url)) return
+    seen.add(url)
+    out.push({ url, kind })
   }
+  const addFile = (file, kind) => {
+    if (typeof file !== 'string' || file.trim() === '') return
+    try { add(pathToFileURL(file).href, kind) } catch {}
+  }
+
+  // 1. Desktop asar / asar.unpacked (the original candidates, in the original order).
+  const rel = ['dsh', 'node_modules', '@deepseek-ai', 'schemastery', 'lib', 'index.mjs']
   try {
-    if (process.resourcesPath) {
-      push(path.join(process.resourcesPath, 'app.asar'))
-      push(path.join(process.resourcesPath, 'app.asar.unpacked'))
+    if (resourcesPath) {
+      addFile(path.join(resourcesPath, 'app.asar', ...rel), 'asar-fallback')
+      addFile(path.join(resourcesPath, 'app.asar.unpacked', ...rel), 'asar-fallback')
     }
   } catch {}
-  for (const arg of process.argv.slice(1)) {
+  for (const arg of Array.isArray(argv) ? argv.slice(1) : []) {
     if (typeof arg !== 'string') continue
     const index = arg.indexOf('app.asar')
     if (index < 0) continue
-    push(arg.slice(0, index + 'app.asar'.length))
+    addFile(path.join(arg.slice(0, index + 'app.asar'.length), ...rel), 'asar-fallback')
   }
-  return [...new Set(out)]
+
+  // 2. npm-installed host: entries derived from where the host's main script lives.
+  for (const file of schemasteryNpmEntries({ argv, execPath })) addFile(file, 'npm-fallback')
+  return out
+}
+
+/**
+ * Candidate schemastery entry files for an npm-installed host, derived ONLY
+ * from trusted filesystem positions: the main script (and execPath) must sit
+ * inside `<...>/node_modules/@deepseek-ai/dsh/`. Both the raw path and its
+ * realpath are considered (a global bin symlink or pnpm store path still lands
+ * inside a node_modules tree). Anything else — a plain test runner, a user
+ * script, a random CLI argument — yields no candidate.
+ */
+function schemasteryNpmEntries({ argv = process.argv, execPath = process.execPath } = {}) {
+  const out = []
+  const seenPackages = new Set()
+  const visit = (entry) => {
+    if (typeof entry !== 'string' || entry.trim() === '') return
+    let absolute = ''
+    try { absolute = path.resolve(entry) } catch { return }
+    const variants = [absolute]
+    try {
+      const real = fs.realpathSync(absolute)
+      if (typeof real === 'string' && real !== '' && real !== absolute) variants.push(real)
+    } catch { /* a path that does not exist on disk (a pure call) is still checked lexically */ }
+    for (const variant of variants) {
+      const parts = variant.split(path.sep)
+      let match = -1
+      // The last `node_modules/@deepseek-ai/dsh` wins (pnpm's nested store path).
+      for (let i = parts.length - 4; i >= 0; i -= 1) {
+        if (parts[i].toLowerCase() === 'node_modules'
+          && parts[i + 1].toLowerCase() === '@deepseek-ai'
+          && parts[i + 2].toLowerCase() === 'dsh') {
+          match = i
+          break
+        }
+      }
+      if (match < 0) continue
+      const modulesDir = parts.slice(0, match + 1).join(path.sep)
+      if (modulesDir === '') continue
+      const hostDir = path.join(modulesDir, '@deepseek-ai', 'dsh')
+      for (const schemasteryDir of [
+        path.join(hostDir, 'node_modules', '@deepseek-ai', 'schemastery'),
+        path.join(modulesDir, '@deepseek-ai', 'schemastery'),
+      ]) {
+        if (seenPackages.has(schemasteryDir)) continue
+        seenPackages.add(schemasteryDir)
+        const file = schemasteryEntryOf(schemasteryDir)
+        if (file !== '') out.push(file)
+      }
+    }
+  }
+  try { visit(Array.isArray(argv) ? argv[1] : undefined) } catch {}
+  try { visit(execPath) } catch {}
+  return out
+}
+
+/**
+ * The ESM entry file of one schemastery package directory, read from its own
+ * package.json (`exports` for the import condition, then `module`, then
+ * `main`; `lib/index.mjs` is the conventional last resort). Returns '' when
+ * the directory does not exist; never throws.
+ */
+function schemasteryEntryOf(packageDir) {
+  let exists = false
+  try { exists = fs.existsSync(packageDir) } catch { exists = false }
+  if (!exists) return ''
+  const pick = (value) => {
+    if (typeof value === 'string') return value
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const hit = pick(item)
+        if (hit !== '') return hit
+      }
+      return ''
+    }
+    if (value && typeof value === 'object') {
+      // Import-condition preference order; nested conditions are followed recursively.
+      for (const key of ['import', 'node', 'default', 'module']) {
+        if (Object.prototype.hasOwnProperty.call(value, key)) {
+          const hit = pick(value[key])
+          if (hit !== '') return hit
+        }
+      }
+    }
+    return ''
+  }
+  let target = ''
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8'))
+    if (pkg && typeof pkg === 'object' && !Array.isArray(pkg)) {
+      if (pkg.exports !== undefined) {
+        if (typeof pkg.exports === 'string' || Array.isArray(pkg.exports)) {
+          target = pick(pkg.exports)
+        } else if (pkg.exports && typeof pkg.exports === 'object') {
+          if (Object.prototype.hasOwnProperty.call(pkg.exports, '.')) {
+            target = pick(pkg.exports['.'])
+          } else if (!Object.keys(pkg.exports).some((key) => key.startsWith('.'))) {
+            // `exports` is a bare condition map: { import, require, default, ... }.
+            target = pick(pkg.exports)
+          }
+        }
+      }
+      if (target === '') target = pick(pkg.module)
+      if (target === '') target = pick(pkg.main)
+    }
+  } catch { /* unreadable/invalid package.json: try the conventional file below */ }
+  if (target === '') target = path.join('lib', 'index.mjs')
+  try { return path.resolve(packageDir, target) } catch { return '' }
+}
+
+/** Absolute file URLs where the running dsh installation keeps schemastery. */
+function schemasteryCandidates(options) {
+  return schemasteryCandidateEntries(options).map((entry) => entry.url)
 }
 
 /** Loader row id for this plugin. */
@@ -1195,8 +1348,14 @@ function delay(ms) {
  * (`resolveAgent`) or, as a fallback, through `prompt` (which resumes the cold
  * session and admits the message in one step). It is still looked up
  * defensively so a composition that provides it late still resumes.
+ *
+ * NO TIMER KEY IS INJECTED (C-HOST-1, 2026-12-26): `inject` is a hard
+ * dependency, and the host's timer service moved from `'timer'` (0.3) to
+ * `'std:timer'` (0.4.0-alpha.2) — injecting either key, or both, leaves the
+ * plugin silently inactive on the other host. The plugin owns its timers via
+ * `lib/plugin-timer.js` instead (see `createPluginTimer`).
  */
-export const inject = ['agents', 'goals', 'tools', 'timer', 'sessionController']
+export const inject = ['agents', 'goals', 'tools', 'sessionController']
 
 /**
  * Validated loader row config. Exported so the Plugin Manager / config editor can show
@@ -4740,24 +4899,123 @@ export function sleepTracePath(stateDir) {
 }
 
 /**
+ * The EXACT name of a sleep-trace temporary file:
+ * `last-sleep.json.tmp-` + 12 lowercase hex characters (the 6 random bytes
+ * `writeSleepTraceRecord` appends). Nothing else is ever touched by the sweep.
+ */
+const SLEEP_TRACE_TEMP_NAME = /^last-sleep\.json\.tmp-[0-9a-f]{12}$/
+
+/**
+ * Sweep ONLY this plugin's own orphaned sleep-trace temporary files.
+ *
+ * A trace is written as `last-sleep.json.tmp-<12 hex>` and then renamed over
+ * `last-sleep.json`. A process killed between the two leaves the temporary
+ * file behind for ever; this sweep removes those orphans and nothing else.
+ *
+ * The rules are deliberately narrow:
+ *   - only the TOP LEVEL of `stateDir` is read (never recursive);
+ *   - only a name that EXACTLY matches `last-sleep.json.tmp-[0-9a-f]{12}` is a
+ *     candidate (not `.tmp-` of the checkpoint, not another prefix, not
+ *     uppercase hex, not a longer suffix, not `last-sleep.json` itself);
+ *   - only an entry whose `lstat` says "regular file, not a symbolic link" is
+ *     unlinked — a directory wearing the same name, a symlink, a junction or
+ *     any other kind of entry is left alone (lstat never follows a link);
+ *   - a failure (readdir / lstat / unlink) is reported through `log.warn` and
+ *     the sweep moves on: it NEVER throws and never blocks the sleep flow.
+ *
+ * @param {string} stateDir
+ * @param {{
+ *   readdir?: (dir: string) => string[],
+ *   lstat?: (target: string) => fs.Stats,
+ *   unlink?: (target: string) => void,
+ *   log?: { warn?: Function }|null,
+ * }} [io]
+ * @returns {{ scanned: number, candidates: number, removed: string[], failed: string[] }}
+ */
+export function sweepSleepTraceTemps(stateDir, {
+  readdir = (dir) => fs.readdirSync(dir),
+  lstat = (target) => fs.lstatSync(target),
+  unlink = (target) => fs.unlinkSync(target),
+  log = null,
+} = {}) {
+  const report = { scanned: 0, candidates: 0, removed: [], failed: [] }
+  const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
+  if (dir === '') return report
+  const warn = (message, detail) => {
+    if (log && typeof log.warn === 'function') log.warn(message, detail)
+  }
+  let names
+  try {
+    names = readdir(dir)
+  } catch (error) {
+    // A state directory that cannot be read (missing, unreadable, ...) simply
+    // has nothing swept this time: warn and carry on, never throw.
+    warn('could not read the state directory to sweep orphaned sleep trace temp files:', String(error))
+    return report
+  }
+  if (!Array.isArray(names)) return report
+  for (const name of names) {
+    if (typeof name !== 'string') continue
+    report.scanned += 1
+    if (!SLEEP_TRACE_TEMP_NAME.test(name)) continue
+    report.candidates += 1
+    const target = path.join(dir, name)
+    try {
+      const stats = lstat(target)
+      if (!stats
+        || typeof stats.isFile !== 'function'
+        || stats.isFile() !== true
+        || (typeof stats.isSymbolicLink === 'function' && stats.isSymbolicLink() === true)) continue
+      unlink(target)
+      report.removed.push(name)
+    } catch (error) {
+      report.failed.push(name)
+      warn('could not remove an orphaned sleep trace temp file:', `${name}: ${String(error)}`)
+    }
+  }
+  return report
+}
+
+/**
  * Write the trace of the last disarmed shutdown intent (atomically: a
  * temporary file + a rename, so a half-written trace is never read).
+ *
+ * Before writing, the orphaned temporary files of earlier trace writes are
+ * swept (`sweepSleepTraceTemps`: only this plugin's own
+ * `last-sleep.json.tmp-<12 hex>` regular files in this directory). After a
+ * failed write or rename, the temporary file THIS call created is removed on
+ * a best-effort basis.
  *
  * It NEVER throws: a trace that cannot be written must not break the
  * shutdown flow — the caller gets `{ ok: false, error }` instead.
  *
  * @param {string} stateDir
  * @param {object} record
- * @param {{ writeFile?: Function, rename?: Function, mkdir?: Function }} [io]
+ * @param {{
+ *   writeFile?: Function,
+ *   rename?: Function,
+ *   mkdir?: Function,
+ *   unlink?: Function,
+ *   readdir?: Function,
+ *   lstat?: Function,
+ *   log?: { warn?: Function }|null,
+ * }} [io]
  * @returns {{ ok: boolean, path: string, error: string|null }}
  */
 export function writeSleepTraceRecord(stateDir, record, {
   writeFile = (target, content) => fs.writeFileSync(target, content, 'utf8'),
   rename = (from, to) => fs.renameSync(from, to),
   mkdir = (dir) => fs.mkdirSync(dir, { recursive: true }),
+  unlink = (target) => fs.unlinkSync(target),
+  readdir = (dir) => fs.readdirSync(dir),
+  lstat = (target) => fs.lstatSync(target),
+  log = null,
 } = {}) {
   const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
   if (dir === '') return { ok: false, path: '', error: 'there is no state directory to write the sleep trace into' }
+  // Housekeeping first: remove only our own orphaned trace temps. Best effort:
+  // the sweep never throws and never blocks the write below.
+  sweepSleepTraceTemps(dir, { readdir, lstat, unlink, log })
   const target = sleepTracePath(dir)
   const temporary = target + '.tmp-' + crypto.randomBytes(6).toString('hex')
   try {
@@ -4766,6 +5024,10 @@ export function writeSleepTraceRecord(stateDir, record, {
     rename(temporary, target)
     return { ok: true, path: target, error: null }
   } catch (error) {
+    // Best effort: the temp file THIS call just created must not be left behind.
+    try {
+      unlink(temporary)
+    } catch {}
     return { ok: false, path: target, error: String(error && error.message ? error.message : error) }
   }
 }
@@ -4786,6 +5048,35 @@ export function readSleepTraceRecord(stateDir) {
     return isPlainObject(parsed) ? parsed : null
   } catch {
     return null
+  }
+}
+
+/**
+ * The trace reason of a persisted shutdown intent that was NOT restored.
+ *
+ * `isRestorableSleepIntent` answers with the precise CAUSE
+ * (`legacy-version`, `missing-host-session`, `host-session-changed`, ...).
+ * The stale trace keeps that cause in `cause` and uses the C-SLEEP-2 §4
+ * vocabulary for `reason`: an intent from another boot is an EXPIRED one, an
+ * identity that could not be established is UNKNOWN, and a v1 record stays
+ * named as the legacy shape it is.
+ *
+ * @param {unknown} cause
+ * @returns {string}
+ */
+function staleSleepTraceReason(cause) {
+  switch (cause) {
+    case 'legacy-version':
+      return 'legacy-version'
+    case 'unsupported-version':
+      return 'unsupported-version'
+    case 'host-session-changed':
+      return 'expired-host-session'
+    case 'host-session-unknown':
+    case 'missing-host-session':
+      return 'host-session-unknown'
+    default:
+      return 'bad-value'
   }
 }
 
@@ -4966,6 +5257,17 @@ export function decidePendingRestartOnBoot({
  */
 export function createRuntime(ctx, config, options = {}) {
   const log = createLogger(ctx)
+  // C-HOST-1: every timer in this plugin goes through the plugin-owned adapter
+  // (lib/plugin-timer.js). `apply` builds ONE adapter per plugin instance and
+  // passes it in; a direct `createRuntime` call (tests, tools) gets its own.
+  // `ctx.interval` / `ctx.timeout` are never called directly any more: the host
+  // moved its timer service key between releases, and timers taken from the
+  // host service would outlive this plugin's fiber after a hot reload.
+  const timer = options.timer
+    && typeof options.timer.interval === 'function'
+    && typeof options.timer.timeout === 'function'
+    ? options.timer
+    : createPluginTimer(ctx)
   const env = {
     ...detectEnvironment(),
     ...(options.env && typeof options.env === 'object' ? options.env : {}),
@@ -5173,6 +5475,36 @@ export function createRuntime(ctx, config, options = {}) {
     }
   }
 
+  /**
+   * THE STRICT CHECKPOINT WRITE (C-SLEEP-2 §5).
+   *
+   * Used only for the one-time shutdown ticket: the ticket may only be spent
+   * when the cleared checkpoint is DURABLY on disk before the shutdown command
+   * is spawned. `persist` above keeps its forgiving behaviour (swallow + warn)
+   * for every other caller; this one answers the caller synchronously:
+   *
+   *   true   the atomic write, fsync, rename and read-back verification all
+   *          succeeded — the sleep section on disk is what was written;
+   *   false  anything failed (the caller must roll back its own ticket state
+   *          and must not spawn anything).
+   *
+   * The failure is recorded in `lastPersistError` and logged, exactly like a
+   * failing ordinary persist, but it is never swallowed silently.
+   *
+   * @returns {boolean}
+   */
+  const persistStrict = () => {
+    try {
+      writeStateStrict(stateFile, writeProfileDirFact(state, resolveProfileDirDetailed(), Date.now()), Date.now())
+      lastPersistError = undefined
+      return true
+    } catch (error) {
+      lastPersistError = String(error)
+      log.warn(`could not strictly write checkpoint ${stateFile}:`, String(error))
+      return false
+    }
+  }
+
   const stopPolling = () => {
     if (typeof pollTimer === 'function') {
       try {
@@ -5184,7 +5516,7 @@ export function createRuntime(ctx, config, options = {}) {
 
   const startPolling = () => {
     if (pollTimer !== undefined) return
-    pollTimer = ctx.interval(() => {
+    pollTimer = timer.interval(() => {
       try {
         tick()
       } catch (error) {
@@ -7058,7 +7390,7 @@ const titleOfSummary = (item) => {
    */
   const armGateRecoveryTimer = () => {
     try {
-      ctx.timeout(() => {
+      timer.timeout(() => {
         if (disposed || !state.restart || state.phase !== 'restarting') return
         const aborts = (Number(state.restart.gateAborts) || 0) + 1
         state.restart.gateAborts = aborts
@@ -7153,7 +7485,7 @@ const titleOfSummary = (item) => {
    */
   const armRestartBusyWatch = () => {
     stopRestartBusyWatch()
-    restartBusyTimer = ctx.interval(() => {
+    restartBusyTimer = timer.interval(() => {
       if (disposed) return stopRestartBusyWatch()
       const record = state.restartPhase
       // Only a stage that still claims 'restarting' is watched: every other
@@ -10387,11 +10719,12 @@ const titleOfSummary = (item) => {
   // pending yet. So the record is looked for on its own timer - one cheap
   // file check per second - and the gate's own tick does the same thing.
   //
-  // IT IS NOT A `ctx.interval` ON PURPOSE: the plugin's own timers are the
-  // host's business, and a timer that runs for the whole life of the plugin
-  // would show up in every count of "the timers this plugin has armed". This
-  // one belongs to the hand-over alone, it is released with the plugin
-  // (`markDisposed`), and it does not hold the process open.
+  // THIS WATCHER OWNS ITS TIMER, LIKE EVERY TIMER IN THIS PLUGIN (C-HOST-1):
+  // timers are no longer the host's business — the plugin creates its own
+  // unref'ed global interval and releases it with the plugin (`markDisposed`
+  // calls `stopEscalationWatch`), so it does not outlive a hot reload and the
+  // host's timer service key (`timer` on 0.3 vs `std:timer` on alpha.2) does
+  // not matter here. Every other timer goes through `lib/plugin-timer.js`.
   let escalationTimer = null
   const stopEscalationWatch = () => {
     if (escalationTimer === null) return
@@ -11568,6 +11901,7 @@ const titleOfSummary = (item) => {
     checkpointExisted: loaded.existed === true,
     log,
     persist,
+    persistStrict,
     /**
      * Persist one or more user choices into the profile row of this plugin.
      *
@@ -18070,7 +18404,11 @@ function effectiveSleepPlan(plan, config) {
  * @param {object} ctx
  * @param {object} runtime
  * @param {object} config
- * @param {{ sleepNow?: () => number, sleepSpawn?: Function }} [options]
+ * `options.sleepHostSession` replaces the system-boot identity probe (default:
+ * `currentHostSession()`); the shutdown intent is bound to that identity when
+ * armed and may only be restored in the same system boot.
+ *
+ * @param {{ sleepNow?: () => number, sleepSpawn?: Function, sleepHostSession?: () => (string|null) }} [options]
  * @returns {{ plan: object, controller: object, invocation: () => object }}
  */
 function createSleepService(ctx, runtime, config, options = {}) {
@@ -18088,6 +18426,119 @@ function createSleepService(ctx, runtime, config, options = {}) {
   const final = invocation()
   const now = typeof options.sleepNow === 'function' ? options.sleepNow : () => Date.now()
   const spawn = typeof options.sleepSpawn === 'function' ? options.sleepSpawn : undefined
+  // C-HOST-1: the controller's 1 s tick is armed through the plugin-owned timer
+  // adapter (the adapter `apply` created, or one of its own for direct callers).
+  const timer = options.timer
+    && typeof options.timer.interval === 'function'
+    && typeof options.timer.timeout === 'function'
+    ? options.timer
+    : createPluginTimer(ctx)
+  // THE SYSTEM-BOOT IDENTITY OF THIS PROCESS (C-SLEEP-2 §4). The default is
+  // the real host probe (`currentHostSession`: exact kernel boot id on Linux,
+  // uptime-derived boot moment on Windows/macOS, null when it cannot be
+  // known). Tests inject a fixed value through `apply(..., { sleepHostSession })`.
+  // Anything that is not a non-empty string is "unknown" (null) — never guessed.
+  const hostSession = () => {
+    try {
+      const raw = typeof options.sleepHostSession === 'function' ? options.sleepHostSession() : currentHostSession()
+      if (typeof raw !== 'string') return null
+      const trimmed = raw.trim()
+      return trimmed === '' ? null : trimmed
+    } catch {
+      return null
+    }
+  }
+  // THE SPENT-TICKET BOOKKEEPING. `sleepIntentSnapshot` is the ticket exactly
+  // as it was taken just before it was durably cleared (step A of §3); it
+  // outlives `state.sleep` so the disarm can still report armedAt /
+  // countdownSeconds, and so a status read during "shutting-down" can show
+  // when the intent was armed. `sleepConsumed` says whether the ticket was
+  // already spent before a spawn (true) or is still live in the checkpoint
+  // (false: cancel / dry-run). `shutdownOutcome` is the run's answer, kept for
+  // the final trace record.
+  let sleepIntentSnapshot = null
+  let sleepConsumed = false
+  let shutdownOutcome = null
+
+  /** Best-effort trace write: a trace that cannot be written never breaks sleep. */
+  const writeSleepTrace = (record) => {
+    try {
+      const written = writeSleepTraceRecord(runtime.stateDir, record, { log: runtime.log })
+      if (!written.ok) runtime.log.warn('could not write the sleep trace:', written.error)
+    } catch (error) {
+      runtime.log.warn('could not write the sleep trace:', String(error))
+    }
+  }
+
+  /**
+   * STEP A OF THE ONE-SHOT CONSUME (C-SLEEP-2 §2/§3): called by `runShutdown`
+   * synchronously, after the gate allowed the shutdown and after the dry-run
+   * was ruled out, but BEFORE the first spawn (main command and every fallback).
+   *
+   * Snapshot → clearSleep → strict durable write. Only a confirmed durable
+   * write lets the run continue; on failure the in-memory ticket is restored
+   * and the hook throws, so `runShutdown` answers `intent-not-persisted` with
+   * ZERO spawns and the controller stays armed and waiting. No trace is
+   * written on that path — nothing was cleared and nothing may claim it was.
+   *
+   * On success the "submitted, result pending" trace is written (best effort):
+   * it says a command is about to be issued, NEVER that it completed.
+   */
+  const beforeSpawn = () => {
+    const live = runtime.state && runtime.state.sleep && typeof runtime.state.sleep === 'object'
+      ? runtime.state.sleep
+      : null
+    if (live === null || live.armed !== true) {
+      // FAIL CLOSED: without a live ticket there is nothing to spend, and a
+      // shutdown command must never be issued without spending one.
+      throw new Error('there is no armed shutdown intent to consume')
+    }
+    const snapshot = {
+      version: live.version,
+      armed: true,
+      armedAt: live.armedAt,
+      countdownSeconds: live.countdownSeconds === undefined ? null : live.countdownSeconds,
+      hostSession: typeof live.hostSession === 'string' ? live.hostSession : null,
+    }
+    clearSleep(runtime.state)
+    let persisted = false
+    try {
+      persisted = runtime.persistStrict() === true
+    } catch {
+      persisted = false
+    }
+    if (!persisted) {
+      // INV-3: the ticket stays in memory exactly as it was; the disk still
+      // carries the armed record (the strict writer did not confirm a change).
+      runtime.state.sleep = { ...snapshot }
+      throw new Error('the cleared shutdown intent could not be written durably')
+    }
+    // A succeeded strict write mutates `updatedAt`; the sleep section is what
+    // matters here. Keep the snapshot for the disarm and the status payload.
+    sleepIntentSnapshot = snapshot
+    sleepConsumed = true
+    shutdownOutcome = null
+    // STEP B: "submitted, result to be confirmed" — before any spawn.
+    try {
+      const planned = invocation()
+      writeSleepTrace({
+        at: Date.now(),
+        phase: 'submitted',
+        reason: 'shutdown-submitted',
+        armedAt: snapshot.armedAt,
+        countdownSeconds: snapshot.countdownSeconds,
+        hostSession: snapshot.hostSession,
+        command: typeof planned.command === 'string' ? planned.command : null,
+        args: Array.isArray(planned.args) ? planned.args.map((entry) => String(entry)) : [],
+        confirmed: false,
+        verdict: null,
+      })
+    } catch (error) {
+      runtime.log.warn('could not write the sleep trace:', String(error))
+    }
+    return { ok: true }
+  }
+
   const buildController = (seconds) => createSleepController({
     now,
     busyAgents: () => runtime.busyAgents(),
@@ -18115,58 +18566,148 @@ function createSleepService(ctx, runtime, config, options = {}) {
     // The intent is spent when the machine went off, when the shutdown failed
     // and when the user cancelled it: the checkpoint must not keep it.
     //
-    // The disarm also leaves a trace on disk: "the user armed a shutdown
-    // intent and the next morning the intent was gone" is only provable when
-    // the disarm wrote down WHEN it happened, WHY it happened and what the
-    // intent looked like before it went away.
+    // ONE-SHOT TICKET (C-SLEEP-2): for a real shutdown the ticket was ALREADY
+    // spent (snapshot → clearSleep → strict durable write) BEFORE the spawn.
+    // `state.sleep` is therefore null here, and the record is built from the
+    // snapshot — never from a guess, and never claiming more than the result
+    // supports. Only cancel/dry-run (never spent before a spawn) still clear a
+    // live record here, and only a confirmed durable write leaves a trace.
     onDisarm: (reason) => {
-      // Read the intent BEFORE it is cleared: once clearSleep ran, the
-      // armed moment and the countdown are gone.
-      const intent = runtime.state && runtime.state.sleep ? runtime.state.sleep : null
-      const armedAt = intent && Number.isFinite(intent.armedAt) ? intent.armedAt : null
-      const countdownSeconds = intent && Number.isFinite(intent.countdownSeconds) ? intent.countdownSeconds : null
       const traceReason = typeof reason === 'string' ? reason : String(reason)
+      const live = runtime.state && runtime.state.sleep && typeof runtime.state.sleep === 'object'
+        ? runtime.state.sleep
+        : null
+
+      // THE TICKET WAS SPENT BEFORE THE SPAWN: state.sleep is already gone (in
+      // memory and, confirmed, on disk). This final record only says how the
+      // already-issued command ended.
+      if (sleepConsumed === true && sleepIntentSnapshot !== null) {
+        const snapshot = sleepIntentSnapshot
+        const outcome = shutdownOutcome && typeof shutdownOutcome === 'object' ? shutdownOutcome : null
+        let verdict = outcome && typeof outcome.verdict === 'string' ? outcome.verdict : ''
+        if (verdict === '') {
+          if (traceReason === 'shutdown-unknown') verdict = 'unknown'
+          else if (traceReason === 'shutdown-completed') verdict = 'executed'
+          else if (traceReason === 'shutdown-failed') verdict = 'not-started'
+        }
+        writeSleepTrace({
+          at: Date.now(),
+          finishedAt: Date.now(),
+          phase: 'final',
+          reason: traceReason,
+          armedAt: Number.isFinite(snapshot.armedAt) ? snapshot.armedAt : null,
+          countdownSeconds: Number.isFinite(snapshot.countdownSeconds) ? snapshot.countdownSeconds : null,
+          hostSession: typeof snapshot.hostSession === 'string' ? snapshot.hostSession : null,
+          command: outcome && typeof outcome.command === 'string' ? outcome.command : null,
+          args: outcome && Array.isArray(outcome.args) ? outcome.args.map((entry) => String(entry)) : [],
+          confirmed: outcome ? outcome.confirmed === true : verdict === 'executed',
+          verdict: verdict === '' ? null : verdict,
+          exitCode: outcome && outcome.exitCode !== undefined ? outcome.exitCode : null,
+          error: outcome && outcome.error !== undefined ? outcome.error : null,
+          // Kept only when the run itself reported them: still-running and an
+          // unobserved command are honest "unknown" details, not failures.
+          ...(outcome && outcome.stillRunning === true ? { stillRunning: true } : {}),
+          ...(outcome && outcome.observed === false ? { observed: false } : {}),
+        })
+        if (traceReason === 'shutdown-unknown') {
+          runtime.log.info('the shutdown command was issued but its outcome is unknown; it will not be issued again:', traceReason)
+        } else {
+          runtime.log.info('the shutdown command ended:', traceReason)
+        }
+        sleepIntentSnapshot = null
+        sleepConsumed = false
+        shutdownOutcome = null
+        return
+      }
+
+      // THE TICKET WAS NOT SPENT BEFORE A SPAWN (user cancel, dry-run, or a
+      // shutdown callback that threw before the consume hook). Clear the live
+      // record and CONFIRM the write before leaving a "cleared" trace behind.
+      const source = live !== null ? live : sleepIntentSnapshot
+      const armedAt = source && Number.isFinite(source.armedAt) ? source.armedAt : null
+      const countdownSeconds = source && Number.isFinite(source.countdownSeconds) ? source.countdownSeconds : null
       try {
         clearSleep(runtime.state)
-        runtime.persist()
-        runtime.log.info('the shutdown intent was cleared:', reason)
+        if (runtime.persistStrict() !== true) throw new Error('the checkpoint write was not confirmed')
+        runtime.log.info('the shutdown intent was cleared:', traceReason)
       } catch (error) {
+        // The disk still carries the armed record: put the in-memory ticket
+        // back exactly as it was and do NOT write a cleared/completed trace.
+        if (live !== null) runtime.state.sleep = { ...live }
         runtime.log.warn('could not clear the shutdown intent:', String(error))
+        return
       }
       // The trace is a side effect of the disarm: a state directory that
       // cannot be written to must never turn "the intent was cleared" into
       // a failure of the shutdown flow.
-      try {
-        const written = writeSleepTraceRecord(runtime.stateDir, {
-          at: Date.now(),
-          reason: traceReason,
-          armedAt,
-          countdownSeconds,
-        })
-        if (!written.ok) runtime.log.warn('could not write the sleep trace:', written.error)
-      } catch (error) {
-        runtime.log.warn('could not write the sleep trace:', String(error))
-      }
+      writeSleepTrace({
+        at: Date.now(),
+        finishedAt: Date.now(),
+        phase: 'final',
+        reason: traceReason,
+        armedAt,
+        countdownSeconds,
+        hostSession: source && typeof source.hostSession === 'string' ? source.hostSession : null,
+        command: null,
+        args: [],
+        confirmed: false,
+        verdict: traceReason === 'dry-run'
+          ? 'dry-run'
+          : (traceReason === 'shutdown-failed' ? 'not-started' : traceReason),
+        exitCode: null,
+        error: null,
+      })
+      sleepIntentSnapshot = null
+      sleepConsumed = false
+      shutdownOutcome = null
     },
     countdownSeconds: seconds,
     hostLabel: final.shortLabel,
     supported: final.supported,
     log: runtime.log,
     // The timer belongs to the plugin: `ctx.interval` is disposed with it.
-    setInterval: (fn, ms) => ctx.interval(fn, ms),
+    setInterval: (fn, ms) => timer.interval(fn, ms),
     clearInterval: (handle) => {
       try {
         if (typeof handle === 'function') handle()
       } catch {}
     },
-    shutdown: () => runShutdown(invocation(), {
-      spawn,
-      dryRun: sleepDryRun(),
-      log: runtime.log,
-      // The gate is checked ONE more time right before the machine is closed —
-      // with the SAME sleep gate (a busy conversation still stops it).
-      gate,
-    }),
+    shutdown: () => {
+      let pending
+      try {
+        pending = runShutdown(invocation(), {
+          spawn,
+          dryRun: sleepDryRun(),
+          log: runtime.log,
+          // The gate is checked ONE more time right before the machine is closed —
+          // with the SAME sleep gate (a busy conversation still stops it).
+          gate,
+          // Consume (snapshot → clearSleep → strict durable write → submitted
+          // trace) BEFORE the first spawn; see `beforeSpawn` above.
+          beforeSpawn,
+        })
+      } catch (error) {
+        shutdownOutcome = null
+        throw error
+      }
+      // Keep the run's answer for the final trace record. The controller
+      // attaches its own `.then` to the promise returned here, so this handler
+      // has already stored the outcome when onDisarm runs.
+      if (pending && typeof pending.then === 'function') {
+        return pending.then(
+          (value) => {
+            shutdownOutcome = value && typeof value === 'object' ? value : null
+            return value
+          },
+          (error) => {
+            shutdownOutcome = null
+            throw error
+          },
+        )
+      }
+      shutdownOutcome = pending && typeof pending === 'object' ? pending : null
+      return pending
+    },
   })
   // The countdown length belongs to the CONFIGURATION, and the configuration
   // page can change it while the plugin runs. The controller is rebuilt as
@@ -18207,9 +18748,17 @@ function createSleepService(ctx, runtime, config, options = {}) {
      */
     arm: () => {
       try {
+        // A fresh ticket: any snapshot of a previous, already-spent ticket is
+        // no longer the current intent.
+        sleepIntentSnapshot = null
+        sleepConsumed = false
+        shutdownOutcome = null
         armSleep(runtime.state, {
           armedAt: Date.now(),
           countdownSeconds: config.sleepCountdownSeconds,
+          // Bound to THIS system boot. null is allowed (the shutdown still
+          // works in this process) but such a ticket is never restorable.
+          hostSession: hostSession(),
         })
         runtime.persist()
       } catch (error) {
@@ -18218,6 +18767,13 @@ function createSleepService(ctx, runtime, config, options = {}) {
       return liveController.arm()
     },
     /**
+     * The host-session identity this service binds tickets to and restores
+     * them against (injectable through `options.sleepHostSession`).
+     *
+     * @returns {string|null}
+     */
+    hostSession,
+    /**
      * Cancel the shutdown: the intent is gone for good (the disarm hook of
      * the controller clears the checkpoint).
      *
@@ -18225,11 +18781,13 @@ function createSleepService(ctx, runtime, config, options = {}) {
      */
     cancel: () => liveController.cancel(),
     /**
-     * The recorded shutdown intent, if there is one.
+     * The recorded shutdown intent, if there is one. While a spent ticket is
+     * still waiting for its command's answer, the snapshot stands in for it
+     * so the status can keep reporting when the intent was armed.
      *
-     * @returns {{ armed: true, armedAt: number, countdownSeconds: number|null }|null}
+     * @returns {{ version: number, armed: true, armedAt: number, countdownSeconds: number|null, hostSession: string|null }|null}
      */
-    intent: () => runtime.state.sleep,
+    intent: () => runtime.state.sleep || sleepIntentSnapshot,
     /**
      * Arm the shutdown from a recorded intent (the boot restore).
      *
@@ -18385,7 +18943,7 @@ function buildSleepRoute(ctx, runtime, config, sleep) {
 
 /** Expose a tiny read-only health route for humans and verification scripts. */
 
-function registerHealthRoute(ctx, runtime, config, sleep) {
+function registerHealthRoute(ctx, runtime, config, sleep, timer) {
   const routePath = typeof config.healthPath === 'string' && config.healthPath.startsWith('/')
     ? config.healthPath
     : '/__dsh_autorestart/health'
@@ -18835,7 +19393,7 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
         progress: runtime.restartStageBrief().progress,
         schemastery: Config === undefined
           ? (schemastery === undefined ? 'unresolved' : 'construction-failed')
-          : (schemasterySource === 'bare-specifier' ? 'bare' : 'asar-fallback'),
+          : (schemasterySource === 'bare-specifier' ? 'bare' : schemasteryFallbackKind),
         ...(probeIndex
           ? {
             probeIndex: injectPageHeartbeat(
@@ -18977,7 +19535,7 @@ function registerHealthRoute(ctx, runtime, config, sleep) {
   // of silently giving up (that is exactly how a boot-time 404 happened once).
   let tries = 0
   let stop
-  stop = ctx.interval(() => {
+  stop = timer.interval(() => {
     tries += 1
     if (attempt(ctx) || tries >= 30) {
       try {
@@ -19187,9 +19745,11 @@ export function registerWindowState(ctx, runtime, options = {}) {
  * @param {{
  *   sleepNow?: () => number,
  *   sleepSpawn?: Function,
+ *   sleepHostSession?: () => (string|null),
  * }} [options] - the injectable primitives of the graceful sleep: they replace
- *   the clock and the process spawner, so the whole flow can be driven without
- *   waiting and without ever touching the machine. Production never passes them.
+ *   the clock, the process spawner and the system-boot identity probe, so the
+ *   whole flow can be driven without waiting and without ever touching the
+ *   machine. Production never passes them.
  */
 export function apply(ctx, rawConfig, options = {}) {
   const config = normalizeConfig(rawConfig)
@@ -19225,14 +19785,28 @@ export function apply(ctx, rawConfig, options = {}) {
   // otherwise. Without this line a `gateOnSleep` written while the
   // configEditor service was unavailable was recorded and then lost.
   config.gateOnSleep = resolveGateOnSleep(rawConfig, stateDir).gateOnSleep
+  // C-HOST-1: ONE plugin-owned timer adapter for this plugin instance. It does
+  // not depend on any host timer service key; the cordis accessor for
+  // `ctx.interval`/`ctx.timeout` is tried first, and when the host refuses it
+  // the adapter's own unref'ed timers take over, all owned by one ctx.effect
+  // and cleared together when this plugin unloads or is hot-reloaded.
+  const timer = createPluginTimer(ctx)
   const runtime = createRuntime(ctx, config, {
     backupChoiceSource: choice.source,
+    timer,
   })
   const log = runtime.log
+  // HOUSEKEEPING AT ACTIVATION (before the sleep service starts): remove only
+  // this plugin's own orphaned sleep-trace temporary files
+  // (`last-sleep.json.tmp-<12 hex>`) from the top level of the state directory.
+  // Best effort: a failure is warned and never blocks activation or sleep.
+  sweepSleepTraceTemps(runtime.stateDir, { log })
   // The graceful sleep: the host plan and the state machine that waits for the
   // conversations, counts down and switches the machine off.
   const sleep = createSleepService(ctx, runtime, config, {
     ...options,
+    // The SAME adapter the runtime uses: one plugin fiber, one cleanup set.
+    timer,
     // A shutdown must not cut an installation in half either: the very same
     // blockers the restart gate consults.
     externalBlockers: () => externalBlockersNow(),
@@ -19741,12 +20315,51 @@ export function apply(ctx, rawConfig, options = {}) {
   const restoreSleepIntent = () => {
     const intent = sleep.intent()
     if (!intent || intent.armed !== true) return
-    log.info('the shutdown intent survived the restart; the machine goes off after the work is done', {
-      armedAt: intent.armedAt,
-    })
-    sleep.restore()
+    // A shutdown intent is valid ONLY in the system boot it was armed in
+    // (C-SLEEP-2 §4). The check is fail-closed: no identity, a legacy record,
+    // an unknown version, a missing/foreign host session ⇒ never arm again.
+    const currentSession = typeof sleep.hostSession === 'function' ? sleep.hostSession() : null
+    let decision
+    try {
+      decision = isRestorableSleepIntent(intent, currentSession)
+    } catch {
+      decision = { restorable: false, reason: 'bad-value' }
+    }
+    if (decision && decision.restorable === true) {
+      log.info('the shutdown intent survived the restart within the same system boot; the machine goes off after the work is done', {
+        armedAt: intent.armedAt,
+        reason: decision.reason,
+      })
+      sleep.restore()
+      return
+    }
+    // NOT RESTORABLE: never arm. Forget the record (best-effort ordinary
+    // persist), say why in the log, and leave an honest stale trace — never a
+    // completed/cleared one, because no shutdown happened.
+    const cause = decision && typeof decision.reason === 'string' ? decision.reason : 'bad-value'
+    log.warn('the recorded shutdown intent was not restored:', cause)
+    try {
+      clearSleep(runtime.state)
+      runtime.persist()
+    } catch (error) {
+      log.warn('could not clear the stale shutdown intent:', String(error))
+    }
+    try {
+      const written = writeSleepTraceRecord(runtime.stateDir, {
+        at: Date.now(),
+        phase: 'stale',
+        reason: staleSleepTraceReason(cause),
+        cause,
+        armedAt: Number.isFinite(intent.armedAt) ? intent.armedAt : null,
+        countdownSeconds: Number.isFinite(intent.countdownSeconds) ? intent.countdownSeconds : null,
+        hostSession: typeof intent.hostSession === 'string' ? intent.hostSession : null,
+      }, { log })
+      if (!written.ok) log.warn('could not write the sleep trace:', written.error)
+    } catch (error) {
+      log.warn('could not write the sleep trace:', String(error))
+    }
   }
-  if (runtime.isNewBoot && config.resumeOnBoot) {    runtime.recoverTimer = ctx.timeout(() => {
+  if (runtime.isNewBoot && config.resumeOnBoot) {    runtime.recoverTimer = timer.timeout(() => {
       recoverAfterRestart(ctx, runtime, config)
         .then(async (outcome) => {
           runtime.recovery = { ran: true, ok: true, detail: 'the boot recovery finished' }
@@ -19825,7 +20438,7 @@ export function apply(ctx, rawConfig, options = {}) {
   // sees three tool names, so a card asked for by anything else (a plugin
   // asking the host directly) is held back here.
   registerAskRequestGate(ctx, runtime, config, sleep)
-  registerHealthRoute(ctx, runtime, config, sleep)
+  registerHealthRoute(ctx, runtime, config, sleep, timer)
 
   // A QUEUED RESTART MUST SURVIVE A PLUGIN RELOAD (2026-12-08). The poller of
   // the previous instance dies with it; this instance has to take the queue
@@ -19941,6 +20554,7 @@ export {
   SLEEP_FEATURE_VERSION,
   SUPERVISOR_FEATURE_VERSION,
   GATE_FEATURE_VERSION,
+  schemasteryCandidates,
 }
 
 /**

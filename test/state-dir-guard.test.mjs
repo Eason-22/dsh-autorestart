@@ -49,6 +49,11 @@ test('the real user state directory is REFUSED while tests are running', () => {
 
   const saved = process.env.NODE_TEST_CONTEXT
   process.env.NODE_TEST_CONTEXT = 'child-v8'
+  // The shared market isolation points DSH_HOME at its scratch sandbox. This
+  // test is about the REAL user state directory (the one the guard refuses),
+  // so hide DSH_HOME for its duration and put it back afterwards.
+  const savedHome = process.env.DSH_HOME
+  delete process.env.DSH_HOME
   try {
     assert.throws(
       // No stateFile: exactly the mistake the guard exists for.
@@ -67,6 +72,8 @@ test('the real user state directory is REFUSED while tests are running', () => {
   } finally {
     if (saved === undefined) delete process.env.NODE_TEST_CONTEXT
     else process.env.NODE_TEST_CONTEXT = saved
+    if (savedHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = savedHome
   }
 })
 

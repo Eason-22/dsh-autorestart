@@ -1,5 +1,6 @@
 /**
- * HOST COMPATIBILITY (C-HOST, 2026-12-26): ONE 1.2.7 FOR 0.3 AND 0.4.0-alpha.1/2.
+ * HOST COMPATIBILITY (C-HOST, 2026-12-26; open lower bound in 1.2.8, 2026-12-27):
+ * ONE BUILD FOR 0.3 AND 0.4.0-alpha.1/2 AND 0.4.0-rc.1+.
  *
  * Three things had to move between the host generations:
  *
@@ -585,10 +586,10 @@ test('workspace bad values: every malformed row is skipped without throwing and 
 })
 
 /* ------------------------------------------------------------------ *
- * 4. ENGINES — the exact range, version 1.2.7 kept, semver matrix.
+ * 4. ENGINES — open-ended lower bound (1.2.8), semver matrix with prereleases.
  * ------------------------------------------------------------------ */
 
-const EXPECTED_ENGINE = '>=0.2.2-rc.2 <0.4.0-0 || >=0.4.0-alpha.1 <=0.4.0-alpha.2'
+const EXPECTED_ENGINE = '>=0.2.2-rc.2'
 
 /** Parse one semver version (enough of semver 7 for the engine matrix). */
 function parseSemver(text) {
@@ -627,7 +628,12 @@ function compareSemver(a, b) {
   return Math.sign(a.prerelease.length - b.prerelease.length)
 }
 
-/** Does `version` satisfy the engine range under plain semver 7 rules? */
+/**
+ * Does `version` satisfy the engine range the way DSH checks it? DSH includes
+ * prereleases in matching (dsh-doc references/dsh-version.md: "^0.2.2-alpha.2
+ * accepts 0.2.2-rc.1, 0.2.2 and 0.2.9"), so there is no semver "same tuple"
+ * prerelease restriction here.
+ */
 function satisfiesEngines(versionText, rangeText) {
   const version = parseSemver(versionText)
   if (version === null) return false
@@ -640,7 +646,7 @@ function satisfiesEngines(versionText, rangeText) {
       return { op: match[1] || '=', target }
     })
     if (comparators.length === 0) return false
-    const all = comparators.every(({ op, target }) => {
+    return comparators.every(({ op, target }) => {
       const order = compareSemver(version, target)
       if (op === '>=') return order >= 0
       if (op === '<=') return order <= 0
@@ -648,42 +654,32 @@ function satisfiesEngines(versionText, rangeText) {
       if (op === '<') return order < 0
       return order === 0
     })
-    if (!all) return false
-    // semver's prerelease rule: a prerelease version only matches a comparator
-    // set that mentions a prerelease of the SAME major.minor.patch tuple.
-    if (version.prerelease.length > 0) {
-      return comparators.some(({ target }) => target.prerelease.length > 0
-        && target.major === version.major
-        && target.minor === version.minor
-        && target.patch === version.patch)
-    }
-    return true
   })
 }
 
-test('engines: package.json declares the exact C-HOST-3 range and version stays 1.2.7', () => {
+test('engines: package.json declares the open lower bound and version is 1.2.8', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_PATH, 'utf8'))
   assert.equal(pkg.engines && pkg.engines.dsh, EXPECTED_ENGINE)
-  assert.equal(pkg.version, '1.2.7', 'the version is NOT bumped a second time')
-  assert.match(indexSource, /const PLUGIN_VERSION_FALLBACK = '1\.2\.7'/, 'the version fallback agrees with package.json')
+  assert.equal(pkg.version, '1.2.8')
+  assert.match(indexSource, /const PLUGIN_VERSION_FALLBACK = '1\.2\.8'/, 'the version fallback agrees with package.json')
 })
 
-test('engines matrix: current 0.3 and the validated alphas pass; unvalidated or newer versions are refused', () => {
+test('engines matrix: lower bound keeps old hosts out; every newer stable or prerelease host is admitted', () => {
   const range = JSON.parse(fs.readFileSync(PACKAGE_PATH, 'utf8')).engines.dsh
-  const accepted = ['0.2.2-rc.2', '0.3.0', '0.3.9', '0.4.0-alpha.1', '0.4.0-alpha.2']
-  const refused = ['0.4.0-alpha.3', '0.4.0', '0.5.0', '1.0.0']
+  const accepted = [
+    '0.2.2-rc.2', '0.2.2', '0.2.3-alpha.4', '0.3.0-rc.1', '0.3.0-rc.5', '0.3.0', '0.3.9',
+    '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-alpha.3', '0.4.0-rc.1', '0.4.0', '0.4.1',
+    '0.5.0-alpha.1', '0.5.0', '1.0.0', '2.0.0-rc.1',
+  ]
+  const refused = ['0.2.2-rc.1', '0.2.1', '0.2.0', '0.1.9', '0.0.1']
   for (const version of accepted) {
     assert.equal(satisfiesEngines(version, range), true, `${version} must satisfy ${range}`)
   }
   for (const version of refused) {
     assert.equal(satisfiesEngines(version, range), false, `${version} must NOT satisfy ${range}`)
   }
-  // The semver trap recorded in the contract: under PLAIN semver a 0.3.0-rc.x
-  // prerelease does not satisfy the first alternative. The range was NOT
-  // widened for it (the host does not use plain semver for this check), and the
-  // second alternative does not accidentally accept it either.
-  assert.equal(satisfiesEngines('0.3.0-rc.1', range), false)
-  assert.equal(satisfiesEngines('0.3.0-rc.5', range), false)
+  // The declared range must carry no upper bound token at all.
+  assert.doesNotMatch(range, /<|<=/)
 })
 
 /* ------------------------------------------------------------------ *

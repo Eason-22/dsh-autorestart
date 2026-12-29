@@ -803,19 +803,26 @@ test('a prune that cannot delete anything says so instead of staying silent', (t
     certRawBackup(backups, stamp, { meta: { kind: KIND_SNAPSHOT, at: 1_000 } });
   }
   // Every removal fails: the run must still REPORT the budget it could not spend.
-  const original = fs.rmSync;
-  fs.rmSync = () => {
-    throw new Error('boom-rm');
+  // 1.2.9: deletion no longer goes through fs.rmSync (which follows junctions
+  // under Electron). The link-safe helper removes files with unlinkSync and
+  // directories with rmdirSync — refuse both so the failure path stays pinned.
+  const originalUnlink = fs.unlinkSync;
+  const originalRmdir = fs.rmdirSync;
+  fs.unlinkSync = () => {
+    throw new Error('boom-unlink');
+  };
+  fs.rmdirSync = () => {
+    throw new Error('boom-rmdir');
   };
   let prune;
   try {
     prune = pruneBackups(backups, 1);
   } finally {
-    fs.rmSync = original;
+    fs.unlinkSync = originalUnlink;
+    fs.rmdirSync = originalRmdir;
   }
   assert.deepEqual(prune.removed, []);
   assert.equal(prune.budget > 0, true, 'there was a budget');
   assert.match(String(prune.reason), /nothing was removed/i, 'and the reason is not empty');
   assert.equal(certNames(backups).length, 3, 'nothing was really deleted');
 });
-

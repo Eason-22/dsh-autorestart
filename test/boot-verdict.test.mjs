@@ -39,6 +39,10 @@ function makeRuntime(t) {
     runtime: {
       log: quiet,
       stateFile: path.join(stateDir, 'state.json'),
+      // BOOT-1: the pending record as it existed when this boot started. Each
+      // test writes the old instance's pending record before calling
+      // verifyRestartBoot, so reading it here is that startup snapshot.
+      get pendingVerdictAtBoot() { return readRestartVerdict(stateDir) },
       bootId: 'boot-after',
       webPort: 0,
       registeredRoutes: [],

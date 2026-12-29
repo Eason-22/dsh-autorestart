@@ -368,7 +368,8 @@ async function runHostedRestart(t, options = {}) {
     },
     probeInstance: async (options_) => {
       probes.push(options_)
-      return options.probeOutcome || { ok: true, reason: 'the new instance answered' }
+      // BOOT-6: a probe that answers as a DIFFERENT process names its own boot id.
+      return options.probeOutcome || { ok: true, reason: 'the new instance answered', bootId: 'boot-new-instance' }
     },
   })
   requestRestart(runtime.state, { reason: 'test', bySessionId: 'sess-safety' })
@@ -585,7 +586,7 @@ test('a probe that answered on a CHANGED configuration certifies NOTHING', async
       'rows:\n  - id: edited-after-the-snapshot\n',
       'utf8',
     ),
-    probeOutcome: { ok: true, reason: 'the new instance answered its health route' },
+    probeOutcome: { ok: true, reason: 'the new instance answered its health route', bootId: 'boot-new-instance' },
   })
 
   const snapshot = snapshotOfThisRestart(state, knownGoodDir)
@@ -638,7 +639,7 @@ test('a snapshot taken before fingerprints existed IS certified when its content
       delete raw.contentFingerprint
       fs.writeFileSync(metaPath, JSON.stringify(raw), 'utf8')
     },
-    probeOutcome: { ok: true, reason: 'the new instance answered its health route' },
+    probeOutcome: { ok: true, reason: 'the new instance answered its health route', bootId: 'boot-new-instance' },
   })
 
   const snapshot = snapshotOfThisRestart(state, knownGoodDir)
@@ -681,7 +682,7 @@ test('an OLD snapshot whose content does NOT match is not certified — and comp
       fs.writeFileSync(metaPath, JSON.stringify(raw), 'utf8')
       fs.writeFileSync(path.join(where, 'cordis.patch.yml'), 'rows:\n  - id: edited-after-the-snapshot\n', 'utf8')
     },
-    probeOutcome: { ok: true, reason: 'the new instance answered its health route' },
+    probeOutcome: { ok: true, reason: 'the new instance answered its health route', bootId: 'boot-new-instance' },
   })
 
   const snapshot = snapshotOfThisRestart(state, knownGoodDir)
@@ -714,7 +715,7 @@ test('a snapshot whose fingerprint cannot be COMPUTED is a computation failure, 
       fs.writeFileSync(metaPath, JSON.stringify(raw), 'utf8')
       fs.rmSync(path.join(snapshot.dir, CONFIG_DIR), { recursive: true, force: true })
     },
-    probeOutcome: { ok: true, reason: 'the new instance answered its health route' },
+    probeOutcome: { ok: true, reason: 'the new instance answered its health route', bootId: 'boot-new-instance' },
   })
 
   const snapshot = snapshotOfThisRestart(state, knownGoodDir)
@@ -1045,7 +1046,7 @@ test('a marker of an EARLIER decision does not stop the new watcher', async (t) 
     armWatchdog: () => ({ ok: false, tier: 'none', reason: 'the test forces the fallback' }),
     probeInstance: async (options) => {
       probes.push(options)
-      return { ok: true, reason: 'the new instance answered' }
+      return { ok: true, reason: 'the new instance answered', bootId: 'boot-new-instance' }
     },
   })
   requestRestart(runtime.state, { reason: 'test', bySessionId: 'sess-stale' })

@@ -503,7 +503,8 @@ function makeRuntime(setup, overrides = {}) {
     },
     armWatchdog: () => ({ ok: false, tier: 'none', reason: 'the test forces the fallback' }),
     launchWatcher: () => ({ ok: false, method: 'none', error: 'the test launches no watcher', verified: 'nothing', pid: null }),
-    probeInstance: async () => ({ ok: true, reason: 'the new instance answered' }),
+    // BOOT-6: a probe answer names the new instance's own boot id, as lib/health.js does.
+    probeInstance: async () => ({ ok: true, reason: 'the new instance answered', bootId: 'boot-new-instance' }),
     // THE PROFILE IS THIS TEST'S OWN, named explicitly: the runtime would
     // otherwise resolve the profile of whoever runs the suite, and the copy
     // would be a real one.

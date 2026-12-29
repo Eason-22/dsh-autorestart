@@ -194,7 +194,8 @@ test('the WEB branch (restartMode: command) takes a snapshot before the restart 
       return { ok: true, command, exitCode: 0, timedOut: false }
     },
     launchWatcher: () => ({ ok: true, method: 'test', error: null }),
-    probeInstance: async () => ({ ok: true, reason: 'the new instance answered' }),
+    // BOOT-6: the probe names the new instance's own boot id (different process).
+    probeInstance: async () => ({ ok: true, reason: 'the new instance answered', bootId: 'boot-new-instance' }),
   })
   requestRestart(runtime.state, { reason: 'test', bySessionId: 'sess-web' })
   await runtime.executeRestart()
@@ -256,7 +257,8 @@ test('the snapshot is switched off ONLY when backupOnRestart is false — and th
     snapshot: (options) => takePreRestartSnapshot(options),
     runCommand: async ({ command }) => ({ ok: true, command, exitCode: 0, timedOut: false }),
     launchWatcher: () => ({ ok: true, method: 'test', error: null }),
-    probeInstance: async () => ({ ok: true, reason: 'the new instance answered' }),
+    // BOOT-6: the probe names the new instance's own boot id (different process).
+    probeInstance: async () => ({ ok: true, reason: 'the new instance answered', bootId: 'boot-new-instance' }),
   })
   requestRestart(runtime.state, { reason: 'test', bySessionId: 'sess-none' })
   await runtime.executeRestart()
@@ -275,7 +277,8 @@ test('the record carries the LOCAL time of the snapshot (the directory name is U
     snapshot: (options) => takePreRestartSnapshot(options),
     runCommand: async ({ command }) => ({ ok: true, command, exitCode: 0, timedOut: false }),
     launchWatcher: () => ({ ok: true, method: 'test', error: null }),
-    probeInstance: async () => ({ ok: true, reason: 'the new instance answered' }),
+    // BOOT-6: the probe names the new instance's own boot id (different process).
+    probeInstance: async () => ({ ok: true, reason: 'the new instance answered', bootId: 'boot-new-instance' }),
   })
   requestRestart(runtime.state, { reason: 'test', bySessionId: 'sess-time' })
   await runtime.executeRestart()
@@ -372,6 +375,9 @@ test('a failed boot check is VISIBLE in the record', async (t) => {
     mode: 'command',
     generation: 4,
     startedAt: Date.now() - 3000,
+    // BOOT-3: a known previous boot id lets this boot reach the four checks;
+    // they fail on the missing port/routes and the verdict says so.
+    previousBootId: 'boot-before',
   })
   const fake = fakeContext()
   // A host whose web server never came up: no port, no routes.

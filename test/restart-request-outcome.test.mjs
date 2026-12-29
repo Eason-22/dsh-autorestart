@@ -408,3 +408,136 @@ test('the number of silent ways to drop a request is zero (the wiring itself)', 
   assert.ok(source.includes('restartRequest,'), 'the park answer carries the request summary');
   assert.ok(source.includes('lastRestartRequest: runtime.restartRequestOutcome()'), 'and the record of the last one');
 });
+
+// ---------------------------------------------------------------------------
+// 5. TERMINAL FATES SURVIVE THE LOSS OF THE IN-MEMORY REQUEST (issue #12)
+//
+// Real desktop run: after the in-memory request was gone, a durable record with
+// `issued` or `failed` was summarised as `state: 'none'` (the reason survived but
+// the label said "no request"). The five terminal fates must keep their names;
+// only queued/deferred are pending, and no/unknown record is still `none`.
+// ---------------------------------------------------------------------------
+
+test('a durable terminal record with no live request keeps its state, pending:false and its fields', () => {
+  const now = Date.parse('2026-12-29T12:00:00Z');
+  const requestedAt = now - 10_000;
+  const at = now - 1_000;
+  const cases = [
+    { result: RESTART_REQUEST_STATES.ISSUED, reason: 'the restart instruction was issued', by: 'execute-restart', note: /already issued/i },
+    { result: RESTART_REQUEST_STATES.FAILED, reason: 'the old process survived the issued command', by: 'command-probe', note: /failed/i },
+    { result: RESTART_REQUEST_STATES.SUCCEEDED, reason: 'the new instance verified the restart', by: 'boot-recovery', note: /succeeded/i },
+    { result: RESTART_REQUEST_STATES.CANCELLED, reason: 'stopped by hand', by: 'tool:cancel-all', note: /withdrawn/i },
+    { result: RESTART_REQUEST_STATES.EXECUTING, reason: 'snapshot / arming / command follows', by: 'execute-restart', note: /still being carried out/i },
+  ];
+  for (const entry of cases) {
+    const record = buildRestartRequestRecord({
+      result: entry.result,
+      reason: entry.reason,
+      by: entry.by,
+      restart: { generation: 9, requestedAt, requesters: [{ sessionId: 'sess-a' }] },
+      now: at,
+    });
+    const summary = summarizeRestartRequest({ restart: null, record, now });
+    assert.equal(summary.state, entry.result, `${entry.result} must not collapse to "none"`);
+    assert.equal(summary.pending, false, `${entry.result} is not pending`);
+    assert.equal(summary.reason, entry.reason, 'the reason is preserved');
+    assert.equal(summary.by, entry.by, 'who is preserved');
+    assert.equal(summary.at, at, 'when is preserved');
+    assert.equal(summary.requestedAt, requestedAt, 'when it was asked is preserved');
+    assert.equal(summary.waitedMs, 9_000, 'the waited time is preserved');
+    assert.deepEqual(summary.requesters, ['sess-a'], 'the requesters are preserved');
+    assert.match(String(summary.note), entry.note, `the note agrees with ${entry.result}`);
+    assert.doesNotMatch(
+      String(summary.note),
+      /no longer pending/i,
+      `a ${entry.result} request must not say it is merely "no longer pending"`,
+    );
+  }
+  // The two problem states say the USEFUL thing, not just their name.
+  assert.match(
+    summarizeRestartRequest({
+      restart: null,
+      record: buildRestartRequestRecord({ result: 'issued', reason: 'issued', by: 'execute-restart', restart: { generation: 9, requestedAt }, now: at }),
+      now,
+    }).note,
+    /will not be sent again/i,
+    'issued says the restart will not be sent a second time',
+  );
+  assert.match(
+    summarizeRestartRequest({
+      restart: null,
+      record: buildRestartRequestRecord({ result: 'failed', reason: 'probe timed out', by: 'command-probe', restart: { generation: 9, requestedAt }, now: at }),
+      now,
+    }).note,
+    /failure reason is in reason/i,
+    'failed points at the recorded reason',
+  );
+});
+
+test('queued/deferred stay pending with a live intent and after it is gone; no/unknown record is still none', () => {
+  const now = Date.parse('2026-12-29T12:00:00Z');
+  const requestedAt = now - 5_000;
+  const live = { generation: 3, requestedAt, requesters: [{ sessionId: 'sess-a' }] };
+  for (const result of [RESTART_REQUEST_STATES.QUEUED, RESTART_REQUEST_STATES.DEFERRED]) {
+    const record = buildRestartRequestRecord({
+      result,
+      reason: result === RESTART_REQUEST_STATES.DEFERRED ? 'the idle gate postponed it' : null,
+      by: result === RESTART_REQUEST_STATES.DEFERRED ? 'idle-gate' : 'tool:restart',
+      restart: live,
+      now: now - 1_000,
+    });
+    // With the live intent the old answer is unchanged.
+    const withLive = summarizeRestartRequest({ restart: live, record, now });
+    assert.equal(withLive.state, result);
+    assert.equal(withLive.pending, true);
+    // Without it, the durable queued/deferred record is STILL a pending request.
+    const withoutLive = summarizeRestartRequest({ restart: null, record, now });
+    assert.equal(withoutLive.state, result, `${result} without a live intent keeps its own state`);
+    assert.equal(withoutLive.pending, true, `${result} is still pending`);
+    assert.equal(withoutLive.waitsUntilIdle, true);
+    if (result === RESTART_REQUEST_STATES.DEFERRED) {
+      assert.equal(withoutLive.reason, 'the idle gate postponed it');
+      assert.equal(withoutLive.by, 'idle-gate');
+    }
+    assert.doesNotMatch(String(withoutLive.note), /no longer pending/i);
+  }
+
+  const none = summarizeRestartRequest({ restart: null, record: null, now });
+  assert.equal(none.state, 'none');
+  assert.equal(none.pending, false);
+  assert.equal(none.note, 'no restart was ever requested');
+
+  // A legacy/unknown result is not guessed into a terminal state.
+  const legacy = summarizeRestartRequest({
+    restart: null,
+    record: { result: 'legacy-result-from-an-older-build', reason: 'x', by: 'old', at: now - 1000, requestedAt },
+    now,
+  });
+  assert.equal(legacy.state, 'none');
+  assert.equal(legacy.pending, false);
+  assert.equal(legacy.reason, 'x', 'the legacy record is still readable');
+  assert.equal(legacy.note, 'the last restart request is no longer pending');
+});
+
+test('runtime.restartRequestInfo reports an issued / failed record from disk when no live request exists', () => {
+  const now = Date.now();
+  for (const result of [RESTART_REQUEST_STATES.ISSUED, RESTART_REQUEST_STATES.FAILED]) {
+    const { dir, file } = tempStateFile('terminal-' + result);
+    const record = buildRestartRequestRecord({
+      result,
+      reason: result === 'issued' ? 'the restart command was issued' : 'the new instance never answered',
+      by: result === 'issued' ? 'execute-restart' : 'command-probe',
+      restart: { generation: 4, requestedAt: now - 3_000, requesters: [{ sessionId: 'sess-a' }] },
+      now: now - 1_000,
+    });
+    assert.equal(writeRestartRequestRecord(dir, record).ok, true);
+    const runtime = createRuntime(createFakeContext().ctx, normalizeConfig({ stateFile: file }));
+    const info = runtime.restartRequestInfo();
+    assert.equal(info.state, result, `health/state must show ${result}, not none`);
+    assert.equal(info.pending, false);
+    assert.equal(info.reason, record.reason);
+    assert.equal(info.by, record.by);
+    assert.equal(info.at, record.at);
+    assert.equal(info.requestedAt, record.requestedAt);
+  }
+});

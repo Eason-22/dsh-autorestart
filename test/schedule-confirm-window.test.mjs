@@ -180,7 +180,14 @@ test('③ a verified boot writes the request record as succeeded', async (t) => 
   // The state as the NEW process sees it: a request that was waiting for
   // confirmation, then a verdict that says the restart really happened.
   runtime.state.restart = { generation: 11, requestedAt: Date.now() - 5000, requesters: [{ sessionId: 'sess-requester' }] }
-  runtime.recordRestartVerdict({ result: 'ok', reason: 'the new instance came up and every check passed' })
+  // BOOT-4: an ok verdict must prove the process changed — the new instance's
+  // own boot id differs from the old runtime's boot id.
+  runtime.recordRestartVerdict({
+    result: 'ok',
+    reason: 'the new instance came up and every check passed',
+    bootId: 'boot-new-instance',
+    previousBootId: runtime.bootId,
+  })
 
   const record = requestRecord(dir)
   assert.equal(record.result, RESTART_REQUEST_STATES.SUCCEEDED, `the request record says the restart SUCCEEDED: ${JSON.stringify(record)}`)
@@ -195,6 +202,11 @@ test('③ a cancelled record is superseded by a later verified boot', async (t) 
   assert.equal(requestRecord(dir).result, RESTART_REQUEST_STATES.CANCELLED)
 
   // … and then the new instance verifies itself: ok.
-  runtime.recordRestartVerdict({ result: 'ok', reason: 'the new instance came up and every check passed' })
+  runtime.recordRestartVerdict({
+    result: 'ok',
+    reason: 'the new instance came up and every check passed',
+    bootId: 'boot-new-instance',
+    previousBootId: runtime.bootId,
+  })
   assert.equal(requestRecord(dir).result, RESTART_REQUEST_STATES.SUCCEEDED, 'the verdict wins: succeeded, not cancelled')
 })

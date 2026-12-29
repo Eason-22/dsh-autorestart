@@ -213,12 +213,14 @@ import {
   writeAccessRecord,
 } from './lib/access.js'
 import {
+  acknowledgeSupervisorRestart,
   detectInitSystems,
   detectSupervisor,
   installSupervisor,
   planSupervisorInstall,
   pickSupervisorEnv,
   readSupervisorConfig,
+  refreshSupervisorScript,
   requestSupervisorAction,
   supervisorPaths,
   supervisorStatus,
@@ -243,6 +245,7 @@ import {
   buildRestartVerdict,
   buildSnapshotRecord,
   decideBootCertification,
+  decideBootVerification,
   decideProbeCertification,
   evaluateRestartChecks,
   localIsoTime,
@@ -252,6 +255,18 @@ import {
   summarizeRestartVerdict,
   writeRestartVerdict,
 } from './lib/restart-verdict.js'
+import {
+  EXIT_INTENT_KINDS,
+  EXIT_INTENT_STATES,
+  clearExitIntent,
+  consumeExitIntent,
+  exitIntentPath,
+  issueExitIntent,
+  judgeExpectedExit,
+  prepareExitIntent,
+  readExitIntent,
+  voidExitIntent,
+} from './lib/exit-intent.js'
 import { waitForHealthyInstance } from './lib/health.js'
 import { findPluginFailures, mergeFailuresByPlugin } from './lib/plugin-failure.js'
 import { inventory as pluginInventory, pluginDetail as pluginInventoryDetail, comparePlugin, PLUGIN_STATUS } from './lib/plugin-compare.js'
@@ -969,7 +984,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.2.8'
+const PLUGIN_VERSION_FALLBACK = '1.2.9'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -3464,6 +3479,12 @@ export function runBootStateWiring(options = {}) {
     savedBrokenTo: null,
     restored: [],
     error: null,
+    // ISSUE #12: the previous boot's death was the restart THIS plugin asked for.
+    expectedExit: false,
+    exitIntentKind: null,
+    exitIntentWhy: null,
+    // ID-2: true when the caller bound the boot id to the runtime's own boot id.
+    bootIdBound: false,
   }
   if (stateDir === '') {
     outcome.error = 'there is no state directory, so the boot cannot be recorded'
@@ -3572,11 +3593,108 @@ export function runBootStateWiring(options = {}) {
       outcome.skipped = 'the marker on disk was written by this very process'
     }
   }
+  // (1b) WAS THIS DEATH EXPECTED? (issue #12 — EXPECT-1..4, INV-2/INV-3).
+  //
+  // A 'starting' marker of ANOTHER process normally means the last boot never
+  // finished, and the profile is rolled back. But when THIS plugin asked the
+  // host to die (command issued by runCommandNow's onSpawn, the desktop helper
+  // right before taskkill, or the supervisor right before killing the child),
+  // the marker still says 'starting' while the exit was the planned step of a
+  // restart. The issued exit-intent credential is the proof. It must match the
+  // EXACT boot that died (full boot-state id, pid, profile binding), be issued,
+  // and be unexpired. Anything else — prepared, void, consumed, missing, bad
+  // JSON, another boot/profile, expired — is NOT proof: the rollback below runs
+  // exactly as before. The public crash detector is not changed; the exemption
+  // lives here, like ownBootMarker above.
+  if (outcome.crashed) {
+    let intent = null
+    let injectedIntent = false
+    const supplied = settings.exitIntent
+    try {
+      if (typeof supplied === 'function') {
+        intent = supplied({ stateDir, now: now() })
+        injectedIntent = true
+      } else if (supplied !== null && typeof supplied === 'object' && typeof supplied.state === 'string') {
+        intent = supplied
+        injectedIntent = true
+      } else if (supplied !== null && typeof supplied === 'object' && typeof supplied.read === 'function') {
+        intent = supplied.read({ stateDir, now: now() })
+        injectedIntent = true
+      } else {
+        intent = readExitIntent(stateDir)
+      }
+    } catch (error) {
+      intent = null
+      log.warn('the exit intent could not be read; the previous boot is treated as a crash:', bootErrorText(error))
+    }
+    let markerOnDisk = null
+    try { markerOnDisk = boot.readBootState(stateDir) } catch { markerOnDisk = null }
+    outcome.exitIntentKind = intent && typeof intent === 'object' && typeof intent.kind === 'string' ? intent.kind : null
+    // R4-03: NO `ttlMs` is passed here on purpose. For the desktop helper the
+    // stored `expiresAt` is already the authoritative window: 60 s while the
+    // kill is only imminent, then `killConfirmedAt + 600000` once the helper
+    // confirmed a successful taskkill (so a slow new boot is still expected).
+    // An optional `ttlMs` is measured from `issuedAt` and would OVERRIDE that
+    // confirmed window — callers must not pass it on this path.
+    const judged = judgeExpectedExit(intent, {
+      bootId: typeof previous.bootId === 'string' && previous.bootId !== '' ? previous.bootId : null,
+      pid: markerOnDisk && Number.isFinite(markerOnDisk.pid) ? markerOnDisk.pid : null,
+      profileBinding: outcome.profileBinding === '' ? null : outcome.profileBinding,
+      now: now(),
+    })
+    outcome.exitIntentWhy = judged.why
+    if (judged.expected === true) {
+      // ONE-SHOT: issued -> consumed immediately, bound to the very record that
+      // was judged, so a second boot can never use the same credential again.
+      const consumed = injectedIntent
+        ? { state: EXIT_INTENT_STATES.CONSUMED }
+        : consumeExitIntent(stateDir, {
+          at: now(),
+          requestKey: intent.requestKey,
+          bootId: intent.bootId,
+          pid: intent.pid,
+          profileBinding: intent.profileBinding,
+        })
+      if (consumed !== null) {
+        outcome.expectedExit = true
+        outcome.classification = 'expected-exit'
+        const record = {
+          at: now(),
+          crashedSince: outcome.crashedSince,
+          classification: 'expected-exit',
+          rolledBack: false,
+          expectedExit: true,
+          verified: false,
+          target: null,
+          savedBrokenTo: null,
+          restored: [],
+          ok: true,
+          error: null,
+          intentKind: intent.kind,
+          requestKey: intent.requestKey,
+        }
+        writeAutoRollbackRecord(stateDir, record)
+        log.warn('the previous boot ended as the restart this plugin issued; no automatic rollback is performed', {
+          bootId: previous.bootId,
+          pid: markerOnDisk ? markerOnDisk.pid : null,
+          intentKind: intent.kind,
+          requestKey: intent.requestKey,
+        })
+      } else {
+        outcome.exitIntentWhy = 'consume-failed'
+      }
+    } else if (intent !== null) {
+      log.warn('the previous boot did not finish and its exit is not proven to be the issued restart:', {
+        why: judged.why,
+        intentState: intent.state ?? null,
+        intentKind: intent.kind ?? null,
+      })
+    }
+  }
 
   // (2) THE MARKER OF THIS BOOT.
-  const baseBootId = typeof settings.bootId === 'string' && settings.bootId !== ''
-    ? settings.bootId
-    : newBootId()
+  outcome.bootIdBound = typeof settings.bootId === 'string' && settings.bootId !== ''
+  const baseBootId = outcome.bootIdBound ? settings.bootId : newBootId()
   const bootId = baseBootId + '@' + outcome.profileBinding
   outcome.bootId = bootId
   let started = null
@@ -3618,7 +3736,7 @@ export function runBootStateWiring(options = {}) {
     }
   }
 
-  if (!outcome.crashed) {
+  if (!outcome.crashed || outcome.expectedExit) {
     outcome.ok = markerWritten
     return outcome
   }
@@ -4544,6 +4662,15 @@ export const RESTART_REQUEST_STATES = Object.freeze({
   DEFERRED: 'deferred',
   /** The restart is being carried out (snapshot / arm / command). */
   EXECUTING: 'executing',
+  /**
+   * ISSUE #12, PHASE-2/PHASE-5: the kill/restart instruction has REALLY been
+   * handed to the OS or scheduler (command spawned with a pid; desktop helper
+   * scheduled; supervisor accepted). From here the SAME requestKey can never be
+   * issued again — no second command, no second schedule, no re-execution.
+   */
+  ISSUED: 'issued',
+  /** The request ended in failure (`reason` + `by` say why). Terminal. */
+  FAILED: 'failed',
   /** The request was withdrawn; `reason` + `by` + `at` say why, who, when. */
   CANCELLED: 'cancelled',
   /**
@@ -5104,6 +5231,37 @@ export function summarizeRestartRequest({ restart = null, record = null, now = D
     // which reason. A record about a different request is stale and ignored.
     const sameRequest = last !== null
       && (last.requestedAt === null || last.requestedAt === live.requestedAt)
+    // ISSUE #12: a request that was really ISSUED (or already ended) is not
+    // "queued". The record is the truth; reporting it as pending would claim a
+    // restart is waiting to be sent when it has already been sent.
+    const terminalFates = [
+      RESTART_REQUEST_STATES.ISSUED,
+      RESTART_REQUEST_STATES.FAILED,
+      RESTART_REQUEST_STATES.SUCCEEDED,
+      RESTART_REQUEST_STATES.CANCELLED,
+    ]
+    if (sameRequest && terminalFates.includes(last.result)) {
+      return {
+        state: last.result,
+        pending: false,
+        reason: typeof last.reason === 'string' ? last.reason : null,
+        by: typeof last.by === 'string' ? last.by : null,
+        at: Number.isFinite(last.at) ? last.at : null,
+        atLocal: typeof last.atLocal === 'string' ? last.atLocal : null,
+        requestedAt: Number.isFinite(live.requestedAt) ? live.requestedAt : null,
+        requestedAtLocal: Number.isFinite(live.requestedAt) ? localIsoTime(live.requestedAt) : null,
+        waitedMs: Number.isFinite(live.requestedAt) && Number.isFinite(last.at)
+          ? Math.max(0, last.at - live.requestedAt)
+          : null,
+        waitsUntilIdle: false,
+        requesters: Array.isArray(live.requesters)
+          ? live.requesters.map((entry) => (isPlainObject(entry) ? entry.sessionId : null)).filter(Boolean)
+          : [],
+        note: last.result === RESTART_REQUEST_STATES.ISSUED
+          ? 'the restart instruction has been issued; it will not be sent a second time'
+          : 'this restart request has ended',
+      }
+    }
     const deferred = sameRequest && last.result === RESTART_REQUEST_STATES.DEFERRED
     const requestedAt = Number.isFinite(live.requestedAt) ? Number(live.requestedAt) : null
     return {
@@ -5159,10 +5317,32 @@ export function summarizeRestartRequest({ restart = null, record = null, now = D
     }
   }
   // No live request: the record of the LAST one is the whole answer.
+  //
+  // ISSUE #12 follow-up (desktop field gap): the terminal fates are NOT "none".
+  // Once the in-memory request is gone, the durable record still knows that the
+  // restart was issued, failed, succeeded, was cancelled, or is executing — the
+  // state label must say the same thing, or the page/health shows "no request"
+  // for a restart that really happened (or really failed). `queued`/`deferred`
+  // were handled above (they are still pending); an unknown/legacy result or no
+  // record at all stays `none`.
+  const terminalState = [
+    RESTART_REQUEST_STATES.CANCELLED,
+    RESTART_REQUEST_STATES.EXECUTING,
+    RESTART_REQUEST_STATES.ISSUED,
+    RESTART_REQUEST_STATES.FAILED,
+    RESTART_REQUEST_STATES.SUCCEEDED,
+  ].includes(last.result)
+    ? last.result
+    : 'none'
+  const terminalNote = {
+    [RESTART_REQUEST_STATES.ISSUED]: 'this restart was already issued; it will not be sent again',
+    [RESTART_REQUEST_STATES.FAILED]: 'this restart request failed; the failure reason is in reason of this record',
+    [RESTART_REQUEST_STATES.SUCCEEDED]: 'this restart request succeeded; the new instance verified it',
+    [RESTART_REQUEST_STATES.CANCELLED]: 'this restart request was withdrawn; reason, who and when are in this record',
+    [RESTART_REQUEST_STATES.EXECUTING]: 'this restart request is still being carried out',
+  }[terminalState] ?? 'the last restart request is no longer pending'
   return {
-    state: last.result === RESTART_REQUEST_STATES.CANCELLED
-      ? RESTART_REQUEST_STATES.CANCELLED
-      : (last.result === RESTART_REQUEST_STATES.EXECUTING ? RESTART_REQUEST_STATES.EXECUTING : 'none'),
+    state: terminalState,
     pending: false,
     reason: typeof last.reason === 'string' ? last.reason : null,
     by: typeof last.by === 'string' ? last.by : null,
@@ -5172,9 +5352,7 @@ export function summarizeRestartRequest({ restart = null, record = null, now = D
     requestedAtLocal: typeof last.requestedAtLocal === 'string' ? last.requestedAtLocal : null,
     waitedMs: Number.isFinite(last.waitedMs) ? last.waitedMs : null,
     requesters: Array.isArray(last.requesters) ? last.requesters : [],
-    note: last.result === RESTART_REQUEST_STATES.CANCELLED
-      ? 'this restart request was withdrawn; reason, who and when are in this record'
-      : 'the last restart request is no longer pending',
+    note: terminalNote,
   }
 }
 
@@ -5205,6 +5383,7 @@ export function decidePendingRestartOnBoot({
   restart = null,
   now = Date.now(),
   freshMs = RESTART_VERDICT_FRESH_MS,
+  durable = null,
 } = {}) {
   const request = isPlainObject(restart) ? restart : null
   if (request === null) {
@@ -5214,6 +5393,51 @@ export function decidePendingRestartOnBoot({
   const requestedAt = Number.isFinite(request.requestedAt) ? Number(request.requestedAt) : 0
   const attempts = Number.isFinite(request.attempt) ? Math.trunc(request.attempt) : 0
   const executed = attempts > 0 || Boolean(request.snapshot)
+  // ISSUE #12, C-3: DURABLE EVIDENCE FIRST. The checkpoint alone cannot tell
+  // "never executed" from "issued by an old build that did not bump attempt".
+  // The exit-intent credential and the pending verdict are the facts; when they
+  // name THIS request, they decide before the in-memory shape does.
+  const evidence = isPlainObject(durable) ? durable : {}
+  const intent = isPlainObject(evidence.exitIntent) ? evidence.exitIntent : null
+  const verdict = isPlainObject(evidence.verdict) ? evidence.verdict : null
+  const restartKey = (() => {
+    const generation = Number.isFinite(request.generation) ? Math.trunc(request.generation) : null
+    const asked = Number.isFinite(request.requestedAt) ? Math.trunc(request.requestedAt) : null
+    if (generation === null && asked === null) return null
+    return `g${generation === null ? '?' : generation}@${asked === null ? '?' : asked}`
+  })()
+  const namesThisRequest = (record) => {
+    if (record === null || restartKey === null) return false
+    if (typeof record.requestKey === 'string' && record.requestKey !== '') return record.requestKey === restartKey
+    const generation = Number.isFinite(record.generation) ? Math.trunc(record.generation) : null
+    const asked = Number.isFinite(record.requestedAt) ? Math.trunc(record.requestedAt) : null
+    if (generation === null && asked === null) return false
+    return `g${generation === null ? '?' : generation}@${asked === null ? '?' : asked}` === restartKey
+  }
+  if (intent !== null && namesThisRequest(intent)) {
+    if (intent.state === 'issued') {
+      return {
+        action: 'drop',
+        why: 'already-issued',
+        detail: 'this request was already issued to the OS/scheduler; a boot never sends it again',
+      }
+    }
+    if (intent.state === 'prepared') {
+      return {
+        action: 'drop',
+        why: 'died-while-preparing',
+        detail: 'the previous boot died while the restart was only being prepared; it was never issued',
+      }
+    }
+  }
+  if (verdict !== null && namesThisRequest(verdict)
+    && verdict.result === 'pending' && verdict.executionEntered === true) {
+    return {
+      action: 'drop',
+      why: 'already-executed',
+      detail: 'the durable verdict says the main flow already entered this restart; a boot never executes it again',
+    }
+  }
   if (executed) {
     return {
       action: 'drop',
@@ -5289,6 +5513,17 @@ export function createRuntime(ctx, config, options = {}) {
     ? options.probeInstance
     : waitForHealthyInstance
   const stateFile = resolveStateFile(config)
+  // BOOT-1 (issue #12): the pending verdict as it was when this runtime came to
+  // life. apply() re-takes this exact snapshot after createRuntime and before
+  // runBootStateWiring; taking it here as well keeps a directly-built runtime
+  // (tests, tools) on the same rule: a record written LATER is never settled by
+  // the boot that wrote it.
+  let pendingVerdictAtBoot = null
+  try {
+    pendingVerdictAtBoot = readRestartVerdict(path.dirname(stateFile))
+  } catch {
+    pendingVerdictAtBoot = null
+  }
 
   // THE ID OF THIS INSTANCE (2026-12-08).
   //
@@ -7395,6 +7630,16 @@ const titleOfSummary = (item) => {
         const aborts = (Number(state.restart.gateAborts) || 0) + 1
         state.restart.gateAborts = aborts
         if (state.restart.attempt > 0) state.restart.attempt -= 1
+        // KEEP-3 EXCEPTION (captain ruling, issue #12): the helper did NOT kill
+        // this process — the delay + grace has passed and we are still alive.
+        // The issued credential is therefore void, and the request returns to
+        // deferred for the existing retry path (and >20 aborts → UNGATED). This
+        // is the ONE explicit rollback of a scheduled-issued request: it has
+        // been PROVEN that nothing was executed. A helper that did kill already
+        // wrote its own issued credential right before taskkill; this old
+        // process no longer runs then.
+        try { voidExitIntent(stateDirOf(), { reason: 'the detached helper was denied by the idle gate', at: Date.now() }) } catch {}
+        restartTransaction.issuedKey = null
         // The helper refused to kill this process (a conversation is active): the
         // restart is postponed, so the stage must say 'waiting' — this is the
         // exact path that left the backup card on screen for ever.
@@ -7404,7 +7649,7 @@ const titleOfSummary = (item) => {
         recordRestartRequestFate(RESTART_REQUEST_STATES.DEFERRED, {
           reason: 'the detached helper denied the idle gate (the request is kept)',
           by: 'gate-recovery',
-          extra: { gateAborts: aborts },
+          extra: { gateAborts: aborts, helperDenied: true },
         })
         setPhase(state, 'deferred')
         if (aborts > 20) {
@@ -7508,13 +7753,22 @@ const titleOfSummary = (item) => {
       deferRestartStage('conversation-active while restarting', {
         blocked: verdict && Array.isArray(verdict.blockedBy) ? countBlockerTasks(verdict.blockedBy) : 0,
       })
-      recordRestartRequestFate(RESTART_REQUEST_STATES.DEFERRED, {
-        reason: 'a conversation became active while the restart was being carried out (the request is kept)',
-        by: 'busy-watch',
-      })
+      // The stage may fall back to "waiting", but a request that has really
+      // been issued is NOT rewritten to deferred here: the helper itself checks
+      // the gate and refuses; armGateRecoveryTimer then proves the non-kill and
+      // performs the explicit void → deferred retry (KEEP-3).
+      const issuedAlready = state.restart && requestKeyOfRestart(state.restart) !== null
+        && (restartTransaction.issuedKey === requestKeyOfRestart(state.restart)
+          || readDurableRestartEvidence().request?.result === RESTART_REQUEST_STATES.ISSUED)
+      if (!issuedAlready) {
+        recordRestartRequestFate(RESTART_REQUEST_STATES.DEFERRED, {
+          reason: 'a conversation became active while the restart was being carried out (the request is kept)',
+          by: 'busy-watch',
+        })
+      }
       setPhase(state, 'deferred')
       persist()
-      startPolling()
+      if (!issuedAlready) startPolling()
       return stopRestartBusyWatch()
     }, RESTART_BUSY_CHECK_MS)
     return restartBusyTimer
@@ -7845,6 +8099,135 @@ const titleOfSummary = (item) => {
     return { record, written }
   }
 
+  // ---------------------------------------------------------------------------
+  // ISSUE #12: ONE RESTART TRANSACTION — prepared → issued → terminal.
+  //
+  // The durable evidence lives in three files next to the checkpoint:
+  //   last-restart-request.json  (what became of the request)
+  //   last-exit-intent.json      (may the dying process's exit be expected?)
+  //   last-restart-verdict.json  (the verdict written by the dying/grown process)
+  // Every re-entry path (a poll tick, a hot-reloaded instance, a boot whose
+  // recovery threw, another executeRestart call) asks the SAME questions below
+  // before it is allowed to send anything again.
+  // ---------------------------------------------------------------------------
+  const restartTransaction = { inFlight: false, issuedKey: null }
+
+  /** `g<generation>@<requestedAt>` — the same key the verdict/exit-intent use. */
+  const requestKeyOfRestart = (request) => {
+    if (!isPlainObject(request)) return null
+    const generation = Number.isFinite(request.generation) ? Math.trunc(request.generation) : null
+    const requestedAt = Number.isFinite(request.requestedAt) ? Math.trunc(request.requestedAt) : null
+    if (generation === null && requestedAt === null) return null
+    return `g${generation === null ? '?' : generation}@${requestedAt === null ? '?' : requestedAt}`
+  }
+
+  /** Does a durable record (request record or exit intent) name this key? */
+  const durableRecordIsForRequest = (record, key) => {
+    if (!isPlainObject(record) || typeof key !== 'string' || key === '') return false
+    if (typeof record.requestKey === 'string' && record.requestKey !== '') return record.requestKey === key
+    const generation = Number.isFinite(record.generation) ? Math.trunc(record.generation) : null
+    const requestedAt = Number.isFinite(record.requestedAt) ? Math.trunc(record.requestedAt) : null
+    if (generation === null && requestedAt === null) return false
+    return `g${generation === null ? '?' : generation}@${requestedAt === null ? '?' : requestedAt}` === key
+  }
+
+  /** Durable evidence of the current request, read fresh (never cached). */
+  const readDurableRestartEvidence = () => {
+    const dir = stateDirOf()
+    let verdict = null
+    try { verdict = readRestartVerdict(dir) } catch { verdict = null }
+    return { exitIntent: readExitIntent(dir), request: readRestartRequestRecord(dir), verdict }
+  }
+
+  /**
+   * MAY THIS REQUEST BE SENT (AGAIN)? The ONE authoritative check shared by
+   * executeRestart, tick, the reload re-arm and the recovery fallback.
+   * @returns {{ blocked: boolean, why: string|null }}
+   */
+  const restartSendDecision = (request = undefined, { ignoreInFlight = false } = {}) => {
+    const target = request === undefined ? state.restart : request
+    if (!isPlainObject(target)) return { blocked: false, why: null }
+    const key = requestKeyOfRestart(target)
+    if (key === null) return { blocked: false, why: null }
+    if (restartTransaction.inFlight === true && ignoreInFlight !== true) return { blocked: true, why: 'execution-in-flight' }
+    if (restartTransaction.issuedKey === key) return { blocked: true, why: 'already-issued' }
+    const evidence = readDurableRestartEvidence()
+    if (evidence.exitIntent && evidence.exitIntent.state === EXIT_INTENT_STATES.ISSUED
+      && evidence.exitIntent.requestKey === key) {
+      return { blocked: true, why: 'already-issued' }
+    }
+    if (evidence.request && durableRecordIsForRequest(evidence.request, key)) {
+      if (evidence.request.result === RESTART_REQUEST_STATES.ISSUED) return { blocked: true, why: 'already-issued' }
+      if (evidence.request.result === RESTART_REQUEST_STATES.SUCCEEDED
+        || evidence.request.result === RESTART_REQUEST_STATES.FAILED) {
+        return { blocked: true, why: 'already-finished' }
+      }
+    }
+    return { blocked: false, why: null }
+  }
+
+  /** The profile binding this runtime's boot-state id carries. */
+  const exitIntentBinding = () => profileBindingOf(runtimeProfileDirFor(options).dir ?? '')
+
+  /** The exit-intent description for one kill path. bootId is the full boot-state id. */
+  const exitIntentTarget = (kind, request = undefined, { gated = undefined } = {}) => {
+    const target = request === undefined ? state.restart : request
+    const binding = exitIntentBinding()
+    return {
+      stateDir: stateDirOf(),
+      kind,
+      generation: isPlainObject(target) && Number.isFinite(target.generation) ? Math.trunc(target.generation) : null,
+      requestedAt: isPlainObject(target) && Number.isFinite(target.requestedAt) ? Math.trunc(target.requestedAt) : null,
+      requestKey: requestKeyOfRestart(target),
+      bootId: bootId + '@' + binding,
+      pid: process.pid,
+      profileBinding: binding,
+      reason: isPlainObject(target) && typeof target.reason === 'string' ? target.reason : null,
+      ...(gated === undefined ? {} : { gated }),
+    }
+  }
+
+  /** Record the request as ISSUED (once) and remember the key in memory too. */
+  const markRestartIssued = (reason, { by = 'execute-restart', extra = {}, request = undefined } = {}) => {
+    const target = request === undefined ? state.restart : request
+    const key = requestKeyOfRestart(target)
+    if (key !== null) restartTransaction.issuedKey = key
+    return recordRestartRequestFate(RESTART_REQUEST_STATES.ISSUED, {
+      reason: typeof reason === 'string' && reason !== '' ? reason : 'the restart instruction was issued',
+      by,
+      extra,
+      restart: target,
+    }).record
+  }
+
+  /**
+   * End the request in the terminal `failed` state. No second instruction is
+   * ever sent after this. The exit-intent credential (if any) is voided FIRST,
+   * so a process that survives its own issued command can never be mistaken for
+   * an expected exit by a later boot.
+   */
+  const finishRestartFailed = (reason, { by = 'execute-restart', extra = {}, request = undefined, voidIntent = true, keepState = false } = {}) => {
+    const target = request === undefined ? state.restart : request
+    const text = typeof reason === 'string' && reason !== '' ? reason : 'the restart failed'
+    if (voidIntent) {
+      try { voidExitIntent(stateDirOf(), { reason: text, at: Date.now() }) } catch {}
+    }
+    restartTransaction.issuedKey = null
+    if (isPlainObject(target)) {
+      recordRestartRequestFate(RESTART_REQUEST_STATES.FAILED, { reason: text, by, extra, restart: target })
+    }
+    if (!keepState && state.restart) {
+      try { clearRestartStage() } catch {}
+      try { releaseRequesters() } catch {}
+      cancelRestart(state, { now: Date.now() })
+      try { rearmQueuedRestartGoals({ reason: 'the restart request failed (' + text + ')' }) } catch {}
+      try { persist() } catch {}
+    }
+    stopPolling()
+    log.error('the restart request has ended as FAILED: ' + text, { by, reason: text })
+    return { ok: false, error: 'already-issued', reason: text }
+  }
+
   /**
    * THE ONE WAY A RESTART REQUEST IS DROPPED — and it always leaves a record.
    *
@@ -7867,12 +8250,17 @@ const titleOfSummary = (item) => {
    * @param {{ reason?: string, by?: string, extra?: object }} options
    * @returns {{ dropped: boolean, record: object|null }}
    */
-  const dropRestartRequest = ({ reason = '', by = '', extra = {} } = {}) => {
+  const dropRestartRequest = ({ reason = '', by = '', extra = {}, result = undefined } = {}) => {
     const restart = state.restart
     if (!restart) return { dropped: false, record: null }
     const text = typeof reason === 'string' && reason !== '' ? reason : 'no reason was given'
     const who = typeof by === 'string' && by !== '' ? by : 'unknown'
-    const { record } = recordRestartRequestFate(RESTART_REQUEST_STATES.CANCELLED, { reason: text, by: who, extra })
+    // A request that was already ISSUED keeps that terminal-for-this-boot fate;
+    // the boot verification that follows decides succeeded / failed. Every other
+    // drop keeps recording `cancelled`, exactly as before.
+    const { record } = typeof result === 'string' && result !== '' && result !== RESTART_REQUEST_STATES.CANCELLED
+      ? recordRestartRequestFate(result, { reason: text, by: who, extra })
+      : recordRestartRequestFate(RESTART_REQUEST_STATES.CANCELLED, { reason: text, by: who, extra })
     // The stage of a request that is gone must not draw a card for it.
     clearRestartStage()
     releaseRequesters()
@@ -9157,8 +9545,36 @@ const titleOfSummary = (item) => {
     return { ok: true, method: result.method, error: null, scriptPath, verified: verification, pid }
   }
 
-  /** Execute the restart now; the detached helper survives our own death. */
+  /**
+   * Execute the restart now; the detached helper survives our own death.
+   *
+   * ISSUE #12 — THE ONE-SHOT GATE: once this request has truly been issued (or
+   * already ended), ANY further call is a no-op: no snapshot, no command, no
+   * helper, no watcher, no probe, no poll re-arm. `restartSendDecision` reads
+   * the same durable evidence the boot/verdict paths read.
+   */
   const executeRestart = async () => {
+    if (disposed) return { skipped: 'disposed' }
+    const sendDecision = restartSendDecision()
+    if (sendDecision.blocked === true) {
+      log.warn('executeRestart is a no-op: this restart request was already sent or has ended', {
+        why: sendDecision.why,
+        requestKey: requestKeyOfRestart(state.restart),
+      })
+      return {
+        skipped: sendDecision.why,
+        ...(sendDecision.why === 'already-issued' ? { error: 'already-issued' } : {}),
+      }
+    }
+    restartTransaction.inFlight = true
+    try {
+      return await executeRestartTransaction()
+    } finally {
+      restartTransaction.inFlight = false
+    }
+  }
+
+  const executeRestartTransaction = async () => {
     stopPolling()
     // THE PAUSE MUST BE ON DISK BEFORE THE PROCESS GOES (2026-12-14, t41).
     //
@@ -9231,7 +9647,17 @@ const titleOfSummary = (item) => {
         return { taken: false, reason: 'error' }
       }
     }
-    if (!state.restart) return
+    if (!state.restart) return { skipped: 'no-request' }
+    {
+      const again = restartSendDecision(undefined, { ignoreInFlight: true })
+      if (again.blocked === true) {
+        log.warn('the restart transaction was already sent by another path; this execution stops before any command', {
+          why: again.why,
+          requestKey: requestKeyOfRestart(state.restart),
+        })
+        return { skipped: again.why, ...(again.why === 'already-issued' ? { error: 'already-issued' } : {}) }
+      }
+    }
     try {
       await flushSessions()
     } catch {}
@@ -9783,9 +10209,65 @@ const titleOfSummary = (item) => {
           }
           const asked = await requestSupervisorAction({ stateDir, action: 'restart' })
           if (asked && asked.ok === true) {
+            // The supervisor writes the `issued` credential in its pre-check.
+            // What the plugin records here is the REQUEST side: the instruction
+            // was accepted and can never be sent a second time.
+            markRestartIssued('the restart was handed to the supervisor of this plugin and accepted', {
+              by: 'supervisor',
+              extra: { issueKind: 'supervisor' },
+            })
+            // R5-02: protocol ack — the supervisor kills ONLY after this ack
+            // (sent AFTER `result:'issued'` is on disk), or after its bounded
+            // ack timeout if the ack cannot be delivered. Never before.
+            try {
+              const acked = await acknowledgeSupervisorRestart({ stateDir })
+              if (!acked || acked.ok !== true) {
+                log.warn(
+                  'the supervisor restart acknowledgement was not confirmed; the supervisor uses its bounded timeout:',
+                  acked ? acked.error : 'no answer',
+                )
+              }
+            } catch (error) {
+              log.warn('the supervisor restart acknowledgement failed; the supervisor uses its bounded timeout:', String(error))
+            }
             log.warn('the restart was handed to the supervisor of this plugin')
-            return
+            return { issued: true, kind: 'supervisor' }
           }
+          if (asked && asked.staleSupervisor === true) {
+            // R5-01/R5-03: the RUNNING supervisor is an OLD script. It has no
+            // exit-intent support and cannot clear/ignore its pending restart,
+            // so falling back to the killing command would let it spawn a
+            // SECOND host (two hosts on one port). This path is TERMINAL: void
+            // the credential, record the request as FAILED with the readable
+            // remedy (restart the supervisor), and leave the host running.
+            // No command fallback, no automatic retry, never `issued`.
+            const message = typeof asked.error === 'string' && asked.error !== ''
+              ? asked.error
+              : 'the running supervisor is an outdated script; restart the supervisor and try again'
+            try { voidExitIntent(stateDir, { reason: message, at: Date.now() }) } catch {}
+            log.error('the restart was NOT performed: ' + message)
+            finishRestartFailed(message, {
+              by: 'supervisor',
+              extra: {
+                staleSupervisor: true,
+                restartSupervisorRequired: true,
+                supervisorScriptOutdated: true,
+                issueKind: 'supervisor',
+              },
+            })
+            return {
+              issued: false,
+              failed: true,
+              staleSupervisor: true,
+              restartSupervisorRequired: true,
+              kind: 'supervisor',
+              reason: message,
+            }
+          }
+          // Only a CURRENT supervisor reaches here: it refused in its pre-check
+          // and cleared its accepted-only restart flag (R5-01), so the command
+          // fallback below is the ONLY restart mechanism — single instance.
+          try { voidExitIntent(stateDir, { reason: 'the supervisor did not accept the restart request', at: Date.now() }) } catch {}
           log.error(
             'the supervisor did not accept the restart request; falling back to the restart command:',
             asked ? asked.error : 'unknown error',
@@ -9832,12 +10314,80 @@ const titleOfSummary = (item) => {
           // a conversation is active again (the reason is remembered and the card
           // turns into "restart postponed").
           armRestartBusyWatch()
-          const outcome = await runCommandFn({
+          // PHASE-2 (command mode): the credential is PREPARED now; the ISSUED
+          // state is written by runCommandNow's onSpawn the instant spawn has
+          // returned a real pid — before the command is awaited. A spawn that
+          // throws / returns no pid never reaches onSpawn, stays prepared, and is
+          // voided by the failure branch below.
+          let commandIssued = false
+          let spawnHookError = null
+          const commandIntent = exitIntentTarget(EXIT_INTENT_KINDS.COMMAND)
+          try {
+            const prepared = prepareExitIntent(stateDir, commandIntent)
+            if (prepared.ok !== true) {
+              log.warn('the command exit intent could not be prepared:', prepared.error)
+            }
+          } catch (error) {
+            log.warn('the command exit intent could not be prepared:', String(error))
+          }
+          const issueCommandCredential = (spawnedPid) => {
+            if (commandIssued) return
+            if (!state.restart) return
+            const issued = issueExitIntent(stateDir, commandIntent)
+            if (issued.ok !== true) {
+              if (issued.error === 'already-issued') {
+                commandIssued = true
+                return
+              }
+              spawnHookError = issued.error || 'the exit intent could not be written'
+              return
+            }
+            commandIssued = true
+            markRestartIssued('the restart command was issued (spawn pid ' + (spawnedPid ?? 'unknown') + ')', {
+              by: 'execute-restart',
+              extra: { issueKind: 'command', commandPid: Number.isFinite(Number(spawnedPid)) ? Number(spawnedPid) : null },
+            })
+          }
+          const commandCall = runCommandFn({
             command,
             timeoutMs: config.restartCommandTimeoutMs,
+            onSpawn: (info) => {
+              try {
+                issueCommandCredential(info && info.pid)
+              } catch (error) {
+                spawnHookError = String(error && error.message ? error.message : error)
+              }
+            },
           })
-          if (!outcome || outcome.ok !== true) {
-            const reason = (outcome && outcome.error) || 'the restart command failed'
+          // A real runCommandNow calls onSpawn synchronously right after spawn
+          // returned a pid. An INJECTED runner is a test/tool double: it may
+          // ignore onSpawn entirely (e.g. a promise that never settles because
+          // the real command would have killed this process). Handing the
+          // command to that runner IS the dispatch, so the issue is recorded as
+          // soon as the call returns without an onSpawn callback.
+          if (commandIssued !== true && spawnHookError === null && typeof options.runCommand === 'function') {
+            try {
+              issueCommandCredential(null)
+            } catch (error) {
+              spawnHookError = String(error && error.message ? error.message : error)
+            }
+          }
+          const outcome = await commandCall
+          // A runner that reports success after the fact is also a dispatch.
+          if (outcome && outcome.ok === true && commandIssued !== true && spawnHookError === null) {
+            try {
+              issueCommandCredential(outcome.pid ?? null)
+            } catch (error) {
+              spawnHookError = String(error && error.message ? error.message : error)
+            }
+          }
+          if (outcome && typeof outcome.onSpawnError === 'string' && outcome.onSpawnError !== '') {
+            spawnHookError = spawnHookError || outcome.onSpawnError
+          }
+          if (!outcome || outcome.ok !== true || spawnHookError !== null) {
+            const reason = spawnHookError !== null
+              ? 'the restart command was issued but its exit intent failed: ' + spawnHookError
+              : ((outcome && outcome.error) || 'the restart command failed')
             log.error('the restart command failed; the pre-restart snapshot is restored:', reason)
             rollbackInProcess({ backup, profileDir, reason })
             writeRestartOutcome({ decided: true, ok: false, reason })
@@ -9847,6 +10397,9 @@ const titleOfSummary = (item) => {
               reason,
               checks: [{ name: 'command', ok: false, detail: reason }],
             })
+            // PHASE-4 / terminal: void the credential and end the request as
+            // failed. No second command is ever sent for this request.
+            finishRestartFailed(reason, { by: 'command', extra: { commandIssued } })
             return
           }
           if (outcome.timedOut === true) {
@@ -9869,7 +10422,16 @@ const titleOfSummary = (item) => {
             healthPath: resolveHealthPath(config),
             timeoutMs: config.rollbackTimeoutMs,
           })
-          if (confirmed && confirmed.ok === true) {
+          // BOOT-6 (issue #12): the probe must have answered AS A DIFFERENT
+          // PROCESS. The new instance's own boot id (from the probe result) is
+          // recorded as `bootId`, with the old one as `previousBootId`, so the
+          // write guard can prove the process changed. A probe that answered
+          // without a different, non-empty boot id is not proof of a restart.
+          const probedBootId = confirmed && typeof confirmed.bootId === 'string' && confirmed.bootId !== ''
+            ? confirmed.bootId
+            : null
+          const probeIdentityProven = probedBootId !== null && probedBootId !== bootId
+          if (confirmed && confirmed.ok === true && probeIdentityProven === true) {
             log.warn('the new instance answered its health route:', confirmed)
             // THE SNAPSHOT MAY BE CERTIFIED — by the HEALTH PROBE, which is what
             // this path actually proved (2026-11-01). The four startup checks do
@@ -9999,11 +10561,20 @@ const titleOfSummary = (item) => {
               result: RESTART_RESULTS.OK,
               verifiedAt: Date.now(),
               reason: 'the new instance answered',
+              // BOOT-6: the verdict names the NEW instance as bootId and the old
+              // one as previousBootId — the two differ, so processChanged is a
+              // proven fact rather than a comparison of a string with itself.
+              bootId: probedBootId,
+              previousBootId: bootId,
               checks: [{ name: 'command', ok: true, detail: 'the new instance answered its health route' }],
             }, { skipIfFinalized: true })
-            return
+            return { issued: true, kind: 'command', verdict: 'ok' }
           }
-          const reason = (confirmed && confirmed.reason) || 'the new instance never answered'
+          // The old process is still alive after its issued command: the probe
+          // timed out, or it answered without proving a different process.
+          const reason = confirmed && confirmed.ok === true && probeIdentityProven !== true
+            ? 'the new instance did not prove it is a different process'
+            : ((confirmed && confirmed.reason) || 'the new instance never answered')
           log.error('the new instance did not come up; the pre-restart snapshot is restored:', reason)
           rollbackInProcess({ backup, profileDir, reason })
           writeRestartOutcome({ decided: true, ok: false, reason })
@@ -10013,6 +10584,10 @@ const titleOfSummary = (item) => {
             reason,
             checks: [{ name: 'command', ok: false, detail: reason }],
           })
+          // Old process survived: void the exit intent, end the request as
+          // failed, never send a second command.
+          finishRestartFailed(reason, { by: 'command-probe', extra: { issuedKind: 'command', oldProcessSurvived: true } })
+          return { issued: true, kind: 'command', verdict: 'failed', reason }
         } catch (error) {
           // The command has already run: a retry would restart the host a
           // SECOND time. The snapshot is restored and the reason is reported.
@@ -10026,6 +10601,7 @@ const titleOfSummary = (item) => {
             reason,
             checks: [{ name: 'command', ok: false, detail: reason }],
           })
+          finishRestartFailed(reason, { by: 'command', extra: { commandThrew: true } })
         }
       } else {
         const aborts = Number(state.restart.gateAborts) || 0
@@ -10073,6 +10649,19 @@ const titleOfSummary = (item) => {
         const shimPath = config.restartWindow === 'background'
           ? path.join(stateDir, 'restart-' + state.generation + '-window.vbs')
           : null
+        // PHASE-2 (desktop helper): the helper writes `issued` itself in the last
+        // instant before taskkill (t2). The plugin only prepares the credential
+        // now — a prepared/void credential NEVER excuses a crash. The helper
+        // also removes it when the idle gate denies the kill or taskkill fails.
+        const helperIntent = exitIntentTarget(EXIT_INTENT_KINDS.DESKTOP_HELPER, undefined, { gated: url !== null })
+        try {
+          const prepared = prepareExitIntent(stateDir, helperIntent)
+          if (prepared.ok !== true) {
+            log.warn('the desktop-helper exit intent could not be prepared:', prepared.error)
+          }
+        } catch (error) {
+          log.warn('the desktop-helper exit intent could not be prepared:', String(error))
+        }
         const result = scheduleDetachedFn({
           appExePath: env.appExePath,
           relaunchDelaySeconds: config.relaunchDelaySeconds,
@@ -10083,6 +10672,7 @@ const titleOfSummary = (item) => {
           cookieClearCommand: buildCookieClearCommand(),
           restartWindow: config.restartWindow,
           shimPath,
+          exitIntent: helperIntent,
         })
         log.warn('scheduled detached restart:', result)
         // A BACKGROUND RESTART IS INVISIBLE BY DESIGN, SO IT STILL LEAVES A
@@ -10093,21 +10683,42 @@ const titleOfSummary = (item) => {
           recordLaunchOutcome(result)
         }
         if (!result || result.ok !== true) {
+          // PHASE-4: the helper was never scheduled -> the prepared credential is
+          // void, and KEEP-1/KEEP-3 retry exactly as before (rollbackRestart).
+          try { voidExitIntent(stateDir, { reason: (result && result.error) || 'detached restart refused', at: Date.now() }) } catch {}
           deferRestartStage((result && result.error) || 'detached restart refused')
           rollbackRestart((result && result.error) || 'detached restart refused')
         } else {
-          // The helper is scheduled: the host is going down, and from here on a
-          // cancel would be a promise this plugin cannot keep.
+          // The helper is scheduled. PHASE-2/PHASE-5: the REQUEST is now issued —
+          // for this requestKey no second schedule / executeRestart is allowed
+          // (hot reload, recovery throw, new boot all read this). The exit-intent
+          // credential stays `prepared` until the helper writes `issued` right
+          // before taskkill (or the gate recovery below voids it).
+          markRestartIssued('the detached restart helper was scheduled', {
+            by: 'execute-restart',
+            extra: { issueKind: 'desktop-helper', gated: url !== null, helperScriptPath: (result && result.scriptPath) || gateScriptPath || null },
+          })
           markRestartStage('restarting')
           // THE 25-SECOND LIE (user report, 2026-10-30): the helper waits for its
           // own idle re-check, so this is exactly the window in which a
           // conversation can start. Watch it every 350 ms.
           armRestartBusyWatch()
           armGateRecoveryTimer()
+          return { issued: true, kind: 'desktop-helper', gated: url !== null }
         }
       }
     } catch (error) {
-      rollbackRestart(String(error))
+      const issuedKey = state.restart ? requestKeyOfRestart(state.restart) : null
+      if (issuedKey !== null && restartTransaction.issuedKey === issuedKey) {
+        // Already handed to the OS/scheduler: a retry would send a second
+        // restart. Terminal failed, no resend.
+        finishRestartFailed('the restart failed after it was issued: ' + String(error), {
+          by: 'execute-restart',
+          extra: { threwAfterIssued: true },
+        })
+      } else {
+        rollbackRestart(String(error))
+      }
     }
   }
 
@@ -10815,6 +11426,15 @@ const titleOfSummary = (item) => {
     // old record. Without this the poller disarmed/re-paused the very team the
     // recovery was bringing back (gen 1272, 11 s after bootStartedAt).
     if (recoveryPassRunning()) return { disarmed: [], reported: [], skipped: 'boot-recovery-running' }
+    // ISSUE #12: the poll tick asks the SAME one-shot question as executeRestart.
+    // A request that was already issued (or has ended) must not be gated,
+    // disarmed, re-adopted or executed again — the tick simply stands down.
+    if (state.restart) {
+      const send = restartSendDecision(state.restart)
+      if (send.blocked === true) {
+        return { disarmed: [], reported: [], skipped: send.why }
+      }
+    }
     // THE HAND-OVER (2026-12-08): the record an instance left behind when the
     // hot reload replaced it is taken over HERE - the tick is the check point
     // of the running instance.
@@ -11378,7 +11998,13 @@ const titleOfSummary = (item) => {
       return bootId
     },
     /**
-     * THE RELOAD TOKEN: the page compares it and reloads itself when it
+     * THE PENDING VERDICT AS IT WAS WHEN THIS BOOT STARTED (BOOT-1/BOOT-2).
+     * `verifyRestartBoot` settles ONLY this record; it never re-reads the file
+     * at verification time. `null` means there was no pending restart at boot.
+     */
+    pendingVerdictAtBoot,
+    /**
+     * THE RELOAD TOKEN: the page compares it and reloads itself when the
      * changes. It is NOT the boot token: the boot token says "the host
      * restarted", this one says "the page has to be refreshed".
      */
@@ -13103,7 +13729,18 @@ export function settlePendingRestartOnBoot(runtime) {
   const state = runtime.state
   const log = runtime.log
   if (!state.restart) return { action: 'none', why: 'no-restart-pending' }
-  const decision = decidePendingRestartOnBoot({ restart: state.restart, now: Date.now() })
+  // C-4: hand the DURABLE evidence (exit intent + pending verdict) to the one
+  // decision. Without it a fresh-looking checkpoint says "keep" and the new
+  // boot re-executes a restart that was already issued (the issue #12 loop).
+  const durable = (() => {
+    try {
+      const dir = path.dirname(runtime.stateFile)
+      return { exitIntent: readExitIntent(dir), verdict: readRestartVerdict(dir) }
+    } catch {
+      return { exitIntent: null, verdict: null }
+    }
+  })()
+  const decision = decidePendingRestartOnBoot({ restart: state.restart, now: Date.now(), durable })
   if (decision.action === 'keep') {
     // The request of an earlier instance that never got as far as executing:
     // this boot carries it out. Saying it in the log is not enough — the record
@@ -13125,9 +13762,17 @@ export function settlePendingRestartOnBoot(runtime) {
     return { action: 'keep', why: decision.why }
   }
   log.warn('the pending restart of the earlier boot is settled: ' + decision.why, { detail: decision.detail })
+  // An already-ISSUED request keeps `issued` on record: this boot only ends the
+  // cycle (no polling, no second instruction). The boot verification that
+  // follows moves it to succeeded/failed — never back to queued/deferred, and
+  // never to "cancelled" as if a human had withdrawn it.
+  const keptFate = decision.why === 'already-issued'
+    ? { result: RESTART_REQUEST_STATES.ISSUED, keepIssued: true }
+    : {}
   const dropped = dropRestartRequestSafe(runtime, {
     reason: 'the boot settled this request: ' + decision.why + ' (' + decision.detail + ')',
     by: 'boot-recovery',
+    ...keptFate,
   })
   return { action: dropped.dropped ? 'drop' : 'none', why: decision.why }
 }
@@ -13894,8 +14539,19 @@ export function fingerprintSourceNote(source) {
 export async function verifyRestartBoot(runtime, options = {}) {
   const log = runtime.log
   const stateDir = path.dirname(runtime.stateFile)
-  const pending = readRestartVerdict(stateDir)
-  if (pending === null) return null
+  // BOOT-2 (issue #12): ONLY the record that existed when this boot started may
+  // be settled here. Re-reading the file at verification time let a boot
+  // "verify" a pending record its own restart attempt had just written — the
+  // other half of the false success. `pendingVerdictAtBoot === null` means this
+  // boot was not preceded by a pending restart: there is nothing to settle, and
+  // a record written later must stay untouched.
+  // Runtimes built by createRuntime / apply ALWAYS carry the property (even when
+  // it is null). Only a hand-made runtime object that never declares it (old
+  // callers and plain test doubles) falls back to the file it was recorded next to.
+  const snapshotDeclared = runtime !== null && typeof runtime === 'object'
+    && Object.prototype.hasOwnProperty.call(runtime, 'pendingVerdictAtBoot')
+  const pending = snapshotDeclared ? runtime.pendingVerdictAtBoot : readRestartVerdict(stateDir)
+  if (pending === null || pending === undefined) return null
   if (pending.result !== RESTART_RESULTS.PENDING) return pending
   const now = typeof options.now === 'function' ? options.now : () => Date.now()
   const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
@@ -13912,7 +14568,18 @@ export async function verifyRestartBoot(runtime, options = {}) {
     await sleep(250)
   }
   const checks = collectBootChecks(runtime)
-  const evaluated = evaluateRestartChecks(checks)
+  // BOOT-3/BOOT-4 (issue #12): the verdict is `ok` ONLY when THIS boot can be
+  // proven to be a replacement process (both boot ids known and different) AND
+  // all four startup checks ran and passed. Same process / unknown identity is
+  // `failed` with its own reason — never ok, never certified.
+  const verification = decideBootVerification({
+    bootId: runtime.bootId ?? null,
+    previousBootId: pending.previousBootId ?? null,
+    checks,
+  })
+  const previousBootId = typeof pending.previousBootId === 'string' && pending.previousBootId !== ''
+    ? pending.previousBootId
+    : null
   const verifiedAt = now()
   const record = runtime.recordRestartVerdict({
     // THE MAIN FLOW'S OWN FACTS ARE CARRIED, NOT REBUILT (2026-11-07, task t44).
@@ -13929,17 +14596,16 @@ export async function verifyRestartBoot(runtime, options = {}) {
     compareReason: pending.compareReason ?? null,
     compareDifferences: Array.isArray(pending.compareDifferences) ? pending.compareDifferences : [],
     settledBy: 'boot-recovery',
-    result: evaluated.ok ? RESTART_RESULTS.OK : RESTART_RESULTS.FAILED,
+    result: verification.result,
     verifiedAt,
     durationMs: pending.startedAt !== null ? Math.max(0, verifiedAt - pending.startedAt) : null,
     bootId: runtime.bootId,
+    previousBootId,
     checks,
-    reason: evaluated.ok
-      ? 'the new instance came up and every check passed'
-      : 'the new instance came up, but ' + evaluated.failed.join(', ') + ' failed',
+    reason: verification.reason,
   })
   if (record !== null) {
-    if (evaluated.ok) {
+    if (verification.ok === true) {
       log.warn('the new instance verified itself:', { durationMs: record.durationMs, checks })
       // THIS SNAPSHOT HAS NOW PROVEN IT BOOTS — but "it boots" is the verdict of
       // THIS restart, and certification is a DIFFERENT question (2026-11-01):
@@ -13977,7 +14643,12 @@ export async function verifyRestartBoot(runtime, options = {}) {
             ? runtime.profileDir.dir
             : ''
           const currentFingerprint = profileConfigFingerprint(liveProfileDir)
-          const decision = decideBootCertification(checks, { snapshotFingerprint: side.fingerprint, currentFingerprint })
+          const decision = decideBootCertification(checks, {
+            snapshotFingerprint: side.fingerprint,
+            currentFingerprint,
+            bootId: runtime.bootId ?? null,
+            previousBootId,
+          })
           // Said in the reason itself, so the log line names how the snapshot side
           // was obtained: `recorded` (taken when the copy was made) or `computed`
           // (taken just now, from a copy that never had one).
@@ -14052,12 +14723,52 @@ export async function verifyRestartBoot(runtime, options = {}) {
     } else {
       log.error('the new instance did NOT come up cleanly:', {
         durationMs: record.durationMs,
-        failed: evaluated.failed,
+        failed: verification.failed,
+        missing: verification.missing,
+        identityState: verification.identityState,
+        reason: verification.reason,
         checks,
       })
+      // BOOT-5: a failed verification is the terminal state of the request this
+      // pending record belongs to. A same-process / unknown identity must never
+      // leave the request at `issued` or turn it into `succeeded`.
+      recordBootRequestFailed(runtime, pending, verification.reason || 'the boot verification failed')
     }
   }
   return record
+}
+
+/**
+ * BOOT-5: mark the request this pending verdict belongs to as `failed`.
+ * Only touches the request record when it is the SAME request (generation /
+ * requestedAt) — a pending record of another cycle must not rewrite today's
+ * request. Runtimes without the writer (plain test doubles) are left alone.
+ */
+function recordBootRequestFailed(runtime, pending, reason) {
+  if (!runtime || typeof runtime.recordRestartRequestFate !== 'function') return null
+  try {
+    const stateDir = path.dirname(runtime.stateFile)
+    const onDisk = readRestartRequestRecord(stateDir)
+    if (onDisk === null) return null
+    const generationOk = pending.generation === null || pending.generation === undefined || onDisk.generation === pending.generation
+    const requestedOk = pending.requestedAt === null || pending.requestedAt === undefined || onDisk.requestedAt === pending.requestedAt
+    if (!generationOk || !requestedOk) return null
+    const restart = {
+      generation: pending.generation ?? onDisk.generation,
+      requestedAt: pending.requestedAt ?? onDisk.requestedAt,
+      attempt: Number.isFinite(onDisk.attempts) ? onDisk.attempts : 0,
+      requesters: Array.isArray(onDisk.requesters)
+        ? onDisk.requesters.map((id) => ({ sessionId: id }))
+        : [],
+    }
+    return runtime.recordRestartRequestFate(RESTART_REQUEST_STATES.FAILED, {
+      reason: String(reason ?? 'the boot verification failed'),
+      by: 'boot-recovery',
+      restart,
+    })
+  } catch {
+    return null
+  }
 }
 
 /** Promise-based pause used by boot recovery (batching + resolveAgent retries). */
@@ -19795,7 +20506,46 @@ export function apply(ctx, rawConfig, options = {}) {
     backupChoiceSource: choice.source,
     timer,
   })
+  // BOOT-1 (issue #12): THE PENDING RECORD THIS BOOT MAY SETTLE IS THE ONE THAT
+  // ALREADY EXISTED WHEN THE BOOT STARTED. It is snapshotted here — after the
+  // runtime exists, before anything (runBootStateWiring included) can write —
+  // and verifyRestartBoot reads ONLY this snapshot. A pending record written
+  // later by this same boot (its own restart attempt) must never be settled by
+  // the boot that wrote it.
+  try {
+    runtime.pendingVerdictAtBoot = readRestartVerdict(runtime.stateDir)
+  } catch {
+    runtime.pendingVerdictAtBoot = null
+  }
   const log = runtime.log
+  // R4-02: REFRESH THE INSTALLED SUPERVISOR SCRIPT AT ACTIVATION.
+  // `supervisor/supervisor.js` is copied to `<stateDir>/supervisor/supervisor.js`
+  // when the supervisor is installed; upgrading the plugin does NOT touch that
+  // copy. An old copy has no exit-intent restart support (its `restart` silently
+  // does nothing). Replace a stale copy atomically with the packaged script —
+  // WITHOUT killing or restarting the running supervisor, and WITHOUT touching
+  // its autostart record/config. The new file takes effect when the supervisor
+  // next starts; a still-running old process is detected by its control response
+  // (no scriptVersion/capabilities) and safely falls back. If the file cannot be
+  // replaced, the failure is logged and `supervisorStatus().scriptStale` stays
+  // true — never a silent old behaviour.
+  try {
+    const refreshed = refreshSupervisorScript(runtime.stateDir)
+    if (refreshed && refreshed.refreshed === true) {
+      log.warn('the installed supervisor script was refreshed from the packaged copy; restart the supervisor (reinstall it, sign out and sign back in, or restart the supervisor process) to load the new script — until then the running old supervisor refuses restarts safely', {
+        path: refreshed.path,
+        previousVersion: refreshed.previousVersion ?? null,
+        staleBefore: refreshed.staleBefore === true,
+      })
+    } else if (refreshed && refreshed.ok === false) {
+      log.warn('the installed supervisor script is outdated and could not be refreshed: ' + String(refreshed.error), {
+        path: refreshed.path,
+        stale: refreshed.stale === true,
+      })
+    }
+  } catch (error) {
+    log.warn('the installed supervisor script could not be checked:', String(error))
+  }
   // HOUSEKEEPING AT ACTIVATION (before the sleep service starts): remove only
   // this plugin's own orphaned sleep-trace temporary files
   // (`last-sleep.json.tmp-<12 hex>`) from the top level of the state directory.
@@ -20073,6 +20823,9 @@ export function apply(ctx, rawConfig, options = {}) {
       stateDir: runtime.stateDir,
       profileDir: runtime.profileDir.dir ?? '',
       isNewBoot: runtime.isNewBoot === true,
+      // ID-2/ID-4: the boot marker carries the SAME boot id the checkpoint,
+      // verdict, instance record and exit intent use.
+      bootId: runtime.bootId,
       bootState: options.bootState,
       log,
     })
@@ -20379,13 +21132,16 @@ export function apply(ctx, rawConfig, options = {}) {
           log.warn('boot recovery failed:', String(error))
           runtime.recovery = { ran: true, ok: false, detail: 'the boot recovery failed: ' + String(error) }
           runtime.recoveryInFlight = false
-          // THE REQUEST IS NOT LOST WHEN THE PASS THROWS (t59, A): the poller is
-          // no longer started at activation for a new process, so a pass that
-          // threw before settling the inherited request must hand it back to the
-          // idle gate here (runtime.recovery is already set, so tick may run).
+          // THE REQUEST IS NOT LOST WHEN THE PASS THROWS (t59, A) — AND AN
+          // ALREADY-ISSUED REQUEST IS NOT SENT AGAIN (issue #12): the fallback
+          // now goes through the SAME boot decision as the normal path. A fresh
+          // never-executed request is still kept; an issued/already-executed one
+          // is dropped with its record, and polling is never started for it.
           try {
-            if (runtime.state && runtime.state.restart) runtime.startPolling()
-          } catch {}
+            if (runtime.state && runtime.state.restart) settlePendingRestartOnBoot(runtime)
+          } catch (settleError) {
+            log.warn('the inherited restart request could not be settled after the recovery failure:', String(settleError))
+          }
           restoreSleepIntent()
           // THE ANNOUNCEMENT HAPPENS EVEN WHEN THE RECOVERY FAILED (2026-12-13,
           // review F5): the contract says the recovery phase is announced

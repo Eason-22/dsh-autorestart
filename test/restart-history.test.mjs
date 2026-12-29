@@ -17,7 +17,10 @@
  *      PROCESS really change (`bootId !== previousBootId`)? A record that
  *      says `result: 'ok'` while the process did NOT change is a FALSE
  *      SUCCESS, and the history makes it findable with one filter instead of
- *      unfalsifiable.
+ *      unfalsifiable. Since issue #12 the WRITER also refuses to produce a new
+ *      ok-without-new-process record (it is downgraded to failed); old lines
+ *      already on disk stay readable with `falseSuccess: true` as a legacy
+ *      diagnostic.
  *
  *   3. A BOUND: the history keeps the last N records and never grows past a
  *      byte limit, so it cannot fill the disk by itself.
@@ -134,25 +137,73 @@ test('two verdicts leave TWO lines in the history — it appends, it does not ov
  * ② THE CORE FIELD — "did the process REALLY change?".
  * ------------------------------------------------------------------ */
 
-test('a record that says "ok" without a new process says so: the process field is FALSE', (t) => {
+test('a NEW record cannot say "ok" without a new process — the write guard downgrades it to failed', (t) => {
   const dir = stateDir(t)
 
   writeRestartVerdict(dir, okVerdict({
     bootId: 'boot-the-same',
     previousBootId: 'boot-the-same',
+    reason: 'the new instance came up and every check passed',
   }))
 
   const history = readRestartHistory(dir)
   assert.equal(history.length, 1)
   const entry = history[0]
-  assert.equal(entry.result, RESTART_RESULTS.OK, 'the record claims success')
-  assert.equal(entry.processChanged, false, 'but the process did NOT change — that is the tell')
-  assert.equal(entry.falseSuccess, true, 'and that is a false success')
+  assert.equal(entry.result, RESTART_RESULTS.FAILED, 'the same-process "ok" is not written as success')
+  assert.equal(entry.processChanged, false, 'the process did NOT change — that is the tell')
+  assert.equal(entry.falseSuccess, false, 'a failed record is not a false SUCCESS anymore')
+  assert.match(entry.reason, /the restart did not replace the process/, 'the reason names the identity failure')
 
-  // THE POINT OF THE FIELD: it can be filtered out with ONE filter.
-  const falseOnes = readRestartHistory(dir)
-    .filter((line) => line.result === RESTART_RESULTS.OK && line.processChanged === false)
-  assert.equal(falseOnes.length, 1, 'a false success can be found directly')
+  // THE VERDICT FILE ITSELF IS ALSO FAILED, not only the history line.
+  const verdict = JSON.parse(fs.readFileSync(path.join(dir, RESTART_VERDICT_FILE), 'utf8'))
+  assert.equal(verdict.result, RESTART_RESULTS.FAILED)
+  assert.match(verdict.reason, /the restart did not replace the process/)
+
+  // No newly written record is an ok-without-new-process: the old false-success
+  // signature cannot be produced by the writer any more.
+  const falseOnes = history.filter((line) => line.result === RESTART_RESULTS.OK && line.processChanged === false)
+  assert.equal(falseOnes.length, 0, 'a new false success cannot be written')
+})
+
+test('an OLD "ok without a new process" line on disk stays readable as a false-success diagnostic', (t) => {
+  const dir = stateDir(t)
+
+  // A legacy history line written by a version before the write guard existed:
+  // seeded raw on disk on purpose, because the new writer refuses to produce it.
+  const legacy = {
+    recordedAt: 1_700_000_010_000,
+    result: RESTART_RESULTS.OK,
+    mode: 'command',
+    generation: 41,
+    requestedAt: 1_700_000_000_000,
+    startedAt: 1_700_000_001_000,
+    verifiedAt: 1_700_000_009_000,
+    durationMs: 8000,
+    bootId: 'boot-the-same',
+    previousBootId: 'boot-the-same',
+    processChanged: false,
+    falseSuccess: true,
+    requestKey: 'g41@1700000000000',
+    requestMatched: false,
+    requesters: [],
+    checks: fourChecks(),
+    checksOk: true,
+    failedChecks: [],
+    settledBy: 'boot-recovery',
+  }
+  fs.writeFileSync(path.join(dir, RESTART_HISTORY_FILE), `${JSON.stringify(legacy)}\n`, 'utf8')
+
+  const history = readRestartHistory(dir)
+  assert.equal(history.length, 1)
+  const entry = history[0]
+  assert.equal(entry.result, RESTART_RESULTS.OK, 'the old line is still readable as what was recorded')
+  assert.equal(entry.processChanged, false, 'and still shows the process did NOT change')
+  assert.equal(entry.falseSuccess, true, 'the historical diagnostic field survives for old lines')
+
+  // THE POINT OF THE FIELD: old false successes can still be filtered out.
+  const falseOnes = history
+    .filter((line) => line.result === RESTART_RESULTS.OK && line.processChanged === false && line.falseSuccess === true)
+  assert.equal(falseOnes.length, 1, 'a legacy false success can be found directly')
 })
 
 test('a real restart says the process changed', (t) => {

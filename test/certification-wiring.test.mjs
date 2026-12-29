@@ -66,6 +66,7 @@ import {
   FINGERPRINT_LOG_CHARS,
   FINGERPRINT_STATES,
   PROBE_CHECK_SOURCE,
+  readRestartVerdict,
   RESTART_CHECK_NAMES,
   shortFingerprint,
   writeRestartVerdict,
@@ -93,12 +94,19 @@ const SNAPSHOT_FINGERPRINT = 'sha256:' + 'a'.repeat(64)
 /** A different content entirely — a hand edit, a restore, another writer. */
 const OTHER_FINGERPRINT = 'sha256:' + 'b'.repeat(64)
 
-/** The two fingerprints of a boot that really ran on the snapshot's content. */
-function sameContent() {
-  return { snapshotFingerprint: SNAPSHOT_FINGERPRINT, currentFingerprint: SNAPSHOT_FINGERPRINT };
+/** The process identity of a boot that really replaced the old instance. */
+const CURRENT_BOOT_ID = 'boot-wiring';
+const PREVIOUS_BOOT_ID = 'boot-wiring-before';
+function sameProcess() {
+  return { bootId: CURRENT_BOOT_ID, previousBootId: PREVIOUS_BOOT_ID };
 }
 
-test('all four checks passing ON THE SAME CONTENT is the only way to full-checks', () => {
+/** The two fingerprints of a boot that really ran on the snapshot's content. */
+function sameContent() {
+  return { ...sameProcess(), snapshotFingerprint: SNAPSHOT_FINGERPRINT, currentFingerprint: SNAPSHOT_FINGERPRINT };
+}
+
+test('four checks passing ON THE SAME CONTENT BY A NEW PROCESS is the only way to full-checks', () => {
   const decision = decideBootCertification(passingChecks(), sameContent());
   assert.equal(decision.certified, true);
   assert.equal(decision.certifiedBy, BOOT_CHECK_SOURCE);
@@ -113,6 +121,12 @@ test('all four checks passing ON THE SAME CONTENT is the only way to full-checks
   assert.equal(decision.snapshotFingerprint, SNAPSHOT_FINGERPRINT);
   assert.equal(decision.currentFingerprint, SNAPSHOT_FINGERPRINT);
   assert.match(decision.reason, /exactly the configuration the snapshot holds/);
+  // AND THE PROCESS IDENTITY: the certificate is only handed out to a new boot.
+  assert.equal(decision.processChanged, true);
+  assert.equal(decision.processReplaced, true);
+  assert.equal(decision.identityState, 'replaced');
+  assert.equal(decision.currentBootId, CURRENT_BOOT_ID);
+  assert.equal(decision.previousBootId, PREVIOUS_BOOT_ID);
 });
 
 test('four passing checks on DIFFERENT content certify NOTHING — the configuration moved under the boot', () => {
@@ -120,6 +134,7 @@ test('four passing checks on DIFFERENT content certify NOTHING — the configura
   // one content, this boot runs another (it was restored / edited in between), so
   // the boot proves the OTHER content and the snapshot is not proven by it.
   const decision = decideBootCertification(passingChecks(), {
+    ...sameProcess(),
     snapshotFingerprint: SNAPSHOT_FINGERPRINT,
     currentFingerprint: OTHER_FINGERPRINT,
   });
@@ -142,7 +157,7 @@ test('four passing checks on DIFFERENT content certify NOTHING — the configura
 });
 
 test('a snapshot without a fingerprint certifies nothing (an old copy is not "probably fine")', () => {
-  const decision = decideBootCertification(passingChecks(), { currentFingerprint: OTHER_FINGERPRINT });
+  const decision = decideBootCertification(passingChecks(), { ...sameProcess(), currentFingerprint: OTHER_FINGERPRINT });
   assert.equal(decision.certified, false);
   assert.equal(decision.fingerprintState, FINGERPRINT_STATES.SNAPSHOT_MISSING);
   assert.equal(decision.snapshotFingerprint, null);
@@ -153,7 +168,7 @@ test('a snapshot without a fingerprint certifies nothing (an old copy is not "pr
 test('a boot that cannot fingerprint its own configuration certifies nothing', () => {
   // The profile directory is unknown (or unreadable): the running content cannot
   // be named, so "it is the same as the snapshot" cannot be shown.
-  const decision = decideBootCertification(passingChecks(), { snapshotFingerprint: SNAPSHOT_FINGERPRINT });
+  const decision = decideBootCertification(passingChecks(), { ...sameProcess(), snapshotFingerprint: SNAPSHOT_FINGERPRINT });
   assert.equal(decision.certified, false);
   assert.equal(decision.fingerprintState, FINGERPRINT_STATES.CURRENT_MISSING);
   assert.equal(decision.currentFingerprint, null);
@@ -241,6 +256,7 @@ test('a changed configuration AND a failed check are reported as BOTH facts', ()
     ? { ...check, ok: false, detail: 'a route was refused' }
     : check));
   const decision = decideBootCertification(broken, {
+    ...sameProcess(),
     snapshotFingerprint: SNAPSHOT_FINGERPRINT,
     currentFingerprint: OTHER_FINGERPRINT,
   });
@@ -314,6 +330,7 @@ test('a health probe that answered on a CHANGED configuration certifies NOTHING'
   // THE TWO PATHS REFUSE WITH THE SAME SENTENCE (no check problems on the app-mode
   // side, so only the content half can be the reason): one rule, one wording.
   const bootDecision = decideBootCertification(passingChecks(), {
+    ...sameProcess(),
     snapshotFingerprint: SNAPSHOT_FINGERPRINT,
     currentFingerprint: OTHER_FINGERPRINT,
   });
@@ -457,8 +474,12 @@ function bootRuntime({ stateFile, profileDir = null }) {
     warnings,
     infos,
     stateFile,
+    // BOOT-1: the pending record captured when this boot started. The fixture
+    // writes the old instance's pending record before building the runtime, so
+    // reading it here is that startup snapshot.
+    get pendingVerdictAtBoot() { return readRestartVerdict(path.dirname(stateFile)); },
     profileDir: { dir: typeof profileDir === 'string' ? profileDir : null, source: 'test' },
-    bootId: 'boot-wiring',
+    bootId: CURRENT_BOOT_ID,
     webPort: 1234,
     registeredRoutes: [{ path: '/__dsh_autorestart/health' }],
     state: { phase: 'idle', restart: null, sessions: {} },
@@ -469,7 +490,11 @@ function bootRuntime({ stateFile, profileDir = null }) {
     tools: [],
     toolErrors: [],
     recordRestartVerdict: (input, options) => {
-      const verdict = buildRestartVerdict({ ...input, bootId: 'boot-wiring' });
+      // Like the real runtime's writer: the final verdict finishes the record on
+      // disk, so `previousBootId` (written by the old instance) and `snapshot`
+      // are carried over instead of being dropped by this fixture.
+      const current = readRestartVerdict(path.dirname(stateFile));
+      const verdict = buildRestartVerdict({ ...(current ?? {}), ...input, bootId: CURRENT_BOOT_ID });
       writeRestartVerdict(path.dirname(stateFile), verdict);
       void options;
       return verdict;
@@ -491,6 +516,9 @@ async function pendingRestart(fixtureValues) {
   writeRestartVerdict(fixtureValues.stateDir, buildRestartVerdict({
     result: RESTART_RESULTS.PENDING,
     startedAt: Date.now() - 1000,
+    // The old instance was boot-wiring-before; the new boot verifies itself as
+    // boot-wiring, so the process replacement is a recorded, provable fact.
+    previousBootId: PREVIOUS_BOOT_ID,
     snapshot: { requested: true, taken: true, dir: snapshot.dir, stamp: snapshot.stamp },
   }));
   return snapshot;

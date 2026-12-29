@@ -28,6 +28,19 @@ import { apply } from '../index.js'
 // test/_market-isolation.mjs.
 isolateMarketState()
 
+/**
+ * Is `target` really INSIDE the directory `dir`? A string prefix is not enough:
+ * `~/.dsh-scratch/...` starts with `~/.dsh` but is a sibling directory, not the
+ * real state directory. `path.relative` answers the directory-boundary question.
+ */
+function isInsideDirectory(target, dir) {
+  const relative = path.relative(path.resolve(dir), path.resolve(target))
+  return relative !== ''
+    && relative !== '..'
+    && !relative.startsWith('..' + path.sep)
+    && !path.isAbsolute(relative)
+}
+
 function fakeContext() {
   return {
     logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
@@ -83,10 +96,27 @@ test('a temporary stateFile is accepted and declared to be honoured', () => {
   const runtime = apply(fakeContext(), { stateFile, recoveryDelayMs: 0, enabled: true })
   try {
     assert.equal(runtime.stateFile, stateFile, 'the temporary state file is what the runtime uses')
-    assert.ok(!stateFile.startsWith(path.join(os.homedir(), '.dsh')), 'and it is not inside the real .dsh')
+    assert.equal(isInsideDirectory(stateFile, path.join(os.homedir(), '.dsh')), false, 'and it is not inside the real .dsh')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('the real-.dsh check follows directory boundaries, not a string prefix', () => {
+  const home = os.homedir()
+  const realDsh = path.join(home, '.dsh')
+  // The shared scratch area the test rules require is a SIBLING of ~/.dsh; its
+  // name merely starts with ".dsh" and must never be mistaken for the real one.
+  const scratchState = path.join(home, '.dsh-scratch', 'test-runs', 'dsh-autorestart', 'run-1', 'state.json')
+  assert.equal(isInsideDirectory(scratchState, realDsh), false, '.dsh-scratch is not inside .dsh')
+  // The protection itself is NOT relaxed: a file really below ~/.dsh is inside.
+  const realState = path.join(realDsh, 'storages', 'dsh-autorestart', 'state.json')
+  assert.equal(isInsideDirectory(realState, realDsh), true, 'a real ~/.dsh/storages path is inside the real .dsh')
+  assert.equal(isInsideDirectory(path.join(realDsh, 'access.json'), realDsh), true, 'a direct child of ~/.dsh is inside')
+  // The directory itself is not a state file inside it, and a look-alike parent
+  // name (".dsh-other") is not inside either.
+  assert.equal(isInsideDirectory(realDsh, realDsh), false, 'the directory is not a file inside itself')
+  assert.equal(isInsideDirectory(path.join(home, '.dsh-other', 'state.json'), realDsh), false)
 })
 
 test('without the test signal the default directory is still allowed (production)', () => {

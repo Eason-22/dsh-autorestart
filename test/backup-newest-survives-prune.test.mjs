@@ -325,6 +325,9 @@ test('③ the restart verdict marks a vanished snapshot as taken:false + missing
     result: 'ok',
     mode: 'app',
     generation: 267,
+    // BOOT-3/INV-4: a new ok record must prove the process changed.
+    bootId: 'boot-new',
+    previousBootId: 'boot-old',
     startedAt: Date.UTC(2026, 10, 2, 13, 2, 53),
     snapshot: { requested: true, taken: true, dir, stamp: TONIGHT, bytes: 161_490_311 },
     checks: [{ name: 'listener', ok: true }],

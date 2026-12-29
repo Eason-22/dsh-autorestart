@@ -1028,3 +1028,133 @@ test('the background mode is recorded in the watcher report, foreground keeps it
   assert.match(background, /; window = \$launchWindow; launcher = \$launchLauncher/);
   assert.ok(background.includes("$launchShim = 'C:/state/restart-7-window.vbs'"));
 });
+
+// ---------------------------------------------------------------------------
+// EXIT INTENT — the "issued" instant of the command path (issue #12, PHASE-2).
+// The hook is called right after spawn returned a real pid, BEFORE the command
+// is awaited; a spawn that never produced a pid (ENOENT and friends) must not
+// call it — a credential written there would excuse a host death that never
+// had a restart instruction handed to the OS.
+// ---------------------------------------------------------------------------
+
+function hookChild({ code = 0, error = null } = {}) {
+  const listeners = {};
+  const child = {
+    pid: 4242,
+    stdout: { on() {} },
+    stderr: { on() {} },
+    on: (event, fn) => {
+      if (!listeners[event]) listeners[event] = [];
+      listeners[event].push(fn);
+    },
+    unref: () => {},
+  };
+  setTimeout(() => {
+    if (error) {
+      for (const fn of listeners.error || []) fn(error);
+      return;
+    }
+    for (const fn of listeners.exit || []) fn(code, null);
+  }, 0);
+  return child;
+}
+
+test('runCommandNow calls onSpawn once with the child pid right after spawn, before the exit is handled', async () => {
+  const events = [];
+  const calls = [];
+  const pending = runCommandNow({
+    command: 'restart-the-host',
+    spawnFn: () => {
+      events.push('spawn');
+      return hookChild({ code: 0 });
+    },
+    onSpawn: (info) => {
+      events.push('onSpawn');
+      calls.push(info);
+    },
+  });
+  // Spawn + hook are synchronous: the hook has already run before the exit event.
+  assert.deepEqual(events, ['spawn', 'onSpawn']);
+  const result = await pending;
+  assert.equal(result.ok, true);
+  assert.equal(result.exitCode, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].pid, 4242);
+  assert.equal(calls[0].command, 'restart-the-host');
+  assert.equal(calls[0].child.pid, 4242);
+  assert.equal(result.onSpawnError, null);
+});
+
+test('runCommandNow does NOT call onSpawn when spawn throws or returns no child (ENOENT path)', async () => {
+  let calls = 0;
+  const thrown = await runCommandNow({
+    command: 'definitely-not-a-command',
+    spawnFn: () => {
+      const error = new Error('spawn ENOENT');
+      error.code = 'ENOENT';
+      throw error;
+    },
+    onSpawn: () => { calls += 1; },
+  });
+  assert.equal(thrown.ok, false);
+  assert.match(String(thrown.error), /could not be started/);
+  assert.match(String(thrown.error), /ENOENT/);
+  assert.equal(calls, 0, 'a spawn that threw is still PREPARED, never issued');
+
+  const nullChild = await runCommandNow({
+    command: 'definitely-not-a-command',
+    spawnFn: () => null,
+    onSpawn: () => { calls += 1; },
+  });
+  assert.equal(nullChild.ok, false);
+  assert.equal(calls, 0);
+
+  // A child without a pid is not "issued" either (its error arrives asynchronously).
+  const noPid = await runCommandNow({
+    command: 'definitely-not-a-command',
+    spawnFn: () => {
+      const listeners = {};
+      const child = {
+        pid: undefined,
+        stdout: { on() {} },
+        stderr: { on() {} },
+        on: (event, fn) => {
+          listeners[event] = fn;
+          if (event === 'error') {
+            setTimeout(() => fn(new Error('spawn ENOENT')), 0);
+          }
+        },
+        unref: () => {},
+      };
+      return child;
+    },
+    onSpawn: () => { calls += 1; },
+  });
+  assert.equal(noPid.ok, false);
+  assert.equal(calls, 0, 'no pid means the instruction was never handed to the OS');
+});
+
+test('runCommandNow reports a throwing onSpawn hook without hiding the already-started command', async () => {
+  let calls = 0;
+  const result = await runCommandNow({
+    command: 'restart-the-host',
+    spawnFn: () => hookChild({ code: 0 }),
+    onSpawn: () => {
+      calls += 1;
+      throw new Error('disk full');
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.ok, true, 'the command did start; the caller sees onSpawnError to void its credential');
+  assert.match(String(result.onSpawnError), /onSpawn hook failed/);
+  assert.match(String(result.onSpawnError), /disk full/);
+});
+
+test('runCommandNow dry-run never calls onSpawn', async () => {
+  let calls = 0;
+  const result = await runCommandNow({ command: 'x', dryRun: true, onSpawn: () => { calls += 1; } });
+  assert.equal(result.ok, true);
+  assert.equal(result.pid, null);
+  assert.equal(calls, 0);
+  assert.equal(result.onSpawnError, null);
+});

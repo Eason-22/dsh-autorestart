@@ -246,7 +246,8 @@ test('① t51/t53/t54: the ledger path — captain kept across stamps and conver
   // intent of goal-confirm-gate is not one — its team comes back only through its
   // interrupted captain.
   assert.deepEqual(pausedByThisRestart(file, { generation: 1266 }), [])
-  assert.deepEqual(pausedByThisRestart(file, { generation: 1265 }), ['mini-hr-stage2-3'], 'the confirmed gen-1264 pause is in scope for the boot of 1265')
+  assert.deepEqual(pausedByThisRestart(file, { generation: 1265 }), [], 'strict round scope: the confirmed gen-1264 pause is NOT in scope for the boot of 1265')
+  assert.deepEqual(pausedByThisRestart(file, { generation: 1264 }), ['mini-hr-stage2-3'], 'the confirmed gen-1264 pause speaks only for generation 1264')
   // Two boots later the intent no longer speaks.
   assert.deepEqual(ourPauseIntents(file, { generation: 1267 }), [])
   assert.deepEqual(pausedByThisRestart(file, { generation: 1267 }), [])
@@ -351,7 +352,8 @@ test('H7③ t54: a CONFIRMED pause of ours (status paused, or lastConfirmed in s
   const file = ledgerFile(t, 'h7c', (f) => {
     stampPausedTeam(f, 'goal-confirm-gate', { generation: 1265, at: PAUSE_AT, status: PAUSE_STATES.PAUSED, sessionId: 'session-c' })
   })
-  const pausedTeamIds = pausedByThisRestart(file, { generation: 1266 })
+  assert.deepEqual(pausedByThisRestart(file, { generation: 1266 }), [], 'strict round scope: the previous generation (g-1) is not this round')
+  const pausedTeamIds = pausedByThisRestart(file, { generation: 1265 })
   assert.deepEqual(pausedTeamIds, ['goal-confirm-gate'])
   const team = pausedTeam({ teamId: 'goal-confirm-gate', captainSessionId: 'session-c', status: 'running', updatedAt: BOOT_AT - 1000 })
   const out = selectTeams({ teams: [team], mode: 'interrupted-only', interruptedSessions: [], bootAt: BOOT_AT, pausedTeamIds })
@@ -363,7 +365,8 @@ test('M6② t54: an old gen-1264 confirmed pause is NOT this boot\'s pause at ge
     stampPausedTeam(f, 'goal-confirm-gate', { generation: 1265, at: PAUSE_AT, status: PAUSE_STATES.PAUSED, sessionId: 'session-c' })
     stampPausedTeam(f, 'mini-hr-stage2-3', { generation: 1264, at: PAUSE_AT - 3_600_000, status: PAUSE_STATES.PAUSED, sessionId: 'session-old' })
   })
-  const pausedTeamIds = pausedByThisRestart(file, { generation: 1266 })
+  assert.deepEqual(pausedByThisRestart(file, { generation: 1266 }), [], 'strict round scope: the gen-1265 pause is not this round (g-1 no longer counts)')
+  const pausedTeamIds = pausedByThisRestart(file, { generation: 1265 })
   assert.deepEqual(pausedTeamIds, ['goal-confirm-gate'])
   const out = selectTeams({
     teams: [
@@ -384,7 +387,8 @@ test('M6③ t54: the goal side and the team side agree on a CONFIRMED pause and 
   const confirmed = ledgerFile(t, 'm6c', (f) => {
     stampPausedTeam(f, 'goal-confirm-gate', { generation: 1265, at: PAUSE_AT, status: PAUSE_STATES.PAUSED, sessionId: 'session-c' })
   })
-  assert.equal(pausedByThisRestart(confirmed, { generation: 1266 }).includes('goal-confirm-gate'), true)
+  assert.equal(pausedByThisRestart(confirmed, { generation: 1265 }).includes('goal-confirm-gate'), true)
+  assert.equal(pausedByThisRestart(confirmed, { generation: 1266 }).includes('goal-confirm-gate'), false, 'strict round scope: the gen-1265 pause is not claimed by gen 1266')
   const state = stateWith()
   state.generation = 1266
   adoptDisarmedGoals(state, { now: BOOT_AT + 2_000_000, getGoal: () => undefined, pausedTeams: ourPauseIntents(confirmed, { generation: 1266 }) })
@@ -424,9 +428,10 @@ test('M8′ t54: a failed attempt does not erase the confirmed pause (its time, 
   const ledger = readPauseLedger(file)
   assert.equal(ledger['goal-confirm-gate'].status, 'failed')
   assert.deepEqual(ledger['goal-confirm-gate'].lastConfirmed, { generation: 1265, at: PAUSE_AT, sessionId: 'session-c', goalSnapshot: snap }, 'the confirmed pause is history now, not overwritten')
-  // the TEAM side still knows the confirmed stop at the boot of 1266 (gen 1265 in scope)
-  assert.deepEqual(pausedByThisRestart(file, { generation: 1266 }), ['goal-confirm-gate'])
-  assert.deepEqual(pausedByThisRestart(file, { generation: 1267 }), [], 'two boots later the confirmed pause no longer speaks')
+  // the TEAM side only counts a confirmation of ITS OWN round: gen 1265 yes, gen 1266/1267 no
+  assert.deepEqual(pausedByThisRestart(file, { generation: 1266 }), [], 'strict round scope: the confirmed gen-1265 pause is not claimed by gen 1266')
+  assert.deepEqual(pausedByThisRestart(file, { generation: 1265 }), ['goal-confirm-gate'])
+  assert.deepEqual(pausedByThisRestart(file, { generation: 1267 }), [], 'two generations later the confirmed pause no longer speaks')
   // the GOAL side prefers the confirmed record: its snapshot still recognises the pause
   const intents = ourPauseIntents(file, { generation: 1266 })
   const state = stateWith({ recordedGoal: { goalId: 'goal-b', phase: 'paused', updatedAt: PAUSE_AT + 9_000_000 } })

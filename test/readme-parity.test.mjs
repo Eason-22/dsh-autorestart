@@ -83,6 +83,23 @@ const FEATURES = [
   //    that is only mentioned in prose does not satisfy them.
   { id: 'the recoveryParticipants row', en: ['`recoveryParticipants.enabled` | `false` |'], zh: ['`recoveryParticipants.enabled` | `false` |'] },
   { id: 'the agentTeamsResume row', en: ['`agentTeamsResume` | `interrupted-only` |'], zh: ['`agentTeamsResume` | `interrupted-only` |'] },
+  // ⑧ THE 1.2.11 ROUND-SCOPED TEAM RETURN — the current version line, the
+  //    "only this round's confirmed pauses count" rule and the two symbols /
+  //    reason that name the ledger marks and the abandoned-round return path
+  //    must appear in BOTH readmes, so the 1.2.11 sections cannot drift apart.
+  { id: '1.2.11 current version', en: ['Current version: **1.2.11**'], zh: ['当前版本：**1.2.11**'] },
+  {
+    id: '1.2.11 round-scoped team return',
+    en: ['only pauses confirmed for the current round', '`markPausedTeamsReturned`', '`releaseAbandonedCycleTeams`', 'cycle-abandoned'],
+    zh: ['只认本轮已确认且未归还的暂停', '`markPausedTeamsReturned`', '`releaseAbandonedCycleTeams`', 'cycle-abandoned'],
+  },
+  // ⑨ THE 1.2.11 EVIDENCE WORDING — the archived old team is out of the scanned
+  //    layer (not "missing") and the settled old team is settled, not "done".
+  {
+    id: '1.2.11 old-team evidence wording',
+    en: ['.agent-teams/archive/silkroad-v023-packages-large-screen', '`skippedTeams`', '`settled`'],
+    zh: ['.agent-teams/archive/silkroad-v023-packages-large-screen', '`skippedTeams`', '`settled`'],
+  },
 ]
 
 /**

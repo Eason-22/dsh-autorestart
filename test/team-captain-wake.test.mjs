@@ -43,9 +43,11 @@ import {
 import {
   PAUSE_STATES,
   confirmedPausedTeamCaptains,
+  readPauseLedger,
   stampPausedTeam,
   writePauseLedger,
 } from '../lib/pause-ledger.js'
+import { rememberTeamWorkspaces, TEAM_DIR_NAME } from '../lib/agent-teams-recovery.js'
 
 const NOW = Date.now()
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -165,12 +167,16 @@ function liveGoalHost(goalsBySession = {}) {
   return { goals, resumeCalls }
 }
 
-function mount(file, { liveIds = [], config = {}, prompts = [], goals = null } = {}) {
+function mount(file, { liveIds = [], config = {}, prompts = [], goals = null, onlineOnFollowup = false, hostPost = null } = {}) {
   const timeouts = []
+  // A captain woken by the boot recovery comes online (for the participant's
+  // bounded wait) only in the tests that ask for it.
+  const online = new Set()
+  const isLive = (id) => liveIds.map(String).includes(String(id)) || online.has(String(id))
   const agents = {
-    list: () => liveIds.map((id) => ({ id, status: 'idle' })),
-    roots: () => liveIds.map((id) => ({ id, status: 'idle' })),
-    get: (id) => (liveIds.includes(String(id)) ? { id, status: 'idle' } : undefined),
+    list: () => [...new Set([...liveIds.map(String), ...online])].map((id) => ({ id, status: 'idle' })),
+    roots: () => [...new Set([...liveIds.map(String), ...online])].map((id) => ({ id, status: 'idle' })),
+    get: (id) => (isLive(id) ? { id: String(id), status: 'idle' } : undefined),
   }
   const controller = {
     resolveAgent: async (id) => ({
@@ -180,6 +186,7 @@ function mount(file, { liveIds = [], config = {}, prompts = [], goals = null } =
         idle: true,
         followup: (message) => {
           prompts.push({ id: String(id), text: JSON.stringify(message) })
+          if (onlineOnFollowup) online.add(String(id))
         },
       },
     }),
@@ -219,6 +226,7 @@ function mount(file, { liveIds = [], config = {}, prompts = [], goals = null } =
     maxSessions: 4,
     ...config,
   })
+  if (typeof hostPost === 'function') runtime.hostPost = hostPost
   return { runtime, timeouts, prompts }
 }
 
@@ -235,11 +243,12 @@ const readRecord = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'last-reco
 // ① THE LEDGER READER: CONFIRMED + IN SCOPE ONLY, AND IT KEEPS THE CAPTAIN
 // ---------------------------------------------------------------------------
 
-test('① confirmedPausedTeamCaptains: confirmed pauses in scope name their captain; unconfirmed and old generations do not', (t) => {
+test('① confirmedPausedTeamCaptains: only confirmed pauses of THIS generation name their captain; previous generations, unconfirmed attempts and returned rows do not', (t) => {
   const dir = tempDir(t, 'reader')
   const file = path.join(dir, 'state.json')
 
-  // Same generation (g == boot) and previous generation (g - 1) are in scope.
+  // STRICTLY THIS ROUND (2026-12-30): generation 11 counts; generation 10 is
+  // the previous cycle and no longer speaks for boot 11.
   stampConfirmed(file, 'alpha', 'session-cap-alpha', { generation: 11, at: 1000 })
   stampConfirmed(file, 'legacy-prev', 'session-cap-prev', { generation: 10, at: 900 })
   // A pause that was confirmed, then a later stale-pausing attempt on the same
@@ -255,8 +264,8 @@ test('① confirmedPausedTeamCaptains: confirmed pauses in scope name their capt
   stampConfirmed(file, 'old', 'session-cap-old', { generation: 9, at: 800 })
 
   const idsFor11 = confirmedPausedTeamCaptains(file, { generation: 11 }).map((item) => item.sessionId).sort()
-  assert.deepEqual(idsFor11, ['session-cap-alpha', 'session-cap-epsilon', 'session-cap-prev'],
-    `only confirmed pauses of generation 11 or 10 speak for boot 11: ${JSON.stringify(idsFor11)}`)
+  assert.deepEqual(idsFor11, ['session-cap-alpha', 'session-cap-epsilon'],
+    `only confirmed pauses of generation 11 speak for boot 11 (prev/old excluded): ${JSON.stringify(idsFor11)}`)
 
   // THE OWNERSHIP EVIDENCE TRAVELS WITH THE CAPTAIN (T4-F1): the confirmed goal
   // snapshot is what lets the boot claim the paused goal for our own pause.
@@ -271,7 +280,7 @@ test('① confirmedPausedTeamCaptains: confirmed pauses in scope name their capt
   assert.equal(alphaRecord.goalSnapshot, null, 'a pause recorded without a snapshot carries null, never an invented goal')
 
   const idsFor10 = confirmedPausedTeamCaptains(file, { generation: 10 }).map((item) => item.sessionId).sort()
-  assert.deepEqual(idsFor10, ['session-cap-old', 'session-cap-prev'], 'boot 10 sees generation 10 and 9 only')
+  assert.deepEqual(idsFor10, ['session-cap-prev'], 'boot 10 sees generation 10 only; generation 9 is the generation before it and no longer counts')
 
   assert.equal(confirmedPausedTeamCaptains(file, { generation: 13 }).length, 0, 'two generations later nothing speaks')
 
@@ -390,10 +399,10 @@ test('③ field fidelity: two confirmed-paused captains with cleaned entries ent
 // ④ OWNERSHIP BOUNDARY: OLD GENERATION / UNCONFIRMED / USER-PAUSED STAY OUT
 // ---------------------------------------------------------------------------
 
-test('④ a confirmed pause of the previous generation is woken; old generations, unconfirmed attempts and user-paused teams are not', async (t) => {
+test('④ a confirmed pause of the previous generation is NOT woken: only this round counts; older generations, unconfirmed attempts and user-paused teams stay out too', async (t) => {
   const { dir, file } = fieldStateFile(t, 'boundary', { generation: 1266 })
-  const excluded = ['session-old', 'session-pausing', 'session-lost', 'session-failed']
-  // IN SCOPE: confirmed pause of generation 1265 (boot 1266 = previous cycle's restart).
+  const excluded = ['session-prev', 'session-old', 'session-pausing', 'session-lost', 'session-failed']
+  // OUT: confirmed pause of generation 1265 (the previous cycle) — no longer woken.
   stampConfirmed(file, 'team-prev', 'session-prev', { generation: 1265, at: NOW - 35_000 })
   // OUT: confirmed pause two generations old.
   stampConfirmed(file, 'team-old', 'session-old', { generation: 1264, at: NOW - 3_600_000 })
@@ -408,8 +417,6 @@ test('④ a confirmed pause of the previous generation is woken; old generations
 
   const record = readRecord(dir)
   const candidates = runtime.state.bootWake.candidates
-  assert.ok(candidates.includes('session-prev'), `confirmed previous-generation captain is woken: ${JSON.stringify(candidates)}`)
-  assert.ok(prompts.some((item) => item.id === 'session-prev'), 'that captain receives its continuation message')
   for (const id of excluded) {
     assert.ok(!candidates.includes(id), `${id} must NOT be a candidate: ${JSON.stringify(candidates)}`)
     assert.ok(!record.results.some((item) => item && item.sessionId === id), `${id} must NOT have a recovery result`)
@@ -418,6 +425,9 @@ test('④ a confirmed pause of the previous generation is woken; old generations
   }
   assert.ok(!candidates.includes('session-user-paused'), 'the user-paused session stays out')
   assert.ok(!prompts.some((item) => item.id === 'session-user-paused'), 'the user-paused session stays quiet')
+  const ledgerAfter = readPauseLedger(file)
+  assert.equal(ledgerAfter['team-prev'].returnedAt, undefined, 'the previous generation record is not settled by this round')
+  assert.equal(ledgerAfter['team-old'].returnedAt, undefined, 'an older generation record is not settled by this round')
 })
 
 // ---------------------------------------------------------------------------
@@ -770,40 +780,79 @@ test('⑨ T4R-F1 field E2E: the session\'s own goal is user-paused and the ledge
 // ⑩ T4R-F2: A MERELY QUEUED CONTINUATION IS NOT A SETTLEMENT
 // ---------------------------------------------------------------------------
 
-test('⑩ T4R-F2: a queued continuation (goal-lookup-failed) is not settled — the next boot wakes the captain again', async (t) => {
+test('⑩ the round is settled after its first boot: a queued continuation (goal-lookup-failed) is not proven in pausedTeamWakes, yet the next boot of the same generation wakes nobody and sends no prompt', async (t) => {
   const { dir, file } = fieldStateFile(t, 'queued-prompt')
   const snap = { goalId: 'goal-alpha', phase: 'paused', revision: 4, updatedAt: NOW - 29_500, at: NOW - 29_400 }
   stampConfirmed(file, 'alpha', CAP_A, { generation: 1266, at: NOW - 30_000, goalSnapshot: snap })
   const pause = { sessionId: CAP_A, teamId: 'alpha', generation: 1266, at: NOW - 30_000 }
+  // A real paused team record exists in a remembered workspace, so the
+  // announcement's agent-teams participant really attempts its return (t15/F3:
+  // only attempted teams are settled on the ledger).
+  const ws = tempDir(t, 'queued-prompt-workspace')
+  const teamDir = path.join(ws, TEAM_DIR_NAME, 'alpha')
+  fs.mkdirSync(teamDir, { recursive: true })
+  fs.writeFileSync(path.join(teamDir, 'team.json'), JSON.stringify({
+    id: 'alpha',
+    name: 'alpha',
+    captainSessionId: CAP_A,
+    members: [],
+    halted: false,
+    phase: null,
+    runtimeControl: { status: 'paused', revision: 7, updatedAt: NOW - 1_000 },
+    tasks: [{ id: 't1', status: 'completed' }, { id: 't2', status: 'in_progress' }],
+  }), 'utf8')
+  rememberTeamWorkspaces(path.join(dir, 'team-workspaces.json'), [ws])
+  const posted = []
+  const hostPost = async (routePath, body, options) => {
+    posted.push({ routePath, body, options })
+    return { ok: true }
+  }
 
   // No host goal can be read: the recovery only QUEUES a continuation message.
   const prompts = []
-  const first = mount(file, { prompts })
+  const first = mount(file, { prompts, onlineOnFollowup: true, hostPost })
   await runBoot(first.timeouts, 700)
+  assert.equal(posted.length, 1, `the participant returned the paused team once: ${JSON.stringify(posted)}`)
+  assert.equal(posted[0].routePath, '/plugins/dsh-agent-teams/resume')
+  assert.deepEqual({ sessionId: posted[0].body.sessionId, teamId: posted[0].body.teamId }, { sessionId: CAP_A, teamId: 'alpha' })
   const record1 = readRecord(dir)
+  const teamCalled1 = Array.isArray(record1.called) ? record1.called.find((entry) => entry.name === 'agent-teams') : null
+  assert.ok(teamCalled1 && teamCalled1.detail, `the participant ran: ${JSON.stringify(record1.called)}`)
+  assert.deepEqual(teamCalled1.detail.resumedTeams.map((entry) => entry.teamId), ['alpha'])
+  assert.equal(teamCalled1.detail.resumed, 1)
   const line1 = record1.results.find((item) => item && item.sessionId === CAP_A)
   assert.ok(line1, `the captain has a result: ${JSON.stringify(record1.results)}`)
   assert.equal(line1.action, 'goal-lookup-failed', `the message was queued after the goal lookup failed: ${JSON.stringify(line1)}`)
   assert.ok(prompts.some((item) => item.id === CAP_A), 'the continuation message was queued for the captain')
-  assert.equal(pausedTeamWakeHandled(first.runtime.state, pause), false, 'a queued prompt proves nothing about the captain being up: NOT settled')
+  assert.equal(pausedTeamWakeHandled(first.runtime.state, pause), false, 'the pausedTeamWakes record itself still treats a queued prompt as unproven')
   const entryAfterFirst = first.runtime.state.sessions[CAP_A]
   assert.ok(entryAfterFirst, 'the captain entry exists after the first boot')
-  assert.notEqual(entryAfterFirst.pendingResume, true, 'the recovery cleared pending after queuing; the pause ledger is what wakes it again')
+  assert.notEqual(entryAfterFirst.pendingResume, true, 'the recovery cleared pending after queuing')
 
-  // THE NEXT BOOT of the same generation: the pause ledger names the captain once
-  // more and it is woken again — the team return gets another chance to see it up.
+  // THE ROUND IS SETTLED ON THE LEDGER (2026-12-30): the first boot finished its
+  // recovery and announcement, so this round's confirmed pause is marked returned.
+  const ledgerAfterFirst = readPauseLedger(file)
+  assert.equal(typeof ledgerAfterFirst.alpha.returnedAt, 'number', `returnedAt is written after the boot: ${JSON.stringify(ledgerAfterFirst.alpha)}`)
+  assert.ok(Number.isFinite(ledgerAfterFirst.alpha.returnedAt))
+  assert.equal(ledgerAfterFirst.alpha.returnedBootId, first.runtime.state.bootId, 'returnedBootId is the boot that gave the team back')
+  assert.equal(ledgerAfterFirst.alpha.returnedReason, 'boot-returned')
+  const returnedAt = ledgerAfterFirst.alpha.returnedAt
+
+  // THE NEXT BOOT of the same generation: the ledger row is already returned, so
+  // the captain is no longer a candidate and receives no prompt. (The
+  // pausedTeamWakes record-level utility is still covered by tests ⑧ and ⑪.)
   nextBootFile(file)
   const prompts2 = []
-  const second = mount(file, { prompts: prompts2 })
+  const second = mount(file, { prompts: prompts2, hostPost })
   await runBoot(second.timeouts, 700)
+  assert.equal(posted.length, 1, 'no second resume POST on the same-generation next boot')
   const record2 = readRecord(dir)
-  assert.ok(second.runtime.state.bootWake.candidates.includes(CAP_A),
-    `the unproven wake is a candidate again on the next boot: ${JSON.stringify(second.runtime.state.bootWake)}`)
-  assert.ok(prompts2.some((item) => item.id === CAP_A), `the captain is woken again on the next boot: ${JSON.stringify(prompts2.map((p) => p.id))}`)
-  const line2 = record2.results.find((item) => item && item.sessionId === CAP_A)
-  assert.ok(line2, `second boot has a result line: ${JSON.stringify(record2.results)}`)
-  assert.equal(line2.action, 'goal-lookup-failed', JSON.stringify(line2))
-  assert.equal(pausedTeamWakeHandled(second.runtime.state, pause), false, 'still not settled while only a prompt was queued')
+  assert.ok(!second.runtime.state.bootWake.candidates.includes(CAP_A),
+    `the settled round is not a candidate again on the next boot: ${JSON.stringify(second.runtime.state.bootWake)}`)
+  assert.ok(!prompts2.some((item) => item.id === CAP_A), `the captain is not woken again on the next boot: ${JSON.stringify(prompts2.map((p) => p.id))}`)
+  assert.ok(!record2.results.some((item) => item && item.sessionId === CAP_A), `second boot has no result line for the captain: ${JSON.stringify(record2.results)}`)
+  assert.equal(pausedTeamWakeHandled(second.runtime.state, pause), false, 'the pausedTeamWakes record was not what suppressed it')
+  assert.equal(readPauseLedger(file).alpha.returnedAt, returnedAt, 'a second settlement is idempotent: returnedAt does not move')
 })
 
 // ---------------------------------------------------------------------------

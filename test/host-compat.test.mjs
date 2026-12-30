@@ -657,11 +657,11 @@ function satisfiesEngines(versionText, rangeText) {
   })
 }
 
-test('engines: package.json declares the open lower bound and version is 1.2.10', () => {
+test('engines: package.json declares the open lower bound and version is 1.2.11', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_PATH, 'utf8'))
   assert.equal(pkg.engines && pkg.engines.dsh, EXPECTED_ENGINE)
-  assert.equal(pkg.version, '1.2.10')
-  assert.match(indexSource, /const PLUGIN_VERSION_FALLBACK = '1\.2\.10'/, 'the version fallback agrees with package.json')
+  assert.equal(pkg.version, '1.2.11')
+  assert.match(indexSource, /const PLUGIN_VERSION_FALLBACK = '1\.2\.11'/, 'the version fallback agrees with package.json')
 })
 
 test('engines matrix: lower bound keeps old hosts out; every newer stable or prerelease host is admitted', () => {

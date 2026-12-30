@@ -336,6 +336,7 @@ import {
   PAUSE_STATES,
   confirmedPausedTeamCaptains,
   convergePauseLedger,
+  markPausedTeamsReturned,
   ourPauseIntents,
   pausedByThisRestart,
   stampPausedTeam,
@@ -987,7 +988,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.2.10'
+const PLUGIN_VERSION_FALLBACK = '1.2.11'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -6556,17 +6557,168 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
   // attempt, an old generation or a team the user paused themselves. The ledger
   // names the captain; older records without one are enriched from the team
   // file, exactly like the ownership intents above.
-  const pausedTeamCaptainsForWake = () => {
+  const pausedTeamCaptainsForWake = (generation = undefined) => {
     try {
+      // THE PINNED ROUND (2026-12-30, F2): the recovery pins the generation it
+      // started with in runtime.bootRoundGeneration; a generation that moves
+      // while the recovery is still running must not change which teams this
+      // round wakes. An explicit argument wins over the pinned field.
+      const explicit = typeof generation === 'number' && Number.isFinite(generation) ? Number(generation) : null
+      const pinned = explicit !== null
+        ? explicit
+        : (typeof runtime.bootRoundGeneration === 'number' && Number.isFinite(runtime.bootRoundGeneration) ? runtime.bootRoundGeneration : null)
+      const g = pinned !== null ? pinned : (Number.isFinite(runtime.state.generation) ? runtime.state.generation : null)
       // THE WHOLE CONFIRMED RECORD TRAVELS (2026-12-30, T4-F1): the captain,
       // the team, the pause time/generation AND the goal snapshot our pause took
       // — the ownership evidence the boot writes into the captain's entry.
-      return confirmedPausedTeamCaptains(stateFile, { generation: Number.isFinite(runtime.state.generation) ? runtime.state.generation : null })
+      return confirmedPausedTeamCaptains(stateFile, { generation: g })
         .map((item) => ({ ...item, sessionId: item.sessionId !== '' ? item.sessionId : (captainOfTeamUnderAny(item.teamId) ?? '') }))
         .filter((item) => item.sessionId !== '')
     } catch {
       return []
     }
+  }
+  /**
+   * RETURN THE TEAMS A ROUND PAUSED WHEN THAT ROUND ENDS WITHOUT RUNNING (2026-12-30, round scope).
+   *
+   * A confirmed pause belongs to ONE restart round. When the round is withdrawn,
+   * cancelled, dropped or superseded before the host ever restarted, nobody
+   * else will ever give those teams back: the next boot only reads its own
+   * round. So the round itself returns every team it paused, through
+   * AgentTeams' own authenticated resume route, with the same 30 s budget the
+   * boot participant uses.
+   *
+   * A failure is a warning, never a rejection: the caller (cancel tool, route,
+   * drop choke point) answers the user regardless. After the attempt — success
+   * or failure — the attempted rows of THIS generation are marked returned so
+   * no future round ever wakes them again. Rows of other rounds, already
+   * returned rows and unconfirmed attempts are never read or touched here.
+   */
+  const releaseAbandonedCycleTeams = async ({ generation, reason = '' } = {}) => {
+    const out = {
+      generation: typeof generation === 'number' && Number.isFinite(generation) ? generation : null,
+      reason: typeof reason === 'string' && reason !== '' ? reason : 'the restart cycle ended before it ran',
+      attempted: [],
+      resumed: [],
+      failed: [],
+    }
+    if (out.generation === null) return out
+    let teams = []
+    try {
+      teams = confirmedPausedTeamCaptains(stateFile, { generation: out.generation })
+    } catch (error) {
+      log.warn('could not read the paused teams of the abandoned restart cycle:', String(error))
+      return out
+    }
+    for (const item of teams) {
+      const teamId = String(item.teamId)
+      const sessionId = typeof item.sessionId === 'string' ? item.sessionId : ''
+      if (sessionId === '') {
+        out.failed.push({ teamId, sessionId, error: 'the ledger names no captain for this team' })
+        log.warn('a paused team of the abandoned restart cycle has no captain to wake:', {
+          teamId,
+          generation: out.generation,
+          reason: out.reason,
+        })
+        continue
+      }
+      try {
+        const post = runtime && typeof runtime.hostPost === 'function' ? runtime.hostPost : hostPost
+        // THE ANSWER IS CHECKED LIKE THE PARTICIPANT DOES (t15/F2): the real
+        // hostPost RESOLVES {ok:false,status,reason,detail} on HTTP failure /
+        // 401 / 500 / timeout instead of throwing. Only an explicit ok===true
+        // is a returned team; anything else is a failure with a warning.
+        const answer = await post(
+          '/plugins/dsh-agent-teams/resume',
+          { sessionId, teamId, reason: out.reason },
+          { timeoutMs: 30000 },
+        )
+        if (!answer || answer.ok !== true) {
+          const reasonText = answer && typeof answer.reason === 'string' && answer.reason !== '' ? answer.reason : 'http-refused'
+          const detail = answer && typeof answer.detail === 'string' ? answer.detail : ''
+          const status = answer && Number.isFinite(Number(answer.status)) ? Number(answer.status) : null
+          out.failed.push({
+            teamId,
+            sessionId,
+            reason: reasonText,
+            status,
+            ...(detail !== '' ? { detail } : {}),
+            error: reasonText,
+          })
+          log.warn('could not return a team paused by the abandoned restart cycle:', {
+            teamId,
+            sessionId,
+            generation: out.generation,
+            status,
+            reason: out.reason,
+            error: reasonText,
+            ...(detail !== '' ? { detail } : {}),
+          })
+        } else {
+          out.resumed.push(teamId)
+          log.info('returned a team paused by the abandoned restart cycle:', {
+            teamId,
+            sessionId,
+            generation: out.generation,
+            reason: out.reason,
+          })
+        }
+      } catch (error) {
+        const message = String(error && error.message ? error.message : error)
+        out.failed.push({ teamId, sessionId, reason: 'post-threw', error: message })
+        log.warn('could not return a team paused by the abandoned restart cycle:', {
+          teamId,
+          sessionId,
+          generation: out.generation,
+          error: message,
+          reason: out.reason,
+        })
+      }
+      out.attempted.push(teamId)
+    }
+    if (out.attempted.length === 0) return out
+    try {
+      markPausedTeamsReturned(stateFile, {
+        generation: out.generation,
+        bootId: typeof bootId === 'string' && bootId !== '' ? bootId : null,
+        reason: 'cycle-abandoned: ' + out.reason,
+        teamIds: out.attempted,
+        now: Date.now(),
+      })
+    } catch (error) {
+      log.warn('could not mark the abandoned cycle teams as returned:', String(error))
+    }
+    return out
+  }
+  /**
+   * OPEN A NEW RESTART ROUND WITHOUT LEAVING THE OLD ROUND'S TEAMS PAUSED.
+   *
+   * A restart request in `start` mode bumps the generation and replaces the
+   * pending cycle. Any team confirmed-paused by the PREVIOUS cycle is still
+   * paused and that cycle will never run now, so it is returned before the new
+   * round owns the ledger. A join never opens a round and releases nothing.
+   */
+  const requestRestartSuperseding = (targetState, options = {}) => {
+    const mode = options && options.mode ? options.mode : 'start'
+    const previous = mode === 'join' || !isPlainObject(targetState) || !isPlainObject(targetState.restart)
+      || typeof targetState.restart.generation !== 'number'
+      || !Number.isFinite(targetState.restart.generation)
+      ? null
+      : targetState.restart.generation
+    const result = requestRestart(targetState, options)
+    if (result !== null && previous !== null && isPlainObject(targetState.restart)
+      && typeof targetState.restart.generation === 'number'
+      && targetState.restart.generation !== previous) {
+      const text = options && typeof options.reason === 'string' && options.reason !== '' ? options.reason : 'a new restart request'
+      try {
+        void releaseAbandonedCycleTeams({ generation: previous, reason: 'superseded by a new restart request: ' + text }).catch((error) => {
+          log.warn('could not return the teams paused by the superseded restart cycle:', String(error))
+        })
+      } catch (error) {
+        log.warn('could not return the teams paused by the superseded restart cycle:', String(error))
+      }
+    }
+    return result
   }
   let pendingPauseWork = null
   // ALL THE WORKSPACES THIS PLUGIN KNOWS (2026-12-15, t45): the live sources —
@@ -8237,10 +8389,25 @@ const titleOfSummary = (item) => {
       recordRestartRequestFate(RESTART_REQUEST_STATES.FAILED, { reason: text, by, extra, restart: target })
     }
     if (!keepState && state.restart) {
+      const failedGeneration = typeof state.restart.generation === 'number' && Number.isFinite(state.restart.generation)
+        ? state.restart.generation
+        : null
       try { clearRestartStage() } catch {}
       try { releaseRequesters() } catch {}
       cancelRestart(state, { now: Date.now() })
       try { rearmQueuedRestartGoals({ reason: 'the restart request failed (' + text + ')' }) } catch {}
+      // THE ROUND FAILED BEFORE IT RAN: the teams it paused are returned now.
+      // The host is still here (this function only runs when the restart did
+      // not take it down), so a paused team must not stay paused for ever.
+      if (failedGeneration !== null) {
+        try {
+          void releaseAbandonedCycleTeams({ generation: failedGeneration, reason: 'the restart request failed: ' + text }).catch((error) => {
+            log.warn('could not return the teams paused by the failed restart cycle:', String(error))
+          })
+        } catch (error) {
+          log.warn('could not return the teams paused by the failed restart cycle:', String(error))
+        }
+      }
       try { persist() } catch {}
     }
     stopPolling()
@@ -8270,9 +8437,10 @@ const titleOfSummary = (item) => {
    * @param {{ reason?: string, by?: string, extra?: object }} options
    * @returns {{ dropped: boolean, record: object|null }}
    */
-  const dropRestartRequest = ({ reason = '', by = '', extra = {}, result = undefined } = {}) => {
+  const dropRestartRequest = ({ reason = '', by = '', extra = {}, result = undefined, releaseTeams = true } = {}) => {
     const restart = state.restart
     if (!restart) return { dropped: false, record: null }
+    const restartGeneration = typeof restart.generation === 'number' && Number.isFinite(restart.generation) ? restart.generation : null
     const text = typeof reason === 'string' && reason !== '' ? reason : 'no reason was given'
     const who = typeof by === 'string' && by !== '' ? by : 'unknown'
     // A request that was already ISSUED keeps that terminal-for-this-boot fate;
@@ -8291,6 +8459,18 @@ const titleOfSummary = (item) => {
     const rearmed = rearmQueuedRestartGoals({ reason: 'the restart request was withdrawn (' + text + ')' })
     for (const item of rearmed.failed) {
       log.warn(`could not re-arm the goal of session ${item.sessionId} after the withdrawal: ${item.reason}`)
+    }
+    // THE ROUND IS OVER WITHOUT HAVING RUN: return the teams it paused (the
+    // boot's own settlement passes releaseTeams:false: a restart that really
+    // ran returns its teams through the boot recovery, never here).
+    if (releaseTeams && restartGeneration !== null) {
+      try {
+        void releaseAbandonedCycleTeams({ generation: restartGeneration, reason: 'dropRestartRequest: ' + text }).catch((error) => {
+          log.warn('could not return the teams paused by the withdrawn restart cycle:', String(error))
+        })
+      } catch (error) {
+        log.warn('could not return the teams paused by the withdrawn restart cycle:', String(error))
+      }
     }
     persist()
     stopPolling()
@@ -8836,7 +9016,7 @@ const titleOfSummary = (item) => {
     // here produced a duplicate of the restored state and pushed the older, still
     // useful copies out of the list — the user said no to exactly that. So this
     // request carries `skipBackup`, and the executor honours it.
-    requestRestart(state, {
+    requestRestartSuperseding(state, {
       reason: 'manual rollback to ' + target.name,
       bySessionId: 'settings',
       resume: false,
@@ -11211,7 +11391,7 @@ const titleOfSummary = (item) => {
       reportedBy: sessionId === '' ? null : sessionId,
     }
     const joined = requestRestart(state, { ...request, mode: 'join', resolveSession: sessionIdentityOf })
-    if (joined === null) requestRestart(state, { ...request, mode: 'start', resolveSession: sessionIdentityOf })
+    if (joined === null) requestRestartSuperseding(state, { ...request, mode: 'start', resolveSession: sessionIdentityOf })
     // A GOAL-DRIVEN SESSION WOULD KEEP THE RESTART WAITING FOR EVER (bug,
     // 2026-11-13): the requester is disarmed exactly the way the tool does
     // it, so the queue can move on.
@@ -12208,6 +12388,13 @@ const titleOfSummary = (item) => {
     // RESTART_REQUEST_FILE).
     recordRestartRequestFate,
     dropRestartRequest,
+    /**
+     * Return the teams a restart round paused when that round ends without
+     * running (cancel / withdrawal / drop / supersede), then settle its rows.
+     */
+    releaseAbandonedCycleTeams,
+    /** Open a new restart round and return the paused teams of the superseded one. */
+    requestRestartSuperseding,
     restartRequestInfo,
     // THE STANDING QUEUE STATE (2026-11-02): pending / waitedMs / overThreshold /
     // blockedBy / quietResetBy / summary - see `restartQueueStatus`.
@@ -13793,6 +13980,12 @@ export function settlePendingRestartOnBoot(runtime) {
   const dropped = dropRestartRequestSafe(runtime, {
     reason: 'the boot settled this request: ' + decision.why + ' (' + decision.detail + ')',
     by: 'boot-recovery',
+    // THE BOOT'S OWN SETTLEMENT NEVER TRIGGERS THE ABANDONED-CYCLE RETURN:
+    // an issued/executed request is a restart that ran (the boot recovery and
+    // its announcement give teams back), and a never-executed stale request
+    // is settled by this boot's own recovery/disabled path, not by a phantom
+    // "abandoned" resume before the sessions are even back.
+    releaseTeams: false,
     ...keptFate,
   })
   return { action: dropped.dropped ? 'drop' : 'none', why: decision.why }
@@ -13914,6 +14107,12 @@ function liveGoalOf(ctx, sessionId) {
 async function recoverAfterRestart(ctx, runtime, config) {
   const log = runtime.log
   const state = runtime.state
+  // THE ROUND THIS RECOVERY IS FOR IS TAKEN ONCE, BEFORE ANY STEP OR AWAIT
+  // (2026-12-30, F2). A newer restart request may move state.generation while
+  // the recovery is still waking candidates; the team wake, the team-return
+  // participant and the ledger settlement must all read THIS pinned round.
+  const bootGeneration = typeof state.generation === 'number' && Number.isFinite(state.generation) ? Number(state.generation) : null
+  runtime.bootRoundGeneration = bootGeneration
   // THE PASS HAS BEGUN (t61, A): from here on — including while the plan is
   // still being computed and state.phase is not yet 'recovering' — the idle
   // gate must stand back (recoveryPassRunning reads this flag).
@@ -13963,7 +14162,7 @@ async function recoverAfterRestart(ctx, runtime, config) {
   const pausedTeamCaptains = (() => {
     try {
       if (typeof runtime.pausedTeamCaptainsForWake !== 'function') return []
-      const list = runtime.pausedTeamCaptainsForWake()
+      const list = runtime.pausedTeamCaptainsForWake(bootGeneration)
       if (!Array.isArray(list)) return []
       // A runtime double may still answer bare session ids; keep them usable.
       return list
@@ -15189,7 +15388,7 @@ export function buildLifecycleTools(runtime, config) {
       const sessionId = rootSessionIdOf(agent, runtime.sessionIdentityOf)
       const resume = args.resume !== false
       const parkGoals = args.parkGoals !== false
-      requestRestart(state, {
+      runtime.requestRestartSuperseding(state, {
         reason: typeof args.reason === 'string' && args.reason.trim() !== '' ? args.reason.trim() : 'agent requested restart',
         bySessionId: sessionId,
         resume,
@@ -15933,6 +16132,24 @@ export function buildLifecycleTools(runtime, config) {
         const rearmed = runtime.rearmQueuedRestartGoals({ reason: 'the last requester withdrew its restart request' })
         for (const item of rearmed.failed) {
           log.warn(`could not re-arm the goal of session ${item.sessionId} after the withdrawal: ${item.reason}`)
+        }
+        // THE ROUND ENDED WITHOUT A RESTART: return the teams it paused, through
+        // AgentTeams' own resume route, and settle this round's ledger rows. Not
+        // awaited: the withdrawal answer never waits on the team route.
+        const abandonedGeneration = pendingBefore && typeof pendingBefore.generation === 'number' && Number.isFinite(pendingBefore.generation)
+          ? pendingBefore.generation
+          : null
+        if (abandonedGeneration !== null) {
+          try {
+            void runtime.releaseAbandonedCycleTeams({
+              generation: abandonedGeneration,
+              reason: 'the last requester withdrew its restart request: ' + (reason || '(no reason was given)'),
+            }).catch((error) => {
+              log.warn('could not return the teams paused by the withdrawn restart cycle:', String(error))
+            })
+          } catch (error) {
+            log.warn('could not return the teams paused by the withdrawn restart cycle:', String(error))
+          }
         }
         log.info(`session ${sessionId} withdrew the last restart request; the pending restart is cancelled`, reason || '')
       } else {
@@ -17205,7 +17422,7 @@ function buildParkRoute(ctx, runtime, config) {
         if (restart && sessionId !== '') {
           // The session becomes a requester of the pending restart: the restart
           // proceeds and the session continues afterwards.
-          requestRestart(runtime.state, {
+          runtime.requestRestartSuperseding(runtime.state, {
             reason: 'disarm route requested a restart',
             bySessionId: sessionId,
             resume: true,
@@ -17394,6 +17611,24 @@ function buildCancelRoute(ctx, runtime, config) {
             restart: pendingBefore,
           })
           runtime.stopPolling()
+          // THE ROUND ENDED WITHOUT A RESTART: return the teams it paused and
+          // settle this round's ledger rows. Not awaited: the cancel answer
+          // never blocks on the team resume route.
+          const routeAbandonedGeneration = pendingBefore && typeof pendingBefore.generation === 'number' && Number.isFinite(pendingBefore.generation)
+            ? pendingBefore.generation
+            : null
+          if (routeAbandonedGeneration !== null) {
+            try {
+              void runtime.releaseAbandonedCycleTeams({
+                generation: routeAbandonedGeneration,
+                reason: 'the last requester withdrew its restart request through the cancel route',
+              }).catch((error) => {
+                runtime.log.warn('could not return the teams paused by the cancelled restart cycle:', String(error))
+              })
+            } catch (error) {
+              runtime.log.warn('could not return the teams paused by the cancelled restart cycle:', String(error))
+            }
+          }
         }
         runtime.persist()
         runtime.log.info(
@@ -20605,6 +20840,14 @@ export function apply(ctx, rawConfig, options = {}) {
     backupChoiceSource: choice.source,
     timer,
   })
+  // THE ROUND THIS NEW BOOT STARTED WITH (2026-12-30, F2): pinned once here
+  // for the recovery-disabled branch; recoverAfterRestart pins it again at its
+  // own start for the normal recovery path. A hot reload pins nothing.
+  if (runtime.isNewBoot) {
+    runtime.bootRoundGeneration = runtime.state && typeof runtime.state.generation === 'number' && Number.isFinite(runtime.state.generation)
+      ? Number(runtime.state.generation)
+      : null
+  }
   // BOOT-1 (issue #12): THE PENDING RECORD THIS BOOT MAY SETTLE IS THE ONE THAT
   // ALREADY EXISTED WHEN THE BOOT STARTED. It is snapshotted here — after the
   // runtime exists, before anything (runBootStateWiring included) can write —
@@ -20730,7 +20973,16 @@ export function apply(ctx, rawConfig, options = {}) {
         mode: () => config.agentTeamsResume,
         // WHEN THIS PROCESS STARTED (t30): the line between "cut off by the
         // restart" and "written after it".
-        pausedTeams: () => pausedByThisRestart(runtime.stateFile, { generation: Number.isFinite(runtime.state.generation) ? runtime.state.generation : null }).map((teamId) => ({ teamId })),
+        // THE PINNED ROUND WHILE A BOOT ANNOUNCEMENT IS RUNNING (2026-12-30, F2):
+        // the participant reads the generation the recovery pinned, never a
+        // live state.generation a newer request may have moved in the meantime.
+        pausedTeams: () => {
+          const pinned = typeof runtime.bootRoundGeneration === 'number' && Number.isFinite(runtime.bootRoundGeneration)
+            ? runtime.bootRoundGeneration
+            : null
+          const generation = pinned !== null ? pinned : (Number.isFinite(runtime.state.generation) ? runtime.state.generation : null)
+          return pausedByThisRestart(runtime.stateFile, { generation }).map((teamId) => ({ teamId }))
+        },
         // THE WORKSPACES THIS PLUGIN HAS SEEN TEAMS IN (t45): read from disk, so a
         // restart that leaves only one conversation alive still looks in all of them.
         // NOT a createRuntime local (t54): apply() has no `teamWorkspaceFile` in
@@ -20855,6 +21107,83 @@ export function apply(ctx, rawConfig, options = {}) {
     } catch (error) {
       log.warn('the recovery could not be announced:', String(error))
       return null
+    }
+  }
+
+  /**
+   * SETTLE THIS ROUND'S PAUSED-TEAM LEDGER AFTER THE BOOT IS DONE WITH IT (2026-12-30, round scope).
+   *
+   * One restart round gives its paused teams back at most once. Once the boot
+   * has finished its recovery and the announcement has run (or recovery was
+   * switched off on a real new boot), ONLY the rows the AgentTeams participant
+   * actually attempted (teamIds from its resumedTeams + failedTeams; t15/F3)
+   * — or the whole pinned round when teamIds is null, e.g. a broadcast that
+   * produced no result — are marked returned on the ledger: a second read in
+   * this same generation — a second boot of the same round, or a reader after
+   * recovery was re-enabled — must not wake or resume them again. Records of
+   * other rounds, rows the participant never touched and records the round
+   * never confirmed are untouched; a hot reload (isNewBoot=false) never calls
+   * this. Never throws: a ledger write must not affect verifyRestartBoot.
+   */
+  /**
+   * THE TEAMS THE AGENT-TEAMS PARTICIPANT ACTUALLY ATTEMPTED IN ONE ANNOUNCEMENT (t15/F3).
+   *
+   * The ledger must not claim more than happened: only rows the participant
+   * tried to give back — resumedTeams plus failedTeams — are marked returned.
+   * A team the participant skipped (not selected / directory not scanned) is
+   * NOT in either list and stays open for a later boot. Returns the teamIds
+   * array (possibly empty) when the participant's detail is available, or null
+   * when it is not (not called / no detail): the caller decides the fallback.
+   */
+  const agentTeamsAttemptedTeamIds = (announced) => {
+    if (!announced || typeof announced !== 'object') return null
+    const called = Array.isArray(announced.called) ? announced.called : []
+    const entry = called.find((item) => item && item.name === 'agent-teams')
+    const detail = entry && entry.detail && typeof entry.detail === 'object' ? entry.detail : null
+    if (detail === null) return null
+    const ids = []
+    for (const list of [detail.resumedTeams, detail.failedTeams]) {
+      if (!Array.isArray(list)) continue
+      for (const item of list) {
+        const id = typeof item === 'string' ? item : (item && typeof item.teamId === 'string' ? item.teamId : '')
+        if (id !== '' && !ids.includes(id)) ids.push(id)
+      }
+    }
+    return ids
+  }
+  const settlePausedTeamsReturned = (reason, generationOverride = undefined, teamIds = null) => {
+    try {
+      // THE PINNED ROUND WINS OVER A MOVED state.generation (2026-12-30, F2):
+      // the caller passes the generation captured at the start of the boot
+      // recovery (or at apply for the recovery-disabled branch), so a newer
+      // request that bumped state.generation during the recovery cannot make
+      // this boot settle the WRONG round or skip its own.
+      const explicit = typeof generationOverride === 'number' && Number.isFinite(generationOverride) ? generationOverride : null
+      const pinned = typeof runtime.bootRoundGeneration === 'number' && Number.isFinite(runtime.bootRoundGeneration)
+        ? runtime.bootRoundGeneration
+        : null
+      const live = runtime.state && typeof runtime.state.generation === 'number' && Number.isFinite(runtime.state.generation)
+        ? runtime.state.generation
+        : null
+      const generation = explicit !== null ? explicit : (pinned !== null ? pinned : live)
+      if (generation === null) return { changed: false, teams: [] }
+      const settled = markPausedTeamsReturned(runtime.stateFile, {
+        generation,
+        bootId: runtime.state.bootId ?? runtime.bootId ?? null,
+        reason,
+        teamIds: Array.isArray(teamIds) ? teamIds : null,
+        now: Date.now(),
+      })
+      log.info('retired paused-team records of this cycle', {
+        generation,
+        reason,
+        teams: settled.teams,
+        changed: settled.changed,
+      })
+      return settled
+    } catch (error) {
+      log.warn('could not retire the paused-team records of this cycle:', String(error))
+      return { changed: false, teams: [] }
     }
   }
 
@@ -21225,7 +21554,30 @@ export function apply(ctx, rawConfig, options = {}) {
           // recovery, so the sessions are already back when a participant is
           // called. A participant that throws never changes this verdict -
           // the bus catches it and records it.
-          await announceRecovery(outcome)
+          //
+          // THE ROUND IS SETTLED ONLY AFTER A SUCCESSFUL ANNOUNCEMENT (2026-12-30):
+          // announceRecovery returns null when the broadcast itself failed (it
+          // catches and logs); only a non-null result means the participants
+          // have run. A recovery that threw goes to `.catch` and keeps the
+          // ledger open for a later attempt of the same round. The generation
+          // pinned at recovery start is used for the settlement and the pin is
+          // cleared once the announcement is over.
+          const pinnedGeneration = typeof runtime.bootRoundGeneration === 'number' && Number.isFinite(runtime.bootRoundGeneration)
+            ? runtime.bootRoundGeneration
+            : null
+          try {
+            const announced = await announceRecovery(outcome)
+            if (announced !== null && announced !== undefined) {
+              // ONLY THE ROWS THE PARTICIPANT ACTUALLY ATTEMPTED ARE SETTLED (t15/F3):
+              // resumedTeams + failedTeams. A team it never selected/touched stays
+              // open in the ledger for a later boot. When the participant detail
+              // is missing nothing is marked returned (it attempted nothing we know).
+              const attemptedTeams = agentTeamsAttemptedTeamIds(announced)
+              settlePausedTeamsReturned('boot-returned', pinnedGeneration, attemptedTeams ?? [])
+            }
+          } finally {
+            runtime.bootRoundGeneration = null
+          }
         })
         .catch(async (error) => {
           log.warn('boot recovery failed:', String(error))
@@ -21248,7 +21600,12 @@ export function apply(ctx, rawConfig, options = {}) {
           // wait for ever because the recovery threw. The phase is over either
           // way; the payload says what came back (nothing, this time) and the
           // failure itself is in `runtime.recovery`.
-          await announceRecovery({ interruptedSessions: [], recoveredSessions: [], threw: String(error) })
+          try {
+            await announceRecovery({ interruptedSessions: [], recoveredSessions: [], threw: String(error) })
+          } finally {
+            // THE FAILED PASS DOES NOT SETTLE, AND THE PIN ENDS WITH ITS ANNOUNCEMENT.
+            runtime.bootRoundGeneration = null
+          }
         })
         // THE VERDICT OF THE RESTART. The instance that replaced the old one
         // checks itself (listener / routes / plugin / recovery) and writes the
@@ -21279,7 +21636,30 @@ export function apply(ctx, rawConfig, options = {}) {
     // not start, nothing was interrupted, and a second announcement would only
     // make a listener restore twice.
     if (runtime.isNewBoot) {
-      void announceRecovery({ interruptedSessions: [], recoveredSessions: [] })
+      // THE ROUND IS SETTLED AFTER THE ANNOUNCEMENT, IN `.finally` (2026-12-30, t15/F1):
+      // with recovery switched off the boot recovery did not wake anyone, but
+      // the announcement still runs the built-in AgentTeams participant and
+      // THAT participant gives this round's paused teams back. The ledger must
+      // stay open while it reads `pausedTeams`, so settlement happens only
+      // after the announcement has finished — and in `.finally` so a failed
+      // broadcast still settles the round and never leaves it stuck open.
+      // The team ids settled come from the participant's own resumed/failed
+      // details (t15/F3); a broadcast that failed entirely has no detail and
+      // falls back to the whole pinned round. The pin lives until the
+      // announcement is over; a hot reload (isNewBoot=false) never comes here.
+      const startGeneration = typeof runtime.bootRoundGeneration === 'number' && Number.isFinite(runtime.bootRoundGeneration)
+        ? runtime.bootRoundGeneration
+        : null
+      let announced = null
+      void Promise.resolve(announceRecovery({ interruptedSessions: [], recoveredSessions: [] }))
+        .then((value) => { announced = value ?? null })
+        .catch(() => { announced = null })
+        .finally(() => {
+          const attemptedTeams = agentTeamsAttemptedTeamIds(announced)
+          const teamIds = announced === null ? null : (attemptedTeams ?? [])
+          settlePausedTeamsReturned('recovery-disabled', startGeneration, teamIds)
+          runtime.bootRoundGeneration = null
+        })
     }
     restoreSleepIntent()
   }

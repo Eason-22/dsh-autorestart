@@ -51,7 +51,7 @@ import {
   markRunning,
   requestRestart,
 } from '../lib/checkpoint.js'
-import { PAUSE_STATES, stampPausedTeam } from '../lib/pause-ledger.js'
+import { PAUSE_STATES, readPauseLedger, stampPausedTeam } from '../lib/pause-ledger.js'
 import { rememberTeamWorkspaces, TEAM_DIR_NAME } from '../lib/agent-teams-recovery.js'
 
 const NOW = Date.now()
@@ -253,6 +253,13 @@ function mount(file, { port, onlineDelayMs }) {
 
 const readRecord = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'last-recovery.json'), 'utf8'))
 
+/** Pretend a new host process boots from the state file the previous boot wrote. */
+function nextBootFile(file) {
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+  raw.bootPid = Number.isFinite(Number(raw.bootPid)) ? Number(raw.bootPid) + 100_003 : 900_001
+  fs.writeFileSync(file, JSON.stringify(raw), 'utf8')
+}
+
 async function waitFor(what, predicate, timeoutMs = 12_000) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
@@ -369,5 +376,51 @@ test('field chain: confirmed-paused ledger -> two goal-less, entry-less, non-req
     const entry = runtime.state.sessions[id]
     assert.ok(typeof entry.lastRecoveryAction === 'string' && entry.lastRecoveryAction !== '',
       `${id} carries its recovery action: ${JSON.stringify(entry)}`)
+  }
+
+  // ── ⑤ THE LEDGER SETTLEMENT: this round is marked returned by this boot ──
+  const ledger = readPauseLedger(file)
+  for (const teamId of ['alpha', 'beta']) {
+    const row = ledger[teamId]
+    assert.ok(row, `${teamId} ledger row still exists (history is kept)`)
+    assert.equal(typeof row.returnedAt, 'number', `${teamId}: returnedAt is written after the boot: ${JSON.stringify(row)}`)
+    assert.ok(Number.isFinite(row.returnedAt))
+    assert.equal(row.returnedBootId, runtime.state.bootId, `${teamId}: returnedBootId is the boot that gave the team back`)
+    assert.equal(row.returnedReason, 'boot-returned', `${teamId}: the reason says the boot returned it`)
+    assert.equal(row.status, 'paused', `${teamId}: the original pause status is kept as history`)
+    assert.equal(row.generation, GENERATION, `${teamId}: the original generation is kept`)
+  }
+
+  // ── ⑥ THE SAME GENERATION AGAIN: a second boot wakes nobody and POSTs nothing ──
+  nextBootFile(file)
+  const secondStart = Date.now()
+  const second = mount(file, {
+    port: host.port,
+    onlineDelayMs: { [CAP_A]: 50, [CAP_B]: 50, [REQUESTER]: 50 },
+  })
+  assert.equal(second.runtime.isNewBoot, true, 'the fixture boots as a new host process')
+  const secondBoot = second.timeouts.find((entry) => entry.ms === 0) ?? second.timeouts[0]
+  assert.ok(secondBoot, 'the second boot pass is scheduled')
+  secondBoot.fn()
+  const record2 = await waitFor('the second boot to settle', () => {
+    const value = readRecord(dir)
+    return value.at >= secondStart && value.emitted === true ? value : null
+  })
+  const secondCandidates = second.runtime.state.bootWake ? second.runtime.state.bootWake.candidates : []
+  for (const id of [CAP_A, CAP_B]) {
+    assert.ok(!secondCandidates.includes(id), `${id} is not woken again in the same generation: ${JSON.stringify(secondCandidates)}`)
+    assert.ok(!second.prompts.some((item) => item.id === id), `${id} gets no continuation prompt again: ${JSON.stringify(second.prompts.map((p) => p.id))}`)
+  }
+  assert.equal(host.log.resumes.length, 2, `no team resume POST is sent on the second boot: ${JSON.stringify(host.log.resumes)}`)
+  assert.equal(record2.results.some((item) => item && [CAP_A, CAP_B].includes(item.sessionId)), false,
+    `the settled captains have no recovery result on the second boot: ${JSON.stringify(record2.results)}`)
+  const ledgerAfter = readPauseLedger(file)
+  for (const teamId of ['alpha', 'beta']) {
+    assert.equal(ledgerAfter[teamId].returnedAt, ledger[teamId].returnedAt, `${teamId}: returnedAt is idempotent across boots`)
+    assert.equal(ledgerAfter[teamId].returnedBootId, runtime.state.bootId, `${teamId}: the first returning boot stays recorded`)
+  }
+  for (const [teamId] of [['alpha', CAP_A], ['beta', CAP_B]]) {
+    const team = JSON.parse(fs.readFileSync(path.join(ws, TEAM_DIR_NAME, teamId, 'team.json'), 'utf8'))
+    assert.equal(team.runtimeControl.status, 'running', `${teamId}: still running after the second boot`)
   }
 })

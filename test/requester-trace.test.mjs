@@ -332,20 +332,23 @@ test('M7′ t54: recovery records are ALSO trimmed by age — an old record is d
 // t54 — H4/H5: THE WIRING (apply() boots from a real-shaped ledger)
 // ---------------------------------------------------------------------------
 
-test('H4/H5 t54 wiring: a real-shaped ledger is read through apply() — goal-side intents non-empty AND the participant reports pausedTeamIds', async (t) => {
+test('H4/H5 t54 wiring: a real-shaped ledger is read through apply() — the goal side still sees the g-1 intents, the team side counts only confirmed pauses of THIS round', async (t) => {
   const { dir, file, sessionId } = stateFile(t, 'wiring', { withEntry: true, running: false, pending: false })
   // The ledger as the field has it: one CONFIRMED pause of the previous cycle
   // (it really stopped the team) and one attempt whose confirmation was lost.
   // Written with the real writer, so the real shape (generation, at, status, sessionId).
+  // Active generation here is 10, so generation 9 is the PREVIOUS generation.
   stampPausedTeam(file, 'goal-confirm-gate', { generation: 9, at: NOW - 30_000, status: PAUSE_STATES.PAUSED, sessionId })
   stampPausedTeam(file, 'not-landed', { generation: 9, at: NOW - 25_000, status: PAUSE_STATES.PAUSING, sessionId: 'session-other' })
   const { runtime, timeouts } = mount(file, { liveIds: [] })
 
   // H4: the GOAL side getter must return our pause intents. The bug called an
   // undefined isFiniteNumber inside the try/catch: always [].
+  // GOAL SIDE UNCHANGED (g / g-1 window): at generation 10 the gen-9 pause is
+  // still an intent, with its captain; an unconfirmed gen-9 attempt is too.
   const intents = runtime.pausedTeamsForOwnership()
   assert.ok(Array.isArray(intents) && intents.length >= 1, `goal-side intents are non-empty: ${JSON.stringify(intents)}`)
-  assert.ok(intents.some((item) => item.teamId === 'goal-confirm-gate' && item.sessionId === sessionId), 'the confirmed pause is one of them, with its captain')
+  assert.ok(intents.some((item) => item.teamId === 'goal-confirm-gate' && item.sessionId === sessionId), 'the confirmed g-1 pause is one goal-side intent, with its captain')
   assert.ok(intents.some((item) => item.teamId === 'not-landed'), 'an unconfirmed intent is still a GOAL-side intent')
 
   await runBoot(timeouts, 400)
@@ -356,7 +359,11 @@ test('H4/H5 t54 wiring: a real-shaped ledger is read through apply() — goal-si
   // H5: the participant's pausedTeams closure must read the ledger (the bug
   // referenced stateFile, a createRuntime local, and the participant swallowed it).
   assert.ok(Array.isArray(detail.pausedTeamsConsidered), 'the participant reports what it considered paused by us')
-  assert.deepEqual(detail.pausedTeamsConsidered, ['goal-confirm-gate'], `team side = confirmed pauses only, read from the real file: ${JSON.stringify(detail.pausedTeamsConsidered)}`)
+  // STRICTLY THIS ROUND (2026-12-30): the team side accepts only a CONFIRMED
+  // pause whose generation equals this round (10). The gen-9 confirmation and
+  // the gen-9 unconfirmed attempt are the previous generation — not ours now.
+  assert.deepEqual(detail.pausedTeamsConsidered, [], `team side = confirmed pauses of THIS round only; the gen-9 confirmation is not ours: ${JSON.stringify(detail.pausedTeamsConsidered)}`)
+  assert.ok(!detail.pausedTeamsConsidered.includes('goal-confirm-gate'), 'the previous-generation pause is not reported as paused by this round')
 })
 
 // ---------------------------------------------------------------------------

@@ -111,12 +111,12 @@
 
 ## 1.2.11 验证状态（2026-12-30）
 
-> 这一节只记录 1.2.11「团队暂停归还只认本轮」修复的验证状态；**1.2.11 未做真机重启复验**，其余平台能力沿用 1.2.9 / 1.2.10 的历史读数，不把旧版本读数当成 1.2.11 已验证。完整读数与限制见 [`docs/measurements/2026-12-30-team-pause-round-scope.md`](measurements/2026-12-30-team-pause-round-scope.md)。
+> 这一节只记录 1.2.11「团队暂停归还只认本轮」修复的验证状态；**1.2.11 已于 2026-12-31 00:13 在 Windows 桌面 app 模式完成真机重启复验（主链路通过：只唤醒/归还本轮暂停团队，账本写已归还标记，旧账本记录不唤醒），其余平台能力沿用 1.2.9 / 1.2.10 的历史读数，不把旧版本读数当成 1.2.11 已验证。完整读数与限制见 [`docs/measurements/2026-12-30-team-pause-round-scope.md`](measurements/2026-12-30-team-pause-round-scope.md)。
 
 | 范围 | 1.2.11 状态 | 实测 / 测试读数（只写实际跑过的） |
 |---|---|---|
 | **团队暂停归还（1.2.10 真机基线）** | ✅ 1.2.10 真机主链路通过；⚠️ 暴露旧账本跨轮次唤醒，已由 1.2.11 修复 | 2026-12-30 20:43，Windows 桌面真实宿主（app 模式），宿主 1.2.10，generation 1291→1292，verdict `ok`：本轮暂停的 `silkroad-ui-skill-plana` 经 AgentTeams 自己的 HTTP 入口归还（`resumed=1`、`failedTeams=[]`），团队记录回 `running`（revision 4、epoch 2、新 resume `requestId`），成员继续工作；同时旧账本 gen 1291 `mini-hr-realtime-sync` 队长 `e612fcfd` 被多唤醒一轮（未改数据）。**这是 1.2.10 的读数，不是 1.2.11 的。** |
-| **1.2.11 轮次归属修复**（严格本轮 + 已归还标记 + 启动结清（先播报后结清，只结清参与者实际尝试的 `resumedTeams` + `failedTeams`）+ 取消 / 撤回 / 失败 / 取代立即归还） | ✅ 自动化通过；⚠️ **真机复验未做（待做）** | T1 账本三件套当前实测 85/85（`pause-ledger-cycle-scope` 24 用例；T1 完成时 81/81 / 20 用例为 t11 加例前旧读数，三条必红 13/7、11/9、17/3 在 20 例版本上测得）；T2 team 三文件当前 34/34（T2 时 30 用例；t15 新增 4 例后 lifecycle 17 用例），另 T2 最终定向 113/113（四文件账本 / requester，root `20261230T140413Z-cb493d9c`，当前树复跑一致）；当前验证命令 61/61、相关账本 / readme-parity / lifecycle 套件 108/108、全量 2377/2377，均 exit 0。**1.2.11 尚未在真实宿主上重启复验**；作废 / 被取代立即归还等新路径目前只有自动化覆盖；参与者关闭 / 跳过的未尝试行保持打开（T16-N2 已裁决为可接受取舍，见发布说明限制）。 |
+| **1.2.11 轮次归属修复**（严格本轮 + 已归还标记 + 启动结清（先播报后结清，只结清参与者实际尝试的 `resumedTeams` + `failedTeams`）+ 取消 / 撤回 / 失败 / 取代立即归还） | ✅ 自动化通过；✅ **真机复验通过（2026-12-31 00:13，Windows 桌面 app 模式，宿主 1.2.11，gen 1292→1293）** | T1 账本三件套当前实测 85/85（`pause-ledger-cycle-scope` 24 用例；T1 完成时 81/81 / 20 用例为 t11 加例前旧读数，三条必红 13/7、11/9、17/3 在 20 例版本上测得）；T2 team 三文件当前 34/34（T2 时 30 用例；t15 新增 4 例后 lifecycle 17 用例），另 T2 最终定向 113/113（四文件账本 / requester，root `20261230T140413Z-cb493d9c`，当前树复跑一致）；当前验证命令 61/61、相关账本 / readme-parity / lifecycle 套件 108/108、全量 2377/2377，均 exit 0。**1.2.11 真机复验通过：pausedTeamsConsidered 只有本轮 silkroad-v024-bing-copy，resumed=1（via http、confirmedBy team-file）、failedTeams=[]；pausedTeamCaptainsAdded 只含 fe4c132a，旧 mini-HR 队长 e612fcfd 未被唤醒（会话最后活动仍是 2026-12-30 20:44:26）；本轮账本行 00:14:10 写入 returnedAt/returnedBootId/returnedReason=boot-returned，旧行原样未动；团队记录回 running rev 4 epoch 2、成员 implementer-4/reviewer-1/reviewer-2 working、队长继续派活；启动自检四项全过（verdict ok）**；作废 / 被取代立即归还等新路径目前只有自动化覆盖；参与者关闭 / 跳过的未尝试行保持打开（T16-N2 已裁决为可接受取舍，见发布说明限制）。 |
 | **其他平台 / 能力** | 沿用 1.2.9 / 1.2.10 历史读数 | 1.2.11 只改团队暂停账本轮次归属与归还出口、版本文档；目标归属逻辑未动，没有新增平台实测。 |
 
 ## 1.2.9 验证状态（2026-12-29 定稿）

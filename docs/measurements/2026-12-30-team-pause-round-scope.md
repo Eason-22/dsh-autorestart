@@ -186,7 +186,18 @@ run-summary: exitCode 0, cleanup.ok true, root 20261230T155641Z-f5a5aed8
 
 - **1.2.10 真机：** 主链路通过（本轮暂停的 `silkroad-ui-skill-plana` 被归还一次、`running`、成员继续）；暴露旧账本跨轮次唤醒副作用（旧 generation 1291 的 `mini-hr-realtime-sync` 队长被多唤醒一轮，未改数据）。
 - **1.2.11 实现：** 账本严格本轮 + 已归还留痕；启动恢复钉住本轮并结清（t15 修正为只结清参与者实际尝试的 `resumedTeams` + `failedTeams`；`resumeOnBoot=false` 先播报、后在 `.finally()` 结清）；作废 / 撤回 / 失败 / 被取代立即归还本轮团队；目标归属逻辑未动。自动化（T1 / T2 / t15 / T3 文档修复轮读数见上）全绿，当前全量 2377/2377。
-- **1.2.11 真机复验：未做（待做）。** 本记录中所有真机读数都属于 1.2.10；1.2.11 的修复效果目前只由自动化用例与必红证明，尚未在真实宿主上再重启一次核对 `bootWake` 不再包含旧队长、团队被归还一次并结清、取消 / 作废路径在真机上的行为。
+- **1.2.11 真机复验（2026-12-31 00:13，Windows 桌面，app 模式）：通过。** 详见下方新增章节「1.2.11 真机复验（2026-12-31 00:13）」。
+
+## 1.2.11 真机复验（2026-12-31 00:13）
+
+- **环境与版本：** Windows 桌面 app 模式；重启前宿主 1.2.10（pid 28664、bootId `379cdae1-841b-4a9a-8dc1-ebcb2c2a0b27`、generation 1292），主检出本地快进到 `b90f752`；重启后宿主 **1.2.11**（pid 17920、bootId `7d26cdaf-db8a-460a-b6ea-2a2a608c7be2`、generation 1293）；启动自检四项全过，verdict `ok`（durationMs 213298）。
+- **本轮暂停：** 2026-12-31 00:09:04 暂停账本对 `silkroad-v024-bing-copy` 写入 confirmed paused（generation 1293、captain `session-fe4c132a-2704-49a2-ae7d-00d61ba3fb3b`、at 1798646944135；重启前宿主 1.2.10 执行软暂停）。
+- **只唤醒本轮：** 新启动 `state.bootWake.pausedTeamCaptainsAdded` 只含 `session-fe4c132a…`，`candidates` 只有发起者 `session-f5728e53…` 与该队长；旧账本记录（gen 1291 的 `mini-hr-realtime-sync`、gen 1291 的 `silkroad-v023-packages-large-screen`、gen 1292 的 `silkroad-ui-skill-plana`）均未被唤醒。`last-recovery.json` 的 `interruptedSessions`/`recoveredSessions` 只有 `session-f5728e53…` 与 `session-fe4c132a…`；旧 mini-HR 队长 `session-e612fcfd…` 不在其中，其会话日志在本次重启后零新增活动（最后一条仍是 2026-12-30 20:44:26 的 turn/end）。
+- **只归还本轮（一次）：** `last-recovery.json` 的 AgentTeams 参与者明细：`teamsConsidered=9`、`resumed=1`、`skipped=7`、`pausedTeamsConsidered=["silkroad-v024-bing-copy"]`、`resumedTeams=[{teamId:"silkroad-v024-bing-copy", via:"http", confirmedBy:"team-file"}]`、`failedTeams=[]`；旧团队只出现在 `skippedTeams`（`mini-hr-realtime-sync` 为 `settled`），不进入考虑归还的集合。
+- **账本已归还标记：** 重启后 `paused-teams.json` 中 `silkroad-v024-bing-copy` 条目新增 `returnedAt`（2026-12-31 00:14:10 本地）、`returnedBootId=7d26cdaf-db8a-460a-b6ea-2a2a608c7be2`、`returnedReason="boot-returned"`，status 仍为 paused、generation 1293；三条旧轮次行（1291/1291/1292）字段原样未动（没有 returned*）。
+- **团队继续干活：** `silkroad-v024-bing-copy/team.json` 在归还后回到 `runtimeControl.status="running"`（revision 4、epoch 2、owner `bbf25784…`、新 resume `requestId=5a00814e-3c8e-42c4-b132-e70356d391ca`、startedMemberNames=[implementer-4, reviewer-1, reviewer-2]）；成员 implementer-4、reviewer-1、reviewer-2 处于 working；队列里仍有 unfinished=6。队长 `fe4c132a` 的会话日志在 00:13:03 收到新版团队续跑提示（原因为 captain of a team paused by this restart…），00:13:25 调用 `agent_teams_status`，00:14:50 给 implementer-4 发补充消息并于 00:14:52、00:15:00 新开任务，证明团队实际继续推进。
+- **证据快照：** 草稿区 `C:/Users/Administrator/.dsh-scratch/work/autorestart-realmachine-1.2.11-20261231-000012/`（`before-health.json`、`before-paused-teams.json`、`before-art-team.json`、`after-health.json`、`after-last-restart-verdict.json`、`after-paused-teams.json`、`after-last-recovery.json`、`after-art-team.json`、`after-state.json` 等，未入库；本记录已摘录关键读数）。
+- **本次未覆盖：** 取消 / 作废 / 被取代轮次在真机上的立即归还、恢复异常与 `resumeOnBoot=false` 先播报后结清、真实宿主上取消恰逢团队 `pausing`、同代次第二次启动零唤醒，均仍只有自动化覆盖；真机上只验证了「本轮暂停→本轮重启→归还一次→标记已归还、旧账不唤醒」主链路。
 
 ## 证据文件
 
@@ -196,7 +207,7 @@ run-summary: exitCode 0, cleanup.ok true, root 20261230T155641Z-f5a5aed8
 
 ## 限制
 
-- **1.2.11 未做真机重启复验**；不得把 1.2.10 的 20:43 真机读数当成 1.2.11 已验证。
+- **1.2.11 已完成一次真机重启复验（2026-12-31 00:13）**；本次真机验证了主链路（旧账本记录不再唤醒队长、本轮暂停团队被归还一次并结清、团队回 running 且成员继续工作）。不得把 1.2.10 的 20:43 读数当成 1.2.11 已验证；1.2.11 只做了这一次真机，其余边界（作废 / 取消 / 恢复异常 / 同代二次启动等）仍为自动化覆盖。
 - 作废 / 被取代轮次立即归还、恢复异常不结清、`resumeOnBoot=false` 先播报后结清、恢复期间代际被推进的 pin、以及“真实宿主上取消 / 作废恰逢团队仍 `pausing`”等边界，目前均为自动化覆盖，未在真机触发。
 - **T16-N2（已裁决为可接受取舍，不作为缺陷修复承诺）：** 参与者关闭 / 跳过（未尝试）的团队行保持打开，但严格本轮口径下后续不同代轮次不会再读它。对已结算（`settled`）/ 未批准（`staged`）/ 用户叫停（`halted`）这些本就不该自动归还的团队，这是预期行为；对“自动归还被关闭（mode off）”则遵循用户关闭自动归还的选择，该团队需要用户手动恢复。
 - **F4 取舍：** 本轮实际尝试过但归还失败的团队行也标记已归还，以后不会被自动再唤醒，需要手动恢复。

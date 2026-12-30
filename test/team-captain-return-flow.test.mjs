@@ -82,6 +82,8 @@ function tempDir(t, label) {
 /** A loopback stand-in for the DSH host + AgentTeams routes the participant calls. */
 async function startFakeHost(t) {
   const log = { logins: [], resumes: [] }
+  // Whatever the AgentTeams resume route writes back is modelled by host.onResume.
+  const host = { port: 0, log, onResume: null }
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
     if (req.method === 'GET' && url.pathname === '/') {
@@ -97,6 +99,9 @@ async function startFakeHost(t) {
         let body = null
         try { body = JSON.parse(raw) } catch {}
         log.resumes.push({ body, cookie: String(req.headers.cookie || '') })
+        // AgentTeams' own route flips the team record to running before it answers 200;
+        // the stand-in does the same so the test can read the real outcome from disk.
+        if (typeof host.onResume === 'function' && body && typeof body.teamId === 'string') host.onResume(body)
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true }))
       })
@@ -115,7 +120,8 @@ async function startFakeHost(t) {
   })
   const address = server.address()
   assert.ok(address && Number(address.port) > 0, 'the fake host listens on a loopback port')
-  return { port: Number(address.port), log }
+  host.port = Number(address.port)
+  return host
 }
 
 /** Write the two teams of the field into a workspace remembered on disk. */
@@ -131,8 +137,8 @@ function writeFieldTeams(t, stateDir) {
       members: [],
       halted: false,
       phase: null,
-      // The pause refreshed the record; AgentTeams never writes `paused` back.
-      runtimeControl: { status: 'running', revision: 7, updatedAt: NOW - 1_000 },
+      // The field shape before the restart: the plugin's soft pause left the record paused.
+      runtimeControl: { status: 'paused', revision: 7, updatedAt: NOW - 1_000 },
       tasks: [
         { id: 't1', status: 'completed' },
         { id: 't2', status: 'in_progress' },
@@ -262,6 +268,15 @@ test('field chain: confirmed-paused ledger -> two goal-less, entry-less, non-req
   const { dir, file } = fieldState(t, 'flow')
   const host = await startFakeHost(t)
   const ws = writeFieldTeams(t, dir)
+  // AgentTeams' resume route (the real one) writes status 'running' before answering 200.
+  // The loopback stand-in performs the same write on its own copy, so the assertion below
+  // reads the outcome from each team.json instead of trusting the 200 alone.
+  host.onResume = (body) => {
+    const teamFile = path.join(ws, TEAM_DIR_NAME, String(body.teamId), 'team.json')
+    const team = JSON.parse(fs.readFileSync(teamFile, 'utf8'))
+    team.runtimeControl = { ...team.runtimeControl, status: 'running', revision: Number(team.runtimeControl.revision) + 1, updatedAt: Date.now() }
+    fs.writeFileSync(teamFile, JSON.stringify(team), 'utf8')
+  }
 
   const { runtime, timeouts, prompts } = mount(file, {
     port: host.port,
@@ -324,6 +339,17 @@ test('field chain: confirmed-paused ledger -> two goal-less, entry-less, non-req
     assert.equal(typeof entry.body.reason, 'string')
   }
   assert.ok(host.log.resumes.every((entry) => !entry.body.teamId || entry.body.sessionId !== REQUESTER), 'the requester was never mistaken for a captain')
+
+  // ── ③b THE OUTCOME: both team records are back to running on disk ───────
+  const statuses = {}
+  for (const [teamId, captain] of [['alpha', CAP_A], ['beta', CAP_B]]) {
+    const team = JSON.parse(fs.readFileSync(path.join(ws, TEAM_DIR_NAME, teamId, 'team.json'), 'utf8'))
+    assert.equal(team.runtimeControl.status, 'running', `${teamId}: the team record is back to running`)
+    assert.equal(team.runtimeControl.revision, 8, `${teamId}: the resume bumped the revision exactly once`)
+    assert.equal(team.captainSessionId, captain, `${teamId}: same captain`)
+    statuses[teamId] = team.runtimeControl.status
+  }
+  t.diagnostic(`team records after the return: alpha status=${statuses.alpha}, beta status=${statuses.beta}`)
 
   // ── ④ THE RECORD: the boot verdict and the recovery evidence agree ──────
   assert.equal(runtime.recovery.ran, true)

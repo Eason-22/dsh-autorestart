@@ -1,10 +1,13 @@
 /**
- * THE FIFTH SENTENCE, AND WHICH DOOR FAILED (2026-12-14, t28).
+ * THE RESUME INSTRUCTION NOW BELONGS TO THE PLUGIN, AND WHICH DOOR FAILED
+ * (team-return fix; section A was "the fifth sentence", 2026-12-14, t28).
  *
- * A. THE ORDER GOTCHA. A team that finished everything it was given is not
- *    "stopped": the resume tool answers "it is already running", which is a
- *    normal NO-OP. The model reads that as success and dispatches; the new task
- *    then sits on a scheduler nobody started. The message has to say it.
+ * A. THE CAPTAIN DOES NOT RESUME THE TEAM. The recovery participant waits for
+ *    the captain and resumes the interrupted team itself; the continuation
+ *    message tells the captain the restart plugin resumes it automatically, that
+ *    it must NOT call agent_teams_resume itself, and only checks the team status
+ *    with agent_teams_status. The old "already running no-op / call the resume
+ *    tool again after dispatch" paragraph is gone.
  *
  * B. WHICH DOOR FAILED. `resumed: 0` used to be answered by `failed`, full stop.
  *    The record now names the door (`tool` / `http`), the machine-readable
@@ -38,23 +41,27 @@ function plainMessage() {
 }
 
 // ---------------------------------------------------------------------------
-// A — THE FIFTH SENTENCE
+// A — THE PLUGIN RESUMES; THE CAPTAIN ONLY CHECKS STATUS
 // ---------------------------------------------------------------------------
 
-test('A: the message names the "already running" no-op and the resume-after-dispatch rule', () => {
+test('A: the AgentTeams message puts the resume on the restart plugin and tells the captain to only check status', () => {
   const text = continuationPrompt(ENTRY, { now: NOW, agentTeams: true })
 
-  assert.ok(text.includes('已经在运行'), 'it says the answer can be "already running"')
-  assert.ok(text.includes('空操作'), 'and that this is a NO-OP, not a failure')
-  assert.ok(
-    text.includes('派完之后再调一次 agent_teams_resume'),
-    'and that a new task needs a SECOND resume after it is dispatched',
-  )
-  // IT IS THE FIFTH LINE OF THE SAME PARAGRAPH, not a separate block.
-  const lines = text.split('\n')
-  const at = lines.findIndex((line) => line.includes('顺序坑'))
-  assert.ok(at > 0, 'the sentence is in the message')
-  assert.ok(lines[at - 1].includes('不要假装已经派过活'), 'right after the fourth sentence')
+  // THE APPROVED BLOCK (team-return fix).
+  assert.ok(text.includes('它会在你上线后自动恢复团队'), 'it says the restart plugin resumes the team automatically')
+  assert.ok(text.includes('你不需要自己调用 agent_teams_resume'), 'the captain is explicitly told it does not call the resume tool')
+  assert.ok(text.includes('开始前用 agent_teams_status 查看团队状态'), 'the captain checks the team status instead')
+  assert.ok(text.includes('已回到「运行中」就直接继续原任务并正常派活'), 'running ⇒ continue and dispatch normally')
+  assert.ok(text.includes('仍显示「已暂停」就先别派活'), 'still paused ⇒ do not dispatch yet')
+  assert.ok(text.includes('不要自行恢复'), 'and never resume it yourself')
+  assert.ok(text.includes('仍未恢复就如实告诉用户团队名称和看到的状态'), 'still not recovered ⇒ report honestly')
+
+  // THE OLD SELF-RESUME PARAGRAPH IS GONE.
+  assert.ok(!text.includes('如果这台机器上有 AgentTeams 团队'), 'the old conditional opener is gone')
+  assert.ok(!text.includes('顺序坑'), 'the old order-gotcha sentence is gone')
+  assert.ok(!text.includes('已经在运行'), 'the old "already running" no-op sentence is gone')
+  assert.ok(!text.includes('派完之后再调一次 agent_teams_resume'), 'the old resume-again-after-dispatch rule is gone')
+  assert.ok(!text.includes('不要假装已经派过活'), 'the old failure-reporting sentence is gone with the block')
 })
 
 test('A: without AgentTeams the message is still the four-sentence one, byte for byte', () => {

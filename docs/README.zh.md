@@ -4,9 +4,11 @@
 
 ![dsh-autorestart 图标](../assets/icon-180.png)
 
-当前版本：**1.2.9**
+当前版本：**1.2.10**
 
 需要 DSH **>=0.2.2-rc.2** —— **只有下限、没有上限**。版本闸只有一处：清单里的 `engines.dsh`（`>=0.2.2-rc.2`）—— 别处不再重复这句话。DSH 的版本匹配把预发布版也算在内，所以从 0.2.2-rc.2 起所有宿主版本都放行：0.3.x、0.4.0-alpha.*、0.4.0-rc.1、后续 beta/rc、0.4.0 正式版和更晚的 0.5/1.0 都不会再因为版本号往前走就被整个判为不兼容。低于 0.2.2-rc.2 的宿主仍然拒绝。本轮真实运行：**0.4.0-rc.1** 上的隔离托管 web 加载了 1.2.8 —— 插件激活、health/sleep 路由 200、配置 schema 正常加载、真实页面显示「收工关机」按钮、真实 v3 工作区能被读回。更早的实测：桌面端 **0.3.0-rc.1** 与 **0.3.0-rc.5**、托管 `dsh web` **0.2.2-rc.2**、隔离 `dsh web` **0.4.0-alpha.2** 与 **0.3.0-rc.5**。
+
+**1.2.10 让被重启暂停的团队在重启后自动归还。** 现场 gen 1291 中，插件为放行重启软暂停了两支 AgentTeams 团队；暂停把队长的当前轮按 user 取消结束，而队长既不是发起者也没有宿主目标，空闲时被 `markIdle` 清掉了检查点条目。启动恢复只剩发起者，两位队长都没被唤醒，归还程序记一次 `captain-not-live` 就永久跳过。新版把本次启动确认暂停的团队队长从暂停账本并入启动唤醒候选（不要求检查点条目、宿主目标或发起者身份；未确认尝试、旧 generation、用户自己暂停的团队、已交接 / 超上下文上限 / 子会话都排除）；归还程序对本次选中的每个团队有界等待队长上线（默认 30 秒、每 500 ms 轮询，并发等待、串行经 AgentTeams 自己的入口恢复恰好一次），等满上限仍不在线才记 `captain-not-live`。装有 AgentTeams 时，队长续跑提示改为插件自动恢复团队：队长只需用 `agent_teams_status` 确认，运行中就直接继续派活，仍暂停就等几秒再确认、不要自行调用 `agent_teams_resume`，仍未恢复就如实报告；普通会话提示不变，`continuationText` 覆盖仍优先。自动化读数：五个版本/核心测试文件 59/59 通过，八个相关团队/恢复套件 120/120 通过，退出码 0；本轮未做真机重启验证。详见 [1.2.10 发布说明](releases/v1.2.10.md)。
 
 **1.2.9 修复 issue #12 的重启连环与假成功。** 一次批准的重启最多只发出一次真正的重启指令：热重载重挂、恢复流程抛错兜底、新 boot 结算继承请求或再次 tick 都不会再执行，请求以终态（`issued` / `succeeded` / `failed` / `cancelled`）结束。插件在杀宿主前写入一次性预期退出凭据，绑定启动编号、pid 与 profile，因此自己安排的重启不再被误判为崩溃而自动回滚；真正的崩溃（无凭据、未发出、作废、过期、身份不符）仍会回滚。启动自验必须证明进程已更换：同进程或未知上一进程编号一律 `failed`、不认证备份、不写成 `succeeded`；正常新进程且 listener / routes / plugin / recovery 四项检查全过仍为 `ok`。正常准备阶段的重试保留（调度失败重试一次、迟到助手确认窗、助手被闸门拒绝后重试、快照后变忙退回等待、手动回滚、apply 交接），发起重启的会话自己 running 时闸门仍等当前轮自然结束、不打断对话。监督者路径为先落盘 `issued` 并回执、监督者收到 ack 才发 SIGTERM；只有无 ack 时有 2 秒有界兜底。仅当前监督者明确拒绝时才安全回退重启命令；仍在运行的旧监督者直接以 `failed` 结束并提示需重启监督者（重新安装、退出后重新登录、或重启监督者进程），不回退到会杀宿主的命令、不重启宿主；已安装脚本副本在插件加载时自动刷新供下次监督者启动生效。监督者发现宿主自己回来只观察、不再另起一个宿主（约每秒一次本机探活）；`stop`/卸载只记录停止请求、不关宿主应用。助手预期退出凭据未确认 60 秒过期，`taskkill` 确认成功后延至 10 分钟；显式 `ttlMs` 仅调用方收紧。无内存活请求时终态显示如实（`issued`/`failed`/`succeeded`/`cancelled`/`executing` 不再报成 `none`，保留原因与发起者）。自动化测试 **2310 / 2310** 通过。隔离环境真机实测：**WSL hosted web 1.2.9**（真实模型发起正常重启 pid 8512→9037、verdict `ok`/`processChanged:true`/`falseSuccess:false`/四检全过/request `succeeded`/无回滚/发起会话续跑；假失败 `failed`/`attempts=1`/旧进程存活/凭据 void/只发一次命令；启动窗口内真崩溃自动回滚 `ok:true, verified:true`）；**Windows hosted web 1.2.9**（t31：旧 1.2.6 同环境 4 次模型发起批准重启 = 4 次命令 = 4 次进程替换、每次 succeeded/ok/无回滚/续跑——**没有复现** issue 的 6 次同请求连环；新 1.2.9 同步骤只替换 1 次、ok/processChanged:true/falseSuccess:false/request succeeded/无回滚/续跑；确定性时间线回放 t32 旧码同请求向 OS 发 2 次/新码 1 次，但只 3 个 boot、部分注入，不是原 Windows 真实宿主）；**Windows 隔离桌面客户端 command 模式 1.2.9**（pid 15928→13324、verdict `ok`/四检全过/request `succeeded`/凭据 consumed/expected-exit 无回滚；假失败 `failed`/`attempts=1`/旧 pid 存活/无连环；真崩溃回滚 `maxSessions:77→2`；设置区块与侧栏按钮回归）。**真实生产桌面客户端（app 模式）真机重启成功：** 运行合并后 1.2.9 的桌面宿主由真实会话调用 `continuum_apply(mode:'restart')` 发起重启：pid 9344→11736、bootId `c61dd1ee…`→`ea5d608c…`、generation 1287→1288，verdict `ok`/`mode:"app"`/`processChanged:true`/`falseSuccess:false`、四检全过（listener 52155 / 16 routes / plugin alive / recovery done），请求终态 `succeeded`，无自动回滚（`last-auto-rollback.json` 未新增），新宿主 health `version:"1.2.9"`/`phase:"running"`，会话被新实例自动唤醒续接。**未实测**：无 systemd 的 WSL、原生 Linux；未真正执行整机关机；FZ-12 A1（已发出→热重载复挂）、恢复抛错兜底、新 boot 聚合三条重入路径真机未触发（仅自动化覆盖）。同一 1.2.9 还加固了目录树删除：备份创建失败或不完整的暂存目录清理、过期暂存备份清理、备份裁剪、回滚清理、安装失败回滚以及卸载监督者清理遇到符号链接或 junction 时只删除链接本身，绝不跟随进入目标目录，不删除也不改动目标目录里任何文件的权限；新安装/重装/卸载监督者路径照常工作，清理失败会如实报告（错误/原因/待清理记录）而不是静默吞掉。详见 [CHANGELOG](../CHANGELOG.md) 与 [1.2.9 实测归档](measurements/1.2.9-restart-loop-fix.md)。
 
@@ -278,7 +280,7 @@
 
 别的插件通过可选服务 `continuumRecovery` 参与，只有一个方法：`registerParticipant({name, order, recover})`。参与者按 `order` 排，**小的先跑**；**参与者抛错只是一条警告**——会话已经接回来了，一个恢复不了自己状态的插件不会把这件事抹掉。（从外面注册的参与者要等 `recoveryParticipants.enabled` 打开才被叫；它默认是关的。）
 
-**内置的第三方插件 `@nanmicoder/dsh-agent-teams` 恢复走的就是这条。** 默认只恢复**被这一次重启打断**的团队：你手动停掉的团队、还没批准的计划，永远不碰。
+**内置的第三方插件 `@nanmicoder/dsh-agent-teams` 恢复走的就是这条。** 默认只恢复**被这一次重启打断**的团队：你手动停掉的团队、还没批准的计划，永远不碰。自 1.2.10 起，本次重启确认暂停的团队队长即使没有检查点条目、没有宿主目标、也不是发起者，也会进入启动唤醒候选；归还程序对每个选中的队长最多等 30 秒（每 500 ms 轮询一次）上线，再经 AgentTeams 自己的入口恢复团队，等满上限仍不在线才记 `captain-not-live`。装有 AgentTeams 时，给队长的续跑提示改为插件自动恢复团队：队长只用 `agent_teams_status` 确认，运行中就继续，仍暂停就等几秒再看，不要自行调用 `agent_teams_resume`，仍未恢复就如实报告团队名称和状态；普通会话提示不变，`continuationText` 覆盖仍优先。
 
 **工作区发现同时认两种登记格式（1.2.7）。** 恢复扫描读已登记的工作区时，既认旧版 v2 的行（`tables.workspaces[*].path`），也认 0.4.0-alpha 的 v3 行：工作区行只给环境 ID（`defaultEnvironmentId`），目录在 `tables.environments[id].resources` 里第一个 `kind: "dir"` 的资源；对象映射和数组两种表结构都读，读不懂的行跳过、不影响其余行。在隔离的 0.4.0-alpha.2 web 实测里，宿主真实写出的 v3 `workspace.json` 被插件自己的读取函数读回该工作区目录。
 
@@ -571,6 +573,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File plugins/dsh-autorestart/scri
 ## 许可
 
 MIT
+
+## 最近新增（1.2.10）
+
+- **被本次重启暂停的团队，其队长会被唤醒。** `confirmedPausedTeamCaptains` 只从暂停账本取已确认且属于本次启动作用域的暂停所指向的队长；`withPausedTeamCandidates` 把这些队长作为启动恢复候选，即使检查点条目已被清掉、没有宿主目标、也不是发起者。已有 goal 不被否决；已交接 / 超上限 / 子会话排除。`bootRecoveryPlan` 合并候选，`recoverAfterRestart` 注入并跨批次保留，`bootWake` 记录新增的队长。
+- **归还程序有界等待队长上线。** 默认 `CAPTAIN_WAIT_MS=30000` / `CAPTAIN_POLL_MS=500`（测试可注入）；只等待 `selection.chosen` 中的团队，等待并发、恢复仍经既有 `resumeOne` 串行且恰好一次；超时才记 `captain-not-live`，detail 带 `waitedMs` / `checks`。
+- **队长续跑提示改为插件自动恢复。** 装有 AgentTeams 时提示队长：插件会在你上线后自动恢复团队，你不需要调用 `agent_teams_resume`；用 `agent_teams_status` 确认状态，运行中就继续并正常派活，仍已暂停就先别派活、几秒后再确认一次、不要自行恢复，仍未恢复就如实报告团队名称和状态；用户自己暂停或手动叫停的团队保持原样。普通会话提示不变。
+- **本轮验证（仅自动化）。** 经共享沙箱启动器运行 `node --test test/host-compat.test.mjs test/dual-host-compat.test.mjs test/continuation-teams-hint.test.mjs test/team-captain-wake.test.mjs test/team-return-retry.test.mjs` → `tests 59 / pass 59 / fail 0`，退出码 0；另跑 8 个相关团队/恢复套件 → `tests 120 / pass 120 / fail 0`，退出码 0。新增端到端用例 `test/team-captain-return-flow.test.mjs`：一次启动从已确认暂停账本贯穿真实插件恢复，两位无目标、无检查点条目、非发起者的队长都被唤醒，内置 AgentTeams 归还程序等到两位队长上线后经带认证的 HTTP 入口各恢复团队恰好一次。最终整合树经共享沙箱启动器跑全量回归（Windows PowerShell 5.1；本机无 `pwsh`）→ `tests 2336 / pass 2336 / fail 0 / cancelled 0 / skipped 0`，退出码 0。本轮未在真实宿主上执行重启验证。详细读数与必红证据见 [1.2.10 发布说明](releases/v1.2.10.md)。
 
 ## 最近新增（1.2.8）
 

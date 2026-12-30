@@ -46,6 +46,8 @@ import {
   beginBoot,
   bootRecoveryPlan,
   withRequesterCandidates,
+  withPausedTeamCandidates,
+  recordPausedTeamWake,
   setBootWake,
   snapshotBootHandover,
   looksLikeSessionGone,
@@ -332,6 +334,7 @@ import { pauseBlockingTeams, describeTeamShape, readTeamsUnder } from './lib/tea
 import { createHostAuth, tokenFromAccessFile } from './lib/host-auth.js'
 import {
   PAUSE_STATES,
+  confirmedPausedTeamCaptains,
   convergePauseLedger,
   ourPauseIntents,
   pausedByThisRestart,
@@ -984,7 +987,7 @@ function snapGraceChoice(value, fallback = DEFAULT_RESTART_GRACE_MS) {
  * `pluginVersion()`), but a bundled installation may not ship that file — so
  * the constant below is the last resort. A test keeps the two in sync.
  */
-const PLUGIN_VERSION_FALLBACK = '1.2.9'
+const PLUGIN_VERSION_FALLBACK = '1.2.10'
 
 /**
  * The version of the graceful-shutdown FEATURE, not the version of the package.
@@ -6543,6 +6546,23 @@ let queueDiagLog = { at: 0, requestedAt: 0 }
         // only the team id. The team file still knows who its captain is - the
         // ledger says WE paused it, the team says whose goal that pause flipped.
         .map((item) => (item.sessionId !== '' ? item : { ...item, sessionId: captainOfTeamUnderAny(item.teamId) ?? '' }))
+        .filter((item) => item.sessionId !== '')
+    } catch {
+      return []
+    }
+  }
+  // THE CAPTAINS THE BOOT MUST WAKE BECAUSE THIS RESTART CONFIRMED-PAUSED THEIR
+  // TEAMS (2026-12-30): confirmed + in-scope pauses only, never an unconfirmed
+  // attempt, an old generation or a team the user paused themselves. The ledger
+  // names the captain; older records without one are enriched from the team
+  // file, exactly like the ownership intents above.
+  const pausedTeamCaptainsForWake = () => {
+    try {
+      // THE WHOLE CONFIRMED RECORD TRAVELS (2026-12-30, T4-F1): the captain,
+      // the team, the pause time/generation AND the goal snapshot our pause took
+      // — the ownership evidence the boot writes into the captain's entry.
+      return confirmedPausedTeamCaptains(stateFile, { generation: Number.isFinite(runtime.state.generation) ? runtime.state.generation : null })
+        .map((item) => ({ ...item, sessionId: item.sessionId !== '' ? item.sessionId : (captainOfTeamUnderAny(item.teamId) ?? '') }))
         .filter((item) => item.sessionId !== '')
     } catch {
       return []
@@ -12661,6 +12681,7 @@ const titleOfSummary = (item) => {
     effectiveSettleMs,
     executeRestart,
     pausedTeamsForOwnership,
+    pausedTeamCaptainsForWake,
     rearmPendingRestart,
     /**
      * THE HAND-OVER (2026-12-08): an instance that the hot reload replaced
@@ -13936,8 +13957,76 @@ async function recoverAfterRestart(ctx, runtime, config) {
   // in this function is allowed to clear the live record — it must not be able to
   // disarm the guard that protects the entries of the sessions it woke.
   snapshotBootHandover(state, Date.now())
+  // THE CAPTAINS WHOSE TEAMS THIS RESTART CONFIRMED-PAUSED (2026-12-30): a
+  // fourth source beside the session entries, the cycle participants and the
+  // request record. The pause ledger is the fact; the entry may be long gone.
+  const pausedTeamCaptains = (() => {
+    try {
+      if (typeof runtime.pausedTeamCaptainsForWake !== 'function') return []
+      const list = runtime.pausedTeamCaptainsForWake()
+      if (!Array.isArray(list)) return []
+      // A runtime double may still answer bare session ids; keep them usable.
+      return list
+        .map((item) => (typeof item === 'string' ? { sessionId: item } : item))
+        .filter((item) => item && typeof item.sessionId === 'string' && item.sessionId !== '')
+    } catch {
+      return []
+    }
+  })()
+  // WHICH OUTCOMES SETTLE A PAUSED-TEAM CAPTAIN FOR THAT PAUSE (T4-F2 + T4R-F2).
+  //
+  // SETTLED — a proven return or a deliberate final refusal:
+  //   - PROVEN BACK: the captain is live (`already-live`), its paused goal was
+  //     handed back (`resume-paused-by-us-goal`, and the other resume-* / rearm
+  //     actions that re-arm the goal), or the controller admitted the wake-up
+  //     for a cold session (`resume-via-prompt`);
+  //   - REFUSED: `goal-stopped` / `pause-claim-expired` — the boot decided the
+  //     pause is not ours to undo (the user's goal stays quiet); final, so the
+  //     same refusal is not retried on every later boot;
+  //   - TERMINAL LOST: `gone` / `context-overflow` — the host can never bring
+  //     this session back, so re-queuing it would only loop.
+  //
+  // NOT SETTLED: `prompt-continuation` and `goal-lookup-failed` — the message
+  // was merely QUEUED, which proves nothing about the captain being up. The next
+  // boot may wake the captain once more (the team-return participant reporting
+  // captain-not-live must not leave a team nobody will ever wake again). Nor are
+  // the retryable outcomes (pendingResume still true, e.g. agent-not-live /
+  // prompt-failed / goal-rearm-failed / gone-pending / session-controller-
+  // unavailable), `nothing`, `threw` or `not-attempted`.
+  const PAUSED_TEAM_CAPTAIN_SETTLED = new Set([
+    'already-live',
+    'resume-paused-by-us-goal',
+    'resume-via-prompt',
+    'resume-disarmed-goal',
+    'resume-paused-goal',
+    'rearm-goal',
+    'goal-stopped',
+    'pause-claim-expired',
+    'gone',
+    'context-overflow',
+  ])
+  const settlePausedTeamCaptain = (sessionId, action) => {
+    if (typeof action !== 'string' || !PAUSED_TEAM_CAPTAIN_SETTLED.has(action)) return
+    // EVERY PAUSE THAT NAMES THIS SESSION IS SETTLED (T4R-F3): one session may
+    // captain two paused teams, and each "pause × captain" record is its own.
+    const captains = pausedTeamCaptains.filter((item) => item.sessionId === String(sessionId))
+    if (captains.length === 0) return
+    const entry = sessionEntry(state, sessionId)
+    // The safety net (and a resolveAgent that found the conversation already up)
+    // says already-live: the host revived it, so nothing stays pending for it.
+    if (entry && entry.pendingResume === true && action === 'already-live') {
+      entry.pendingResume = false
+      entry.pendingSince = null
+      entry.interrupted = false
+      entry.interruptedAt = null
+      entry.updatedAt = Date.now()
+    }
+    if (entry && entry.pendingResume === true) return
+    for (const captain of captains) recordPausedTeamWake(state, captain, { action, now: Date.now() })
+  }
   const plan = bootRecoveryPlan(state, {
     pausedTeams: runtime.pausedTeamsForOwnership(),
+    pausedTeamCaptains,
     resumeOnBoot: config.resumeOnBoot,
     limit: config.maxSessions,
     now: Date.now(),
@@ -13968,6 +14057,9 @@ async function recoverAfterRestart(ctx, runtime, config) {
   setBootWake(state, {
     rule: plan.bootWakeRule ?? 'unknown',
     requestersAdded: plan.requestersAdded ?? [],
+    // CAPTAINS OF TEAMS SOFT-PAUSED BY THIS RESTART ARE THEIR OWN RECORD
+    // (T4-F3): never mixed into requestersAdded.
+    pausedTeamCaptainsAdded: plan.pausedTeamCaptainsAdded ?? [],
     candidates: plan.sessions.map((entry) => String(entry.sessionId)),
     now: Date.now(),
   })
@@ -14004,10 +14096,15 @@ async function recoverAfterRestart(ctx, runtime, config) {
     // an entry that is neither `running` nor `pendingResume` (it was CREATED
     // for the attempt), so `recoverableSessions` would drop it again and the
     // session would never be tried.
-    const pending = withRequesterCandidates(state, {
+    // THE SESSIONS THIS BOOT ALREADY ATTEMPTED ARE NEVER QUEUED AGAIN (T4-F2):
+    // the attempted set is handed to BOTH union builders BEFORE they write
+    // anything, because a refusal (goal-stopped / pause-claim-expired) cleared
+    // pendingResume on purpose — re-marking it for the next batch would undo the
+    // refusal and retry the same session on every later boot.
+    const pending = withPausedTeamCandidates(state, withRequesterCandidates(state, {
       recover: true,
       sessions: recoverableSessions(state, { getGoal, pausedTeams: runtime.pausedTeamsForOwnership() }),
-    }, plan.requestersAdded ?? []).sessions
+    }, (plan.requestersAdded ?? []).filter((id) => !attempted.has(String(id)))), pausedTeamCaptains, { now: Date.now(), exclude: attempted }).sessions
       .filter((entry) => !attempted.has(entry.sessionId))
       .slice(0, batchSize)
     if (pending.length === 0) break
@@ -14019,6 +14116,7 @@ async function recoverAfterRestart(ctx, runtime, config) {
       try {
         // THE ACTION TIME IS STAMPED HERE, WHEN THE ACTION IS OVER (t53, M10).
         const item = await recoverSession(ctx, runtime, entry, config)
+        settlePausedTeamCaptain(entry.sessionId, isPlainObject(item) ? item.action : null)
         results.push(isPlainObject(item) ? { ...item, at: Date.now() } : item)
       } catch (error) {
         log.warn(`recovery failed for ${entry.sessionId}:`, String(error))
@@ -14062,6 +14160,7 @@ async function recoverAfterRestart(ctx, runtime, config) {
     }
     if (live) {
       noteRecovery(state, sessionId, 'already-live', 'the host had already revived this session when the recovery looked')
+      settlePausedTeamCaptain(sessionId, 'already-live')
       results.push({ sessionId, action: 'already-live', detail: 'the session was already live', at: Date.now() })
       continue
     }

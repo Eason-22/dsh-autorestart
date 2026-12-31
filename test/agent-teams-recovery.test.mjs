@@ -352,15 +352,25 @@ test('a participant that throws is NOT what happens here: every failure is caugh
   assert.equal(detail.failedTeams[0].attempts[0].reason, 'http-threw')
 })
 
-test('a captain that is not live in this process is skipped with a reason', async (t) => {
+test('a captain that is not live is waited for up to the bound, then reported as a timeout (team-return fix)', async (t) => {
   const ws = tempWorkspace(t, 'cold')
   writeTeam(ws, 'alpha', { captainSessionId: 'session-gone', runtimeControl: { status: 'running' } })
   const calls = []
+  const sleeps = []
+  let clock = 0
   const participant = createAgentTeamsParticipant({
     ctx: { agents: liveAgents() },
     log: recorder(),
     mode: 'always',
     workspaceDirs: [ws],
+    // Bounded wait, injected so the test does not wait for real time.
+    captainWaitMs: 1500,
+    captainPollMs: 500,
+    now: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms)
+      clock += ms
+    },
     resumeViaHttp: async (input) => {
       calls.push(input)
       return { ok: true }
@@ -368,8 +378,11 @@ test('a captain that is not live in this process is skipped with a reason', asyn
   })
 
   const detail = await participant.recover({ interruptedSessions: ['session-gone'] })
-  assert.equal(calls.length, 0, 'nobody is asked to resume a team whose captain is not here')
+  assert.equal(calls.length, 0, 'nobody is asked to resume a team whose captain never came online')
+  assert.deepEqual(sleeps, [500, 500, 500], 'polled every 500ms for the full 1500ms bound')
+  assert.equal(detail.failedTeams.length, 1)
   assert.equal(detail.failedTeams[0].reason, 'captain-not-live')
+  assert.match(detail.failedTeams[0].detail, /等待超时/, 'the failure says the bounded wait timed out')
 })
 
 test('the switch is read at recovery time, and `off` still prints the line', async (t) => {
